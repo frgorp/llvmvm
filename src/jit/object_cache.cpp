@@ -127,13 +127,17 @@ std::optional<CachedObjectBundle> ObjectCache::lookup(
   const std::string meta_path = metaPathForKey(cache_key);
 
   // Read .o first (since store() atomically publishes .meta before .o).
-  auto obj_buf_or_ec = llvm::MemoryBuffer::getFile(obj_path);
+  auto obj_buf_or_ec = llvm::MemoryBuffer::getFile(
+      obj_path, /*IsText=*/false, /*RequiresNullTerminator=*/false,
+      /*IsVolatile=*/true);
   if (!obj_buf_or_ec) {
     __atomic_fetch_add(&misses_, 1, __ATOMIC_RELAXED);
     return std::nullopt;
   }
 
-  auto meta_buf_or_ec = llvm::MemoryBuffer::getFile(meta_path);
+  auto meta_buf_or_ec = llvm::MemoryBuffer::getFile(
+      meta_path, /*IsText=*/false, /*RequiresNullTerminator=*/false,
+      /*IsVolatile=*/true);
   if (!meta_buf_or_ec) {
     __atomic_fetch_add(&misses_, 1, __ATOMIC_RELAXED);
     return std::nullopt;
@@ -290,13 +294,17 @@ std::optional<CachedBindingsBundle> ObjectCache::lookupFast(
   const std::string obj_path = objectPathForKey(cache_key);
   const std::string meta_path = metaPathForKey(cache_key);
 
-  auto obj_buf_or_ec = llvm::MemoryBuffer::getFile(obj_path);
+  auto obj_buf_or_ec = llvm::MemoryBuffer::getFile(
+      obj_path, /*IsText=*/false, /*RequiresNullTerminator=*/false,
+      /*IsVolatile=*/true);
   if (!obj_buf_or_ec) {
     __atomic_fetch_add(&misses_, 1, __ATOMIC_RELAXED);
     return std::nullopt;
   }
 
-  auto meta_buf_or_ec = llvm::MemoryBuffer::getFile(meta_path);
+  auto meta_buf_or_ec = llvm::MemoryBuffer::getFile(
+      meta_path, /*IsText=*/false, /*RequiresNullTerminator=*/false,
+      /*IsVolatile=*/true);
   if (!meta_buf_or_ec) {
     __atomic_fetch_add(&misses_, 1, __ATOMIC_RELAXED);
     return std::nullopt;
