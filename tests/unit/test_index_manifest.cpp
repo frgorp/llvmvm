@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "llvmvm/core/types.h"
@@ -243,6 +244,36 @@ pub extern "C" fn rust_mul(a: i32, b: i32) -> i32 { a.wrapping_mul(b) }
   EXPECT_GE(ext_libs.size(), 1u);
   auto rpaths = reader.getRPaths();
   EXPECT_GE(rpaths.size(), 1u);
+
+  // Verify forEachSymbol and collectModulesMatchingPatterns
+  size_t sym_iter_count = 0;
+  bool saw_rust_mul = false;
+  reader.forEachSymbol([&](std::string_view name, ModuleId mod_id, SymbolKind) {
+    ++sym_iter_count;
+    if (name == "rust_mul" && mod_id == rust_sym->module_id) saw_rust_mul = true;
+  });
+  EXPECT_EQ(sym_iter_count, reader.symbolCount());
+  EXPECT_TRUE(saw_rust_mul);
+
+  const std::unordered_set<ModuleId> candidates = {
+      used_sym->module_id, rust_sym->module_id, asm_sym->module_id};
+  auto matched_one = reader.collectModulesMatchingPatterns(candidates, {"RUST_MUL"});
+  EXPECT_EQ(matched_one.size(), 1u);
+  EXPECT_TRUE(matched_one.count(rust_sym->module_id) == 1u);
+
+  // Exclude main's module from candidates -> must not be returned even though symbol matches
+  auto matched_filtered = reader.collectModulesMatchingPatterns(candidates, {"main"});
+  EXPECT_TRUE(matched_filtered.count(main_sym->module_id) == 0u);
+
+  // Early-exit when all candidates match
+  auto matched_all = reader.collectModulesMatchingPatterns(
+      candidates, {"used_from_thin", "rust_mul", "asm_add_ten"});
+  EXPECT_EQ(matched_all.size(), candidates.size());
+
+  // Empty candidates or empty needles -> empty result
+  EXPECT_TRUE(reader.collectModulesMatchingPatterns({}, {"rust_mul"}).empty());
+  EXPECT_TRUE(reader.collectModulesMatchingPatterns(candidates, {}).empty());
+  EXPECT_TRUE(reader.collectModulesMatchingPatterns(candidates, {""}).empty());
 
   reader.close();
   fs::remove_all(tmp);

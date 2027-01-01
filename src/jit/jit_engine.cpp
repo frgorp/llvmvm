@@ -3668,7 +3668,9 @@ Error JITEngine::materializeModule(ModuleId module_id) {
   return impl_->materializeModule(module_id);
 }
 
-Error JITEngine::materializeConstructors(InitRunner* init_runner) {
+Error JITEngine::materializeConstructors(
+    InitRunner* init_runner,
+    const std::unordered_set<ModuleId>* allowed_ctor_modules) {
   if (!impl_->initialized_) {
     return Error::make(ErrorCode::InternalError, "JITEngine not initialized");
   }
@@ -3684,10 +3686,14 @@ Error JITEngine::materializeConstructors(InitRunner* init_runner) {
   std::vector<ModuleId> unique_mods;
   std::unordered_set<ModuleId> seen;
   for (const auto& ce : ctor_entries) {
+    if (allowed_ctor_modules && !allowed_ctor_modules->count(ce.module_id)) {
+      continue;
+    }
     if (seen.insert(ce.module_id).second) {
       unique_mods.push_back(ce.module_id);
     }
   }
+  if (unique_mods.empty()) return Error::success();
 
   // Materialize all unique ctor modules in parallel (up to 32 threads)!
   if (auto err = impl_->materializeModulesBatch(unique_mods); err) {
@@ -3705,6 +3711,9 @@ Error JITEngine::materializeConstructors(InitRunner* init_runner) {
 
   // Populate InitRunner in strict (priority, link_order) order.
   for (const auto& ce : ctor_entries) {
+    if (allowed_ctor_modules && !allowed_ctor_modules->count(ce.module_id)) {
+      continue;
+    }
     std::vector<std::pair<uint32_t, std::string>> bc_ctors;
     std::vector<std::pair<uint32_t, void (*)()>> native_ctors;
     {

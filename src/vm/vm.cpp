@@ -5,6 +5,8 @@
 #include <llvm/IR/Module.h>
 #include <llvm/Support/MemoryBuffer.h>
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -12,6 +14,7 @@
 #include <pthread.h>
 #include <unistd.h>
 
+#include "llvmvm/core/logging.h"
 #include "llvmvm/index/indexer.h"
 #include "llvmvm/ir/loader.h"
 #include "llvmvm/ir/passes.h"
@@ -37,6 +40,255 @@ std::string parentDirOf(const std::string& path) {
   std::error_code ec;
   auto p = std::filesystem::path(path).parent_path();
   return p.empty() ? std::string(".") : p.string();
+}
+
+std::string toLowerAscii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    out.push_back(static_cast<char>(std::tolower(c)));
+  }
+  return out;
+}
+
+std::string toLowerStripUnderscores(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    if (c == '_') continue;
+    out.push_back(static_cast<char>(std::tolower(c)));
+  }
+  return out;
+}
+
+// Strips trailing gtest suite suffixes (e.g. "PrefetchServiceTest" -> "prefetchservice")
+// so anonymous-namespace TEST_P suites still match "*_unittest.o" / "*_browsertest.o"
+// filenames (where "unittest" inserts "uni" before "test").
+std::string deriveSuiteStem(std::string_view lower_no_underscore) {
+  static constexpr std::string_view kSuiteSuffixes[] = {
+      "interactiveuitest", "interactiveuitests",
+      "browsertest", "browsertests",
+      "unittest", "unittests",
+      "pixeltest", "pixeltests",
+      "perftest", "perftests",
+      "apitest", "apitests",
+      "tests", "test",
+  };
+  for (std::string_view suf : kSuiteSuffixes) {
+    if (lower_no_underscore.size() > suf.size() &&
+        lower_no_underscore.ends_with(suf)) {
+      std::string_view stem =
+          lower_no_underscore.substr(0, lower_no_underscore.size() - suf.size());
+      if (stem.size() >= 4) return std::string(stem);
+    }
+  }
+  return {};
+}
+
+bool isTestRegistrationFile(std::string_view file_path) {
+  const std::string lower = toLowerAscii(file_path);
+  static constexpr std::string_view kSuffixes[] = {
+      "_unittest.o", "_unittest.bc", "_unittest.ll",
+      "_unittests.o", "_unittests.bc", "_unittests.ll",
+      "_browsertest.o", "_browsertest.bc", "_browsertest.ll",
+      "_browsertests.o", "_browsertests.bc", "_browsertests.ll",
+      "_apitest.o", "_apitest.bc", "_apitest.ll",
+      "_apitests.o", "_apitests.bc", "_apitests.ll",
+      "_interactive_uitest.o", "_interactive_uitest.bc", "_interactive_uitest.ll",
+      "_perf_test.o", "_perf_test.bc", "_perf_test.ll",
+      "_pixeltest.o", "_pixeltest.bc", "_pixeltest.ll",
+  };
+  for (std::string_view suf : kSuffixes) {
+    if (lower.ends_with(suf)) return true;
+  }
+  return false;
+}
+
+std::string longestNonWildcardSegment(std::string_view part) {
+  std::string best;
+  size_t i = 0;
+  while (i < part.size()) {
+    while (i < part.size() && (part[i] == '/' || part[i] == '*' || part[i] == '?')) {
+      ++i;
+    }
+    size_t start = i;
+    while (i < part.size() && part[i] != '/' && part[i] != '*' && part[i] != '?') {
+      ++i;
+    }
+    std::string_view seg = part.substr(start, i - start);
+    if (seg.size() >= 3 && seg.size() > best.size()) {
+      best.assign(seg);
+    }
+  }
+  return best;
+}
+
+std::optional<std::vector<std::string>> parsePositiveGtestNeedles(
+    std::string_view filter_expr) {
+  const size_t minus_pos = filter_expr.find('-');
+  std::string_view positive = (minus_pos == std::string_view::npos)
+                                  ? filter_expr
+                                  : filter_expr.substr(0, minus_pos);
+  if (positive.empty()) return std::nullopt;
+
+  std::vector<std::string> needles;
+  size_t pos = 0;
+  while (pos <= positive.size()) {
+    size_t colon = positive.find(':', pos);
+    std::string_view pat = (colon == std::string_view::npos)
+                               ? positive.substr(pos)
+                               : positive.substr(pos, colon - pos);
+    if (!pat.empty()) {
+      const size_t dot = pat.find('.');
+      std::string needle;
+      if (dot != std::string_view::npos) {
+        needle = longestNonWildcardSegment(pat.substr(0, dot));
+        if (needle.empty()) {
+          needle = longestNonWildcardSegment(pat.substr(dot + 1));
+        }
+      } else {
+        needle = longestNonWildcardSegment(pat);
+      }
+      if (needle.empty()) {
+        // Contains a catch-all or too-short pattern (e.g. "*" or "*.*").
+        return std::nullopt;
+      }
+      if (std::find(needles.begin(), needles.end(), needle) == needles.end()) {
+        needles.push_back(std::move(needle));
+      }
+    }
+    if (colon == std::string_view::npos) break;
+    pos = colon + 1;
+  }
+  if (needles.empty()) return std::nullopt;
+  return needles;
+}
+
+std::optional<std::unordered_set<ModuleId>> computeAllowedCtorModules(
+    const index::ManifestReader& manifest,
+    const VMConfig& cfg,
+    int argc,
+    char** argv) {
+  if (const char* env = std::getenv("LLVMVM_NO_GTEST_CTOR_PRUNE");
+      env && std::string_view(env) == "1") {
+    return std::nullopt;
+  }
+
+  const auto ctors = manifest.getConstructors();
+  if (ctors.empty()) return std::nullopt;
+
+  // Partition constructors into always-kept runtime ctors vs prunable test-registration ctors.
+  std::unordered_set<ModuleId> allowed;
+  std::unordered_set<ModuleId> seen_test_mods;
+  std::vector<std::pair<ModuleId, std::string>> test_candidates;
+  for (const auto& c : ctors) {
+    if (c.priority < 65535) {
+      allowed.insert(c.module_id);
+      continue;
+    }
+    auto desc = manifest.getModule(c.module_id);
+    if (!desc.has_value() || !isTestRegistrationFile(desc->file_path)) {
+      allowed.insert(c.module_id);
+      continue;
+    }
+    if (seen_test_mods.insert(c.module_id).second) {
+      test_candidates.emplace_back(c.module_id, desc->file_path);
+    }
+  }
+  std::erase_if(test_candidates, [&](const auto& p) {
+    return allowed.contains(p.first);
+  });
+  if (test_candidates.empty()) return std::nullopt;
+
+  // Collect guest argv view for role and --gtest_filter detection.
+  std::vector<std::string> argv_view;
+  if (!cfg.guest_argv.empty()) {
+    argv_view = cfg.guest_argv;
+  } else {
+    for (int i = 0; i < argc; ++i) {
+      argv_view.emplace_back(argv[i]);
+    }
+  }
+
+  ProcessRole role = cfg.role;
+  const ProcessRole detected = detectProcessRole(argv_view, /*is_chrome_launcher=*/false);
+  if (detected != ProcessRole::Standalone) {
+    role = detected;
+  }
+
+  // Case A: Chromium child subprocesses never run gtest suites.
+  if (role == ProcessRole::Zygote || role == ProcessRole::Renderer ||
+      role == ProcessRole::Gpu || role == ProcessRole::Utility) {
+    LLVMVM_LOG_INFO("vm", "ctor prune (" << processRoleToString(role) << "): kept "
+                                         << allowed.size() << ", pruned "
+                                         << test_candidates.size()
+                                         << " test-registration ctor modules");
+    return allowed;
+  }
+
+  // Case B: Selective --gtest_filter pruning in test runner processes.
+  std::optional<std::string_view> filter_expr;
+  for (size_t i = 0; i < argv_view.size(); ++i) {
+    std::string_view a = argv_view[i];
+    if (a == "--gtest_list_tests") {
+      return std::nullopt;
+    }
+    if (a.starts_with("--gtest_filter=")) {
+      filter_expr = a.substr(15);
+    } else if (a == "--gtest_filter" && i + 1 < argv_view.size()) {
+      filter_expr = argv_view[i + 1];
+      ++i;
+    }
+  }
+  if (!filter_expr.has_value()) return std::nullopt;
+
+  auto needles_opt = parsePositiveGtestNeedles(*filter_expr);
+  if (!needles_opt.has_value()) return std::nullopt;
+  const auto& needles = *needles_opt;
+
+  std::vector<std::string> needles_norm;
+  needles_norm.reserve(needles.size() * 2);
+  for (const auto& n : needles) {
+    std::string norm = toLowerStripUnderscores(n);
+    std::string stem = deriveSuiteStem(norm);
+    if (!norm.empty()) needles_norm.push_back(std::move(norm));
+    if (!stem.empty()) needles_norm.push_back(std::move(stem));
+  }
+
+  std::unordered_set<ModuleId> unmatched_candidates;
+  size_t kept_tests = 0;
+  for (const auto& [mid, path] : test_candidates) {
+    const std::string path_norm = toLowerStripUnderscores(path);
+    bool matched = false;
+    for (const auto& n : needles_norm) {
+      if (!n.empty() && path_norm.find(n) != std::string::npos) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) {
+      allowed.insert(mid);
+      ++kept_tests;
+    } else {
+      unmatched_candidates.insert(mid);
+    }
+  }
+
+  if (!unmatched_candidates.empty()) {
+    auto sym_matches =
+        manifest.collectModulesMatchingPatterns(unmatched_candidates, needles);
+    for (ModuleId mid : sym_matches) {
+      allowed.insert(mid);
+      ++kept_tests;
+    }
+  }
+
+  const size_t pruned = test_candidates.size() - kept_tests;
+  LLVMVM_LOG_INFO("vm", "ctor prune (--gtest_filter): kept "
+                            << allowed.size() << " (" << kept_tests
+                            << " matching test), pruned " << pruned
+                            << " unrelated test-registration ctor modules");
+  return allowed;
 }
 
 }  // namespace
@@ -531,12 +783,17 @@ Result<int> LLVMVM::runMain(int argc, char** argv) {
   }
 
   // 1. Materialize and execute static constructors in strict (priority, link_order) order.
+  //    In Chromium test binaries, prune unrelated *_unittest/*_browsertest/*_apitest ctors
+  //    for --gtest_filter runs and for child subprocesses (--type=zygote/renderer/gpu/utility).
+  const auto allowed_ctors = computeAllowedCtorModules(*manifest_, cfg_, argc, argv);
+  const auto* allowed_ptr = allowed_ctors.has_value() ? &(*allowed_ctors) : nullptr;
   if (cfg_.tier_policy == TierPolicy::Tier1Only) {
-    if (auto err = jit_->materializeConstructors(init_runner_.get()); err) {
+    if (auto err = jit_->materializeConstructors(init_runner_.get(), allowed_ptr); err) {
       return err;
     }
   } else {
     for (const auto& ctor : manifest_->getConstructors()) {
+      if (allowed_ptr && !allowed_ptr->contains(ctor.module_id)) continue;
       if (auto err = materializeModuleForActivePolicy(ctor.module_id); err) {
         return err;
       }

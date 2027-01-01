@@ -33,6 +33,29 @@ inline uint64_t manifestSymbolHash(std::string_view name) {
   return h == 0 ? 1 : h;
 }
 
+inline char asciiToLower(char c) {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool containsCaseInsensitive(std::string_view haystack, std::string_view lower_needle) {
+  if (lower_needle.empty()) return true;
+  if (haystack.size() < lower_needle.size()) return false;
+  const size_t limit = haystack.size() - lower_needle.size();
+  const char first = lower_needle[0];
+  for (size_t i = 0; i <= limit; ++i) {
+    if (asciiToLower(haystack[i]) != first) continue;
+    bool match = true;
+    for (size_t j = 1; j < lower_needle.size(); ++j) {
+      if (asciiToLower(haystack[i + j]) != lower_needle[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 ManifestReader::~ManifestReader() { close(); }
@@ -357,6 +380,60 @@ std::unordered_set<std::string> ManifestReader::getNativeTlsSymbols() const {
     if (!s.empty()) out.emplace(s);
   }
   return out;
+}
+
+void ManifestReader::forEachSymbol(
+    const std::function<void(std::string_view name, ModuleId mod_id, SymbolKind kind)>& fn) const {
+  if (!header_ || !fn || header_->sym_table_capacity == 0 || header_->sym_count == 0) return;
+  const uint32_t cap = header_->sym_table_capacity;
+  const uint8_t* base = mapped_data_ + header_->sym_table_offset;
+  for (uint32_t i = 0; i < cap; ++i) {
+    ManifestSymbolEntry entry {};
+    std::memcpy(&entry, base + static_cast<size_t>(i) * sizeof(ManifestSymbolEntry), sizeof(entry));
+    if (entry.name_hash == 0) continue;
+    fn(getString(entry.name_str_off), entry.module_id, static_cast<SymbolKind>(entry.kind));
+  }
+}
+
+std::unordered_set<ModuleId> ManifestReader::collectModulesMatchingPatterns(
+    const std::unordered_set<ModuleId>& candidate_mods,
+    const std::vector<std::string>& needles) const {
+  std::unordered_set<ModuleId> matched;
+  if (!header_ || candidate_mods.empty() || needles.empty() ||
+      header_->sym_table_capacity == 0 || header_->sym_count == 0) {
+    return matched;
+  }
+
+  std::vector<std::string> lower_needles;
+  lower_needles.reserve(needles.size());
+  for (const auto& n : needles) {
+    if (n.empty()) continue;
+    std::string ln;
+    ln.reserve(n.size());
+    for (char c : n) ln.push_back(asciiToLower(c));
+    lower_needles.push_back(std::move(ln));
+  }
+  if (lower_needles.empty()) return matched;
+
+  const uint32_t cap = header_->sym_table_capacity;
+  const uint8_t* base = mapped_data_ + header_->sym_table_offset;
+  for (uint32_t i = 0; i < cap; ++i) {
+    ManifestSymbolEntry entry {};
+    std::memcpy(&entry, base + static_cast<size_t>(i) * sizeof(ManifestSymbolEntry), sizeof(entry));
+    if (entry.name_hash == 0) continue;
+    if (matched.count(entry.module_id) != 0) continue;
+    if (candidate_mods.count(entry.module_id) == 0) continue;
+
+    std::string_view sym_name = getString(entry.name_str_off);
+    for (const auto& ln : lower_needles) {
+      if (containsCaseInsensitive(sym_name, ln)) {
+        matched.insert(entry.module_id);
+        if (matched.size() == candidate_mods.size()) return matched;
+        break;
+      }
+    }
+  }
+  return matched;
 }
 
 }  // namespace llvmvm::index

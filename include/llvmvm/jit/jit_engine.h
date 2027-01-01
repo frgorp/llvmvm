@@ -86,9 +86,13 @@ class JITEngine {
   // into the guest ORC JITDylib, wiring trampolines, globals, and ctors.
   Error materializeModule(ModuleId module_id);
 
-  // Materializes all constructor-bearing modules in parallel across compile_threads,
+  // Materializes constructor-bearing modules in parallel across compile_threads,
   // populating `init_runner` with resolved constructor pointers in priority order.
-  Error materializeConstructors(InitRunner* init_runner);
+  // When `allowed_ctor_modules` is non-null, only ctor modules present in that set
+  // are materialized and registered (used for selective test-constructor pruning).
+  Error materializeConstructors(
+      InitRunner* init_runner,
+      const std::unordered_set<ModuleId>* allowed_ctor_modules = nullptr);
 
   // Looks up or lazily materializes `symbol_name`, returning its canonical address
   // (StubAddr for functions, data address for globals/vtables).

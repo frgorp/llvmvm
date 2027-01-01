@@ -54,6 +54,7 @@ void printUsage(const char* prog) {
       << "  -l<lib> / --lib=<lib>       Additional external shared library\n"
       << "  --rpath=<dir>               Additional RPATH directory for external .so loading\n"
       << "  --interpose-malloc          Allow guest malloc/free interposition (default: off)\n"
+      << "  --no-gtest-ctor-prune       Disable selective test-ctor pruning for --gtest_filter/subprocesses\n"
       << "  -v / --verbose              Enable verbose diagnostic output\n";
 }
 
@@ -302,6 +303,8 @@ int main(int argc, char** argv) {
       cfg.rpaths.emplace_back(v);
     } else if (arg == "--interpose-malloc") {
       cfg.interpose_malloc = true;
+    } else if (arg == "--no-gtest-ctor-prune") {
+      setenv("LLVMVM_NO_GTEST_CTOR_PRUNE", "1", 1);
     } else if (arg == "-v" || arg == "--verbose") {
       cfg.verbose = true;
     } else if (arg.starts_with("-")) {

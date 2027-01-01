@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""M3 Regression: --gtest_filter and subprocess-role selective test-registration ctor pruning."""
+
+from __future__ import annotations
+
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from common import toolchain as tc
+
+
+ALL_CTORS = {"runtime", "helper_suite", "prio200", "foo_ut", "bar_ut", "baz_bt", "renamed_api"}
+BASE_CTORS = {"runtime", "helper_suite", "prio200"}
+
+
+def run_case(
+    bins: tc.BuildBins,
+    manifest: Path,
+    tmp: Path,
+    name: str,
+    vm_flags: list[str],
+    guest_args: list[str],
+    expected: set[str],
+    extra_env: dict[str, str] | None = None,
+    tier: int = 1,
+    expected_dep: int = 77,
+) -> None:
+    _, _, env = tc.make_session_env(tmp, session_id=f"prune-{name}")
+    if extra_env:
+        env.update(extra_env)
+    cmd = [
+        str(bins.llvmvm), "run", f"--tier={tier}", "--no-cache",
+        *vm_flags, str(manifest), "--", *guest_args,
+    ]
+    res = tc.run_cmd(cmd, env=env)
+    out = res.stdout.strip()
+    assert out.startswith("ctors=") and ";dep=" in out, f"[{name}] unexpected stdout: {out!r}"
+    ctors_part, dep_part = out.split(";dep=", 1)
+    got = {tok for tok in ctors_part[6:].split(",") if tok}
+    got_dep = int(dep_part)
+    print(f"[{name}] got={sorted(got)} dep={got_dep}")
+    assert got_dep == expected_dep, f"[{name}] dep mismatch: expected {expected_dep}, got {got_dep}"
+    assert got == expected, f"[{name}] ctor mismatch!\n  expected: {sorted(expected)}\n  got:      {sorted(got)}"
+
+
+def main() -> int:
+    bins = tc.locate_build_bins(tc.parse_build_dir_arg(sys.argv[1:]), need_ctl=False)
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m3_gtest_prune_"))
+    try:
+        # Shared POD ctor log (zero-init in .bss so prio=200 ctor can write safely!)
+        tc.write_text(
+            tmp / "runtime_lib.cc",
+            r"""#include <cstring>
+extern "C" char g_ctor_log[512];
+char g_ctor_log[512];
+
+extern "C" void log_ctor(const char* tag) {
+  if (g_ctor_log[0] != '\0') {
+    std::strncat(g_ctor_log, ",", sizeof(g_ctor_log) - std::strlen(g_ctor_log) - 1);
+  }
+  std::strncat(g_ctor_log, tag, sizeof(g_ctor_log) - std::strlen(g_ctor_log) - 1);
+}
+
+__attribute__((constructor)) static void ctor_runtime() {
+  log_ctor("runtime");
+}
+""",
+        )
+
+        # Support test-suite helper (_test_suite.o): MUST NEVER be pruned!
+        tc.write_text(
+            tmp / "helper_test_suite.cc",
+            r"""extern "C" void log_ctor(const char* tag);
+__attribute__((constructor)) static void ctor_helper_suite() { log_ctor("helper_suite"); }
+""",
+        )
+
+        # High-priority (< 65535) ctor inside a *_unittest.o: MUST NEVER be pruned!
+        tc.write_text(
+            tmp / "prio_unittest.cc",
+            r"""extern "C" void log_ctor(const char* tag);
+__attribute__((constructor(200))) static void ctor_prio200() { log_ctor("prio200"); }
+extern "C" void PrioOnlySuite_Test() {}
+""",
+        )
+
+        # Default-priority (65535) test-registration modules.
+        # foo_unittest calls bar_helper() inside its ctor so bar_unittest is loaded as a
+        # dependency even when pruned — verifying excluded modules' ctors stay unregistered!
+        tc.write_text(
+            tmp / "foo_unittest.cc",
+            r"""extern "C" void log_ctor(const char* tag);
+extern "C" int bar_helper();
+extern "C" int g_foo_saw_bar;
+int g_foo_saw_bar = 0;
+__attribute__((constructor)) static void ctor_foo() {
+  g_foo_saw_bar = bar_helper();
+  if (g_foo_saw_bar == 77) {
+    log_ctor("foo_ut");
+  }
+}
+extern "C" void FooSuite_TestAlpha() {}
+""",
+        )
+        tc.write_text(
+            tmp / "bar_unittest.cc",
+            r"""extern "C" void log_ctor(const char* tag);
+__attribute__((constructor)) static void ctor_bar() { log_ctor("bar_ut"); }
+extern "C" int bar_helper() { return 77; }
+extern "C" void BarSuite_TestBeta() {}
+""",
+        )
+        tc.write_text(
+            tmp / "baz_browsertest.cc",
+            r"""extern "C" void log_ctor(const char* tag);
+__attribute__((constructor)) static void ctor_baz() { log_ctor("baz_bt"); }
+extern "C" void BazSuite_TestGamma() {}
+""",
+        )
+        # File name intentionally does NOT mention SpecialWidget -> tests manifest symbol matching!
+        tc.write_text(
+            tmp / "renamed_apitest.cc",
+            r"""extern "C" void log_ctor(const char* tag);
+__attribute__((constructor)) static void ctor_renamed() { log_ctor("renamed_api"); }
+extern "C" void SpecialWidgetApiTest_Run() {}
+""",
+        )
+
+        tc.write_text(
+            tmp / "main.cc",
+            r"""#include <cstdio>
+extern "C" char g_ctor_log[512];
+extern "C" int bar_helper();
+int main() {
+  std::printf("ctors=%s;dep=%d\n", g_ctor_log, bar_helper());
+  return 0;
+}
+""",
+        )
+
+        names = [
+            "main",
+            "runtime_lib",
+            "helper_test_suite",
+            "prio_unittest",
+            "foo_unittest",
+            "bar_unittest",
+            "baz_browsertest",
+            "renamed_apitest",
+        ]
+        objs = [tc.compile_cxx_bitcode(tmp / f"{n}.cc", tmp / f"{n}.o") for n in names]
+
+        manifest = tmp / "gtest_prune.llvmvm.manifest"
+        tc.run_cmd([
+            str(bins.llvmvm_index),
+            "-o", str(manifest),
+            "--base-dir", str(tmp),
+            *[str(o) for o in objs],
+            "-lstdc++",
+        ])
+
+        # 0. No --gtest_filter -> runs all ctors
+        run_case(bins, manifest, tmp, "no-filter", [], [], ALL_CTORS)
+
+        # 1. Single suite filter -> prunes unrelated *_unittest / *_browsertest / *_apitest
+        #    (bar_unittest is still loaded as a dependency of foo_unittest & main, without running ctor_bar!)
+        run_case(bins, manifest, tmp, "foo-only", [], ["--gtest_filter=FooSuite.*"], BASE_CTORS | {"foo_ut"})
+
+        # 1b. Same filter under --tier=0 (non-Tier1Only branch)
+        run_case(bins, manifest, tmp, "foo-tier0", [], ["--gtest_filter=FooSuite.*"], BASE_CTORS | {"foo_ut"}, tier=0)
+
+        # 2. Symbol-name match (file is renamed_apitest.o, symbol is SpecialWidgetApiTest_Run)
+        run_case(bins, manifest, tmp, "symbol-match", [], ["--gtest_filter=SpecialWidgetApiTest.Run"], BASE_CTORS | {"renamed_api"})
+
+        # 2b. Space-separated, case-insensitive --gtest_filter
+        run_case(bins, manifest, tmp, "symbol-space-ci", [], ["--gtest_filter", "specialwidgetapitest.run"], BASE_CTORS | {"renamed_api"})
+
+        # 2c. Parameterized gtest filter (Instantiation/Suite.Case/0)
+        run_case(bins, manifest, tmp, "param-suite", [], ["--gtest_filter=All/BazSuite.TestGamma/0"], BASE_CTORS | {"baz_bt"})
+
+        # 3. Multi-pattern positive filter with negative exclusion suffix
+        run_case(
+            bins, manifest, tmp, "multi-neg", [],
+            ["--gtest_filter=FooSuite.*:BazSuite.*-BarSuite.Noise"],
+            BASE_CTORS | {"foo_ut", "baz_bt"},
+        )
+
+        # 3b. Negative-only filter (no positive patterns) -> runs all ctors
+        run_case(bins, manifest, tmp, "neg-only", [], ["--gtest_filter=-BarSuite.*"], ALL_CTORS)
+
+        # 4. Catch-all wildcards -> run all ctors
+        run_case(bins, manifest, tmp, "catchall-star", [], ["--gtest_filter=*"], ALL_CTORS)
+        run_case(bins, manifest, tmp, "catchall-dot", [], ["--gtest_filter=*.*"], ALL_CTORS)
+        run_case(bins, manifest, tmp, "catchall-mixed", [], ["--gtest_filter=FooSuite.*:*"], ALL_CTORS)
+
+        # 5. --gtest_list_tests -> runs all ctors (never hides tests from discovery)
+        run_case(
+            bins, manifest, tmp, "list-tests", [],
+            ["--gtest_filter=FooSuite.*", "--gtest_list_tests"],
+            ALL_CTORS,
+        )
+
+        # 6a. CLI opt-out --no-gtest-ctor-prune -> runs all ctors
+        run_case(
+            bins, manifest, tmp, "cli-opt-out", ["--no-gtest-ctor-prune"],
+            ["--gtest_filter=FooSuite.*"],
+            ALL_CTORS,
+        )
+
+        # 6b. Env opt-out LLVMVM_NO_GTEST_CTOR_PRUNE=1 -> runs all ctors
+        run_case(
+            bins, manifest, tmp, "env-opt-out", [],
+            ["--gtest_filter=FooSuite.*"],
+            ALL_CTORS,
+            extra_env={"LLVMVM_NO_GTEST_CTOR_PRUNE": "1"},
+        )
+
+        # 7. Subprocess child roles -> prune ALL default-prio test ctors
+        run_case(bins, manifest, tmp, "role-zygote", [], ["--type=zygote"], BASE_CTORS)
+        run_case(bins, manifest, tmp, "role-renderer", [], ["--type=renderer"], BASE_CTORS)
+        run_case(bins, manifest, tmp, "role-gpu", [], ["--type=gpu-process"], BASE_CTORS)
+        run_case(bins, manifest, tmp, "role-utility", [], ["--type=utility"], BASE_CTORS)
+
+        print("PASS: m3_gtest_ctor_prune (all 18 gtest_filter & subprocess-role pruning cases verified)")
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

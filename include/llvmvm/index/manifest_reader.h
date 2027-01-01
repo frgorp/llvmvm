@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -79,6 +80,16 @@ class ManifestReader {
 
   // Set of symbol names defined as native ELF STT_TLS (must bypass EmulatedTLS).
   std::unordered_set<std::string> getNativeTlsSymbols() const;
+
+  // Iterates all occupied buckets in the mmap'd symbol table (zero heap allocations).
+  void forEachSymbol(
+      const std::function<void(std::string_view name, ModuleId mod_id, SymbolKind kind)>& fn) const;
+
+  // Returns the subset of `candidate_mods` that define at least one symbol whose name
+  // matches any needle in `needles` (ASCII case-insensitive substring search).
+  std::unordered_set<ModuleId> collectModulesMatchingPatterns(
+      const std::unordered_set<ModuleId>& candidate_mods,
+      const std::vector<std::string>& needles) const;
 
  private:
   std::string_view getString(uint32_t offset) const;

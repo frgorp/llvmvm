@@ -78,6 +78,7 @@ llvmvm_add_py_test(m3_tls_and_hotswap            integration/m3_tls_and_hotswap.
 llvmvm_add_py_test(m3_dlopen_weak_sections       integration/m3_dlopen_weak_sections.py       "integration;m3" 120)
 llvmvm_add_py_test(m3_zlib_isolation             integration/m3_zlib_isolation.py             "integration;m3" 120)
 llvmvm_add_py_test(m3_multiprocess_fork_launcher integration/m3_multiprocess_fork_launcher.py "integration;m3" 120)
+llvmvm_add_py_test(m3_gtest_ctor_prune           integration/m3_gtest_ctor_prune.py           "integration;m3" 120)
 
 # M4 Chromium End-to-End Gates
 llvmvm_add_py_test(m4_base_unittests            chrome/m4_base_unittests.py            "chrome;m4" 360)
