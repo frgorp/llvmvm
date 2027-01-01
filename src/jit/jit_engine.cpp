@@ -3060,10 +3060,10 @@ struct JITEngine::Impl {
         uint32_t prio = 0;
         if (parseInitArrayPriority(Sec.getName(), &prio)) {
           has_init_array = true;
+          // Compilers usually emit .init_array* without any symbol, and JITLink
+          // dead-strips blocks that no live symbol covers.
           for (auto* B : Sec.blocks()) {
-            for (auto* S : Sec.symbols()) {
-              if (&S->getBlock() == B) S->setLive(true);
-            }
+            G->addAnonymousSymbol(*B, 0, B->getSize(), false, /*IsLive=*/true);
           }
         }
       }

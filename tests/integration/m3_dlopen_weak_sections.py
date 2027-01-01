@@ -22,6 +22,22 @@ def main() -> int:
             'extern "C" int plugin_magic(int x) { return x * 10 + 7; }\n',
         )
 
+        # Native ELF (.o, non-bitcode) TU with anonymous .init_array.150 and .init_array ctors
+        # (no symbols covering the .init_array* blocks — verifies JITLink does not dead-strip them).
+        tc.write_text(
+            tmp / "native_ctor.cc",
+            r"""
+extern "C" void record_order(const char* tag);
+
+__attribute__((constructor(150))) static void ctor_native_150() {
+  record_order("native150");
+}
+__attribute__((constructor)) static void ctor_native_def() {
+  record_order("nativeDef");
+}
+""",
+        )
+
         # Second TU contributing to custom ELF section `mysec` + priority 101 ctor
         tc.write_text(
             tmp / "sec_b.cc",
@@ -151,7 +167,7 @@ int main() {
               plug_val, weak_is_null, sec_count, sec_weight_sum);
   std::fflush(stdout);
 
-  if (std::strcmp(g_order, "ctor101,ctor200,ctorDef,main") != 0 ||
+  if (std::strcmp(g_order, "ctor101,native150,ctor200,ctorDef,nativeDef,main") != 0 ||
       g_localtime_override_hits < 1 || year_ok != 1 ||
       dlsym_val != 43 || plug_val != 57 || weak_is_null != 1 ||
       sec_count != 2 || sec_weight_sum != 300) {
@@ -165,6 +181,13 @@ int main() {
         tc.compile_shared_lib(tmp / "plugin.cc", tmp / "libplugin_m3.so", cpp=True, exceptions=False)
         sec_b_o = tc.compile_cxx_bitcode(tmp / "sec_b.cc", tmp / "sec_b.o")
         main_o = tc.compile_cxx_bitcode(tmp / "main.cc", tmp / "main.o")
+        native_ctor_o = tmp / "native_ctor.o"
+        gcc_flags = [f"--gcc-install-dir={tc.GCC_INSTALL_DIR}"] if tc.GCC_INSTALL_DIR else []
+        tc.run_cmd([
+            tc.CLANGXX, *gcc_flags, "-std=c++23", "-fPIC", "-O2", "-fno-lto",
+            "-c", str(tmp / "native_ctor.cc"), "-o", str(native_ctor_o),
+        ])
+        assert native_ctor_o.read_bytes()[:4] == b"\x7fELF", "expected native ELF object for native_ctor.o"
 
         manifest = tmp / "shims.llvmvm.manifest"
         tc.run_cmd([
@@ -173,6 +196,7 @@ int main() {
             "--base-dir", str(tmp),
             str(main_o),
             str(sec_b_o),
+            str(native_ctor_o),
             f"-Wl,-rpath={tmp}",
             "-lstdc++",
             "-ldl",
@@ -185,7 +209,7 @@ int main() {
         )
         lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
         print("Shims output:\n" + "\n".join(lines))
-        assert any("order=ctor101,ctor200,ctorDef,main" in ln for ln in lines)
+        assert any("order=ctor101,native150,ctor200,ctorDef,nativeDef,main" in ln for ln in lines)
         assert any("year_ok=1 dlsym=43 plug=57 weak_null=1 sec_cnt=2 sec_sum=300" in ln for ln in lines)
         # Verify LIFO atexit order: ATEXIT_2 must appear before ATEXIT_1!
         idx2 = next((i for i, l in enumerate(lines) if l == "ATEXIT_2"), -1)
