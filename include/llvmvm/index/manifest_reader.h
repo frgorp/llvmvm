@@ -96,7 +96,6 @@ class ManifestReader {
 
   const uint8_t* mapped_data_ = nullptr;
   size_t mapped_size_ = 0;
-  int fd_ = -1;
   const ManifestHeader* header_ = nullptr;
 };
 

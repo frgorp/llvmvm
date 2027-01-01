@@ -217,6 +217,9 @@ ControlServer::ControlServer(const VMConfig& cfg,
 ControlServer::~ControlServer() { stop(); }
 
 ProcessRole ControlServer::detectCurrentRole() const {
+  if (passive_) {
+    return ProcessRole::Zygote;
+  }
   // Check LIVE /proc/self/cmdline FIRST (handles Chromium Zygote children that rewrite
   // argv via SetProcessTitleFromCommandLine after fork()!).
   auto self_argv = readProcCmdlineArgv();
@@ -362,6 +365,24 @@ Error ControlServer::start() {
 }
 
 void ControlServer::stop() {
+  {
+    std::lock_guard<std::mutex> lock(srv_mu_);
+    if (passive_) {
+      passive_ = false;
+      if (listen_fd_ >= 0) {
+        close(listen_fd_);
+        listen_fd_ = -1;
+      }
+      if (owner_pid_ == static_cast<int32_t>(getpid())) {
+        removeDescriptorFiles();
+      }
+      socket_path_.clear();
+      desc_path_.clear();
+      owner_pid_ = 0;
+      return;
+    }
+  }
+
   std::unique_ptr<std::thread> thread_to_join;
   int wake_w = -1;
   {
@@ -403,6 +424,142 @@ void ControlServer::stop() {
   }
 }
 
+Error ControlServer::startPassive() {
+  std::lock_guard<std::mutex> lock(srv_mu_);
+  if (running_.load(std::memory_order_acquire) || passive_) {
+    return Error::success();
+  }
+
+  const int32_t pid = static_cast<int32_t>(getpid());
+  owner_pid_ = pid;
+  started_at_sec_ = nowEpochSeconds();
+
+  const std::string base_dir =
+      cfg_.control_dir.empty() ? defaultControlBaseDir() : cfg_.control_dir;
+
+  if (!cfg_.session_id.empty()) {
+    session_id_ = cfg_.session_id;
+  } else if (const char* env_sess = std::getenv("LLVMVM_SESSION"); env_sess && *env_sess) {
+    session_id_ = env_sess;
+  } else {
+    session_id_ = "session-" + std::to_string(pid) + "-" + std::to_string(nowEpochMillis());
+  }
+  setenv("LLVMVM_SESSION", session_id_.c_str(), 0);
+
+  session_dir_ = base_dir + "/" + session_id_;
+  std::error_code ec;
+  std::filesystem::create_directories(session_dir_, ec);
+  if (ec) {
+    return Error::make(ErrorCode::IOError,
+                       "failed to create control session dir '" + session_dir_ +
+                           "': " + ec.message());
+  }
+  chmod(session_dir_.c_str(), 0700);
+
+  socket_path_ = session_dir_ + "/proc-" + std::to_string(pid) + ".sock";
+  desc_path_ = session_dir_ + "/proc-" + std::to_string(pid) + ".json";
+
+  if (socket_path_.size() >= sizeof(sockaddr_un::sun_path)) {
+    return Error::make(ErrorCode::InvalidArgument,
+                       "control socket path exceeds sun_path limit: " + socket_path_);
+  }
+
+  unlink(socket_path_.c_str());
+
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) {
+    return Error::make(ErrorCode::IOError,
+                       std::string("ControlServer socket() failed: ") + std::strerror(errno));
+  }
+  if (fd < 3) {
+    int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (moved < 0) {
+      int err = errno;
+      close(fd);
+      return Error::make(ErrorCode::IOError,
+                         std::string("ControlServer fcntl(F_DUPFD_CLOEXEC) failed: ") +
+                             std::strerror(err));
+    }
+    close(fd);
+    fd = moved;
+  }
+
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, socket_path_.c_str(), sizeof(addr.sun_path) - 1);
+
+  if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+    int err = errno;
+    close(fd);
+    return Error::make(ErrorCode::IOError,
+                       "ControlServer bind(" + socket_path_ + ") failed: " + std::strerror(err));
+  }
+  chmod(socket_path_.c_str(), 0600);
+
+  if (listen(fd, 32) != 0) {
+    int err = errno;
+    close(fd);
+    unlink(socket_path_.c_str());
+    return Error::make(ErrorCode::IOError,
+                       std::string("ControlServer listen() failed: ") + std::strerror(err));
+  }
+
+  listen_fd_ = fd;
+  passive_ = true;
+  deferred_for_zygote_ = false;
+  running_.store(false, std::memory_order_release);
+  writeDescriptorFile();
+  return Error::success();
+}
+
+int ControlServer::listenFd() const {
+  std::lock_guard<std::mutex> lock(srv_mu_);
+  return listen_fd_;
+}
+
+void ControlServer::handleIncomingClient(int timeout_ms) {
+  int lfd = -1;
+  {
+    std::lock_guard<std::mutex> lock(srv_mu_);
+    if (!passive_ || listen_fd_ < 0) return;
+    lfd = listen_fd_;
+  }
+
+  if (timeout_ms <= 0) timeout_ms = 1000;
+  while (true) {
+    int cfd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+    if (cfd < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+      break;
+    }
+
+    std::string line;
+    if (readLineWithTimeout(cfd, line, timeout_ms) && !line.empty()) {
+      std::string resp = handleJsonRpcRequest(line);
+      resp.push_back('\n');
+      (void)sendAll(cfd, resp, timeout_ms);
+    }
+    close(cfd);
+  }
+}
+
+void ControlServer::stopPassive() {
+  std::lock_guard<std::mutex> lock(srv_mu_);
+  if (!passive_) return;
+  passive_ = false;
+  if (listen_fd_ >= 0) {
+    close(listen_fd_);
+    listen_fd_ = -1;
+  }
+  if (owner_pid_ == static_cast<int32_t>(getpid())) {
+    removeDescriptorFiles();
+  }
+  socket_path_.clear();
+  desc_path_.clear();
+  owner_pid_ = 0;
+}
+
 void ControlServer::beforeFork() {
   srv_mu_.lock();
 }
@@ -429,6 +586,18 @@ void ControlServer::afterForkChild() {
       close(pfd);
       pfd = -1;
     }
+  }
+
+  const bool was_passive = passive_;
+  passive_ = false;
+  if (was_passive) {
+    running_.store(false, std::memory_order_release);
+    deferred_for_zygote_ = false;
+    socket_path_.clear();
+    desc_path_.clear();
+    owner_pid_ = 0;
+    srv_mu_.unlock();
+    return;
   }
 
   const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
@@ -722,6 +891,10 @@ std::string ControlServer::handleJsonRpcRequest(std::string_view line) {
     }
 
     SwapOptions opts;
+    opts.run_new_ctors = !passive_;
+    if (const auto* v = params.get("run_new_ctors"); v && v->isBool()) {
+      opts.run_new_ctors = v->asBool();
+    }
     if (const auto* v = params.get("allow_state_reset"); v && v->isBool()) {
       opts.allow_state_reset = v->asBool();
     }
@@ -741,6 +914,14 @@ std::string ControlServer::handleJsonRpcRequest(std::string_view line) {
     }
 
     auto res = hotswap_->swapModules(inputs, opts);
+    if (res.ok && post_swap_cb_) {
+      std::vector<std::string> swapped_paths;
+      swapped_paths.reserve(inputs.size());
+      for (const auto& in : inputs) {
+        if (!in.bitcode_path.empty()) swapped_paths.push_back(in.bitcode_path);
+      }
+      post_swap_cb_(swapped_paths, res);
+    }
     updateProcessDescriptor();
     return makeJsonRpcResult(id, swapResultToJson(res));
   }

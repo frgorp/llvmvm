@@ -55,6 +55,22 @@ struct WarmsetData {
   std::vector<std::string> resolved_symbols;
 };
 
+struct PreloadedFileStamp {
+  std::string path;
+  int64_t mtime_sec = 0;
+  int64_t mtime_nsec = 0;
+  int64_t size = -1;  // Negative if the file could not be stat'ed.
+  bool operator==(const PreloadedFileStamp&) const = default;
+  static PreloadedFileStamp read(std::string path);
+};
+
+struct StalePreloadedFile {
+  std::string path;
+  PreloadedFileStamp old_stamp;
+  PreloadedFileStamp new_stamp;
+  bool missing = false;
+};
+
 struct WarmsetPreloadStats {
   size_t requested_modules = 0;
   size_t matched_modules = 0;       // Requested modules present in the current manifest
@@ -158,6 +174,10 @@ class JITEngine {
 
   // True if any source file loaded by preloadWarmset() changed or disappeared since.
   bool hasStalePreloadedFiles() const;
+  // Snapshot all changed files before a swap. Commit only those exact stamps on success,
+  // so a second rebuild during compilation remains visible to the next check.
+  std::vector<StalePreloadedFile> collectStalePreloadedFiles() const;
+  void updatePreloadedFileStamps(const std::vector<PreloadedFileStamp>& updated);
 
   // Reclaims an orc::ResourceTracker handle once EpochReclaimer proves quiescence.
   void reclaimResource(hotswap::GenerationResourceHandle handle);

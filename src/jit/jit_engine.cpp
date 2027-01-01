@@ -364,7 +364,6 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     char* rw_alias = nullptr;  // Same as guest_base for RW pool; separate mmap for RX/R memfd.
     size_t size = 0;
     size_t offset = 0;
-    int memfd = -1;
     bool is_shared_memfd = false;
     bool full = false;
     uint32_t active_writers = 0;
@@ -401,7 +400,6 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
           if (s.is_shared_memfd && s.rw_alias && s.rw_alias != MAP_FAILED) {
             ::munmap(s.rw_alias, s.size);
           }
-          if (s.memfd >= 0) ::close(s.memfd);
           if (s.guest_base && s.size > 0 && arena_) {
             (void)arena_->freeJitPages(s.guest_base, s.size);
           }
@@ -416,10 +414,6 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     if (pm_rw_alias_ && pm_rw_alias_ != MAP_FAILED) {
       ::munmap(pm_rw_alias_, pm_size_);
       pm_rw_alias_ = nullptr;
-    }
-    if (pm_memfd_ >= 0) {
-      ::close(pm_memfd_);
-      pm_memfd_ = -1;
     }
     if (pm_base_ && pm_size_ > 0 && arena_) {
       (void)arena_->freeJitPages(pm_base_, pm_size_);
@@ -456,7 +450,9 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
                                PROT_READ | PROT_WRITE,
                                MAP_SHARED | MAP_FIXED, fd, 0);
           if (guest == guest_base) {
-            pm_memfd_ = fd;
+            // Both mappings retain the backing object. Don't retain a descriptor number
+            // that a forked worker can later replace with a guest IPC endpoint.
+            ::close(fd);
             pm_base_ = guest_base;
             pm_rw_alias_ = static_cast<char*>(rw);
             pm_size_ = kProtectedMemorySlabSize;
@@ -824,7 +820,7 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
   }
 
   void ensurePmForkPrivateLocked() {
-    if (pm_memfd_ < 0 || !pm_base_ || !pm_rw_alias_ || pm_rw_alias_ == pm_base_) {
+    if (!pm_base_ || !pm_rw_alias_ || pm_rw_alias_ == pm_base_) {
       return;
     }
     const int32_t cur_pid = static_cast<int32_t>(::getpid());
@@ -851,14 +847,12 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     const int guest_prot = was_ro ? PROT_READ : (PROT_READ | PROT_WRITE);
     void* new_guest = ::mmap(pm_base_, pm_size_, guest_prot,
                              MAP_SHARED | MAP_FIXED, new_fd, 0);
+    ::close(new_fd);
     if (new_guest != pm_base_) {
       ::munmap(new_rw, pm_size_);
-      ::close(new_fd);
       return;
     }
     ::munmap(pm_rw_alias_, pm_size_);
-    ::close(pm_memfd_);
-    pm_memfd_ = new_fd;
     pm_rw_alias_ = static_cast<char*>(new_rw);
     pm_creator_pid_ = cur_pid;
 #endif
@@ -976,10 +970,6 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
           ::munmap(s.rw_alias, s.size);
           s.rw_alias = nullptr;
         }
-        if (s.memfd >= 0) {
-          ::close(s.memfd);
-          s.memfd = -1;
-        }
         s.full = true;
         s.active_writers = 0;
       }
@@ -990,10 +980,6 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     if (s.is_shared_memfd && s.rw_alias && s.rw_alias != MAP_FAILED) {
       ::munmap(s.rw_alias, s.size);
       s.rw_alias = nullptr;
-    }
-    if (s.memfd >= 0) {
-      ::close(s.memfd);
-      s.memfd = -1;
     }
   }
 
@@ -1067,14 +1053,13 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
                                  MAP_SHARED | MAP_FIXED, fd, 0);
             if (guest == guest_base) {
               ns.rw_alias = static_cast<char*>(rw);
-              ns.memfd = fd;
               ns.is_shared_memfd = true;
             } else {
               ::munmap(rw, kGen1SlabSize);
             }
           }
         }
-        if (!ns.is_shared_memfd) ::close(fd);
+        ::close(fd);  // The guest and writer mappings outlive the descriptor.
       }
 #endif
       if (!ns.is_shared_memfd) {
@@ -1114,7 +1099,6 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
   bool slab_disabled_ = false;
 
   std::mutex pm_mu_;
-  int pm_memfd_ = -1;
   char* pm_base_ = nullptr;
   char* pm_rw_alias_ = nullptr;
   size_t pm_size_ = 0;
@@ -1518,6 +1502,18 @@ Result<std::unique_ptr<llvm::MemoryBuffer>> emitObjectFromModule(
 
 }  // namespace
 
+PreloadedFileStamp PreloadedFileStamp::read(std::string path) {
+  PreloadedFileStamp stamp;
+  struct stat st{};
+  if (::stat(path.c_str(), &st) == 0) {
+    stamp.mtime_sec = st.st_mtim.tv_sec;
+    stamp.mtime_nsec = st.st_mtim.tv_nsec;
+    stamp.size = st.st_size;
+  }
+  stamp.path = std::move(path);
+  return stamp;
+}
+
 // ============================================================================
 // JITEngine::Impl
 // ============================================================================
@@ -1695,14 +1691,6 @@ struct JITEngine::Impl {
     // Any symbol this module's LinkGraph defines in guest_jd_. Looking it up to Ready emits
     // the whole graph. Null if every exported symbol lost to another module.
     llvm::orc::SymbolStringPtr probe_sym;
-  };
-
-  struct PreloadedFileStamp {
-    std::string path;
-    int64_t mtime_sec = -1;
-    int64_t mtime_nsec = 0;
-    int64_t size = -1;
-    bool operator==(const PreloadedFileStamp&) const = default;
   };
 
   // Custom JITLink Plugin wiring:
@@ -4368,16 +4356,11 @@ struct JITEngine::Impl {
   // Warmset preload
   // ==========================================================================
 
-  static PreloadedFileStamp stampFile(std::string path) {
-    PreloadedFileStamp s;
-    struct stat st{};
-    if (::stat(path.c_str(), &st) == 0) {
-      s.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
-      s.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
-      s.size = static_cast<int64_t>(st.st_size);
-    }
-    s.path = std::move(path);
-    return s;
+  std::string preloadPath(const index::ModuleDescriptor& desc) const {
+    std::string path = moduleSourceFile(desc);
+    std::error_code ec;
+    auto absolute = std::filesystem::absolute(path, ec);
+    return ec ? path : absolute.lexically_normal().string();
   }
 
   uint32_t preloadThreadCount(size_t work_items) const {
@@ -4585,9 +4568,9 @@ struct JITEngine::Impl {
         auto desc = manifest_->getModule(mid);
         if (!desc || !wanted.erase(desc->canonical_id)) continue;
         mods.push_back(mid);
-        std::string path = moduleSourceFile(*desc);
+        std::string path = preloadPath(*desc);
         auto [it, inserted] = stamps.try_emplace(path);
-        if (inserted) it->second = stampFile(std::move(path));
+        if (inserted) it->second = PreloadedFileStamp::read(std::move(path));
       }
     }
     st.matched_modules = mods.size();
@@ -4674,10 +4657,10 @@ struct JITEngine::Impl {
       for (ModuleId mid : loaded) {
         auto desc = manifest_->getModule(mid);
         if (!desc) continue;
-        std::string path = moduleSourceFile(*desc);
+        std::string path = preloadPath(*desc);
         auto [it, inserted] = stamps.try_emplace(path);
         if (!inserted) continue;
-        it->second = stampFile(std::move(path));
+        it->second = PreloadedFileStamp::read(std::move(path));
         const auto& s = it->second;
         stale |= s.size < 0 ||
                  std::pair(s.mtime_sec, s.mtime_nsec) >=
@@ -4709,23 +4692,51 @@ struct JITEngine::Impl {
     return st;
   }
 
-  bool hasStalePreloadedFiles() const {
+  bool scanPreloadedFiles(std::vector<StalePreloadedFile>* changes) const {
     std::lock_guard<std::mutex> lock(preload_mu_);
-    if (preload_raced_with_writer_) return true;
+    if (preload_raced_with_writer_) {
+      // A dependency was stamped too late to identify a consistent starting image.
+      if (changes) changes->push_back({{}, {}, {}, true});
+      return true;
+    }
     const size_t n = preloaded_files_.size();
     constexpr size_t kBlock = 256;
+    const size_t blocks = (n + kBlock - 1) / kBlock;
+    // Preserve the fast early exit for callers that only need a yes/no answer. For
+    // hotswap, collect per-block results so workers never mutate the same vector.
+    std::vector<std::vector<StalePreloadedFile>> dirty(changes ? blocks : 0);
     std::atomic<bool> stale{false};
-    parallelFor((n + kBlock - 1) / kBlock, n >= 1024 ? 8 : 1, [&](size_t b) {
+    parallelFor(blocks, n >= 1024 ? 8 : 1, [&](size_t b) {
       const size_t end = std::min(n, (b + 1) * kBlock);
-      for (size_t i = b * kBlock;
-           i < end && !stale.load(std::memory_order_relaxed); ++i) {
+      for (size_t i = b * kBlock; i < end; ++i) {
+        if (!changes && stale.load(std::memory_order_relaxed)) break;
         const auto& old = preloaded_files_[i];
-        if (old.size < 0 || !(stampFile(old.path) == old)) {
-          stale.store(true, std::memory_order_relaxed);
+        auto current = PreloadedFileStamp::read(old.path);
+        if (old.size >= 0 && current == old) continue;
+        stale.store(true, std::memory_order_relaxed);
+        if (changes) {
+          bool missing = old.size < 0 || current.size < 0;
+          dirty[b].push_back({old.path, old, std::move(current), missing});
         }
       }
     });
+    for (auto& block : dirty) {
+      for (auto& change : block) changes->push_back(std::move(change));
+    }
     return stale.load(std::memory_order_relaxed);
+  }
+
+  void updatePreloadedFileStamps(const std::vector<PreloadedFileStamp>& updated) {
+    if (updated.empty()) return;
+    std::unordered_map<std::string_view, const PreloadedFileStamp*> by_path;
+    for (const auto& stamp : updated) {
+      if (stamp.size >= 0) by_path[stamp.path] = &stamp;
+    }
+    std::lock_guard<std::mutex> lock(preload_mu_);
+    for (auto& old : preloaded_files_) {
+      auto it = by_path.find(old.path);
+      if (it != by_path.end()) old = *it->second;
+    }
   }
 
   WarmsetData exportWarmset(
@@ -5455,7 +5466,17 @@ WarmsetPreloadStats JITEngine::preloadWarmset(const WarmsetData& ws) {
 }
 
 bool JITEngine::hasStalePreloadedFiles() const {
-  return impl_->hasStalePreloadedFiles();
+  return impl_->scanPreloadedFiles(nullptr);
+}
+
+std::vector<StalePreloadedFile> JITEngine::collectStalePreloadedFiles() const {
+  std::vector<StalePreloadedFile> changes;
+  impl_->scanPreloadedFiles(&changes);
+  return changes;
+}
+
+void JITEngine::updatePreloadedFileStamps(const std::vector<PreloadedFileStamp>& updated) {
+  impl_->updatePreloadedFileStamps(updated);
 }
 
 void JITEngine::reclaimResource(hotswap::GenerationResourceHandle handle) {

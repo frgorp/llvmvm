@@ -923,9 +923,15 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
     GenerationId generation = 1;
   };
 
+  struct DeferredCtorEntry {
+    std::string symbol_name;
+    void (*raw_fn)() = nullptr;
+  };
+
   std::vector<PendingSlotCommit> pending_commits;
   std::vector<std::pair<void**, void*>> pending_vtable_patches;
   std::vector<RetiredGeneration> pending_retirements;
+  std::vector<DeferredCtorEntry> pending_deferred_ctors;
 
   for (auto& sm : staged) {
     if (sm.validation_only && !sm.has_vtable_override_diff) {
@@ -953,9 +959,35 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
       }
     }
 
-    // 4b. Execute newly introduced static constructors before exposing new code.
-    for (auto ctor : sm.artifact.new_ctors) {
-      if (ctor) ctor();
+    // 4b. Execute newly introduced static constructors before exposing new code,
+    //     or defer genuinely new ctors when swapping pre-main() (e.g. persistent zygote).
+    if (opts.run_new_ctors) {
+      for (auto ctor : sm.artifact.new_ctors) {
+        if (ctor) ctor();
+      }
+    } else {
+      for (auto ctor : sm.artifact.new_ctors) {
+        if (!ctor) continue;
+        bool had_existing_symbol = false;
+        std::string ctor_sym;
+        for (const auto& [fn_name, fn_addr, _tier] : sm.artifact.compiled_functions) {
+          if (fn_addr == reinterpret_cast<void*>(ctor)) {
+            if (ctor_sym.empty()) ctor_sym = fn_name;
+            // Check MetadataStore (not TrampolineTable) because Phase 3 pre-allocates
+            // trampoline slots for brand-new functions before Phase 4b runs, whereas
+            // MetadataStore is only updated in Phase 5 after commit.
+            if (metadata_->getSymbol(fn_name).has_value()) {
+              had_existing_symbol = true;
+              break;
+            }
+          }
+        }
+        // Existing gen-1 ctors are already registered in the manifest/MetadataStore, so
+        // post-fork InitRunner invokes their gen >= 2 body automatically via the stub.
+        // Only genuinely new ctors (absent from MetadataStore pre-commit) need deferred replay.
+        if (had_existing_symbol) continue;
+        pending_deferred_ctors.push_back({std::move(ctor_sym), ctor});
+      }
     }
 
     // 4c. Snapshot existing live slots belonging to this module for O(1) rollback.
@@ -1090,6 +1122,23 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
     metadata_->updateSymbolBinding(c.symbol_name, c.slot, trampolines_->getStubAddr(c.slot),
                                    c.new_impl_addr, c.tier, c.generation);
     result.swapped_symbols.push_back(c.symbol_name);
+  }
+
+  // Expose deferred new constructors only after atomic commit succeeds. Prefer the
+  // canonical trampoline stub so subsequent swaps/rollbacks automatically retarget them.
+  if (!pending_deferred_ctors.empty()) {
+    result.deferred_new_ctors.reserve(pending_deferred_ctors.size());
+    for (const auto& dc : pending_deferred_ctors) {
+      void (*fn)() = dc.raw_fn;
+      if (!dc.symbol_name.empty()) {
+        if (auto slot = trampolines_->lookupSlot(dc.symbol_name); slot.has_value()) {
+          if (void* stub = trampolines_->getStubAddr(*slot)) {
+            fn = reinterpret_cast<void (*)()>(stub);
+          }
+        }
+      }
+      if (fn) result.deferred_new_ctors.push_back(fn);
+    }
   }
 
   // Retire outgoing generations (tagged with new_epoch so reclamation & O(1) rollback work).

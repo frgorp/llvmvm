@@ -50,9 +50,20 @@ class LLVMVM : public hotswap::ISwapBackend {
 
   // Pre-main() test zygote warmset support:
   Result<jit::WarmsetPreloadStats> preloadWarmsetFile(const std::string& path);
+  Result<jit::WarmsetPreloadStats> preloadWarmsetFiles(const std::vector<std::string>& paths);
   Error saveWarmsetFile(const std::string& path, size_t min_bitcode_modules = 1000) const;
   bool isWarmsetStale() const;
+  bool isManifestStale() const;
+  std::vector<jit::StalePreloadedFile> collectStalePreloadedFiles() const;
+  void updatePreloadedFileStamps(const std::vector<jit::PreloadedFileStamp>& updated);
+  void appendDeferredSwapCtors(const std::vector<void (*)()>& ctors);
   void resetForForkedChild(std::vector<std::string> guest_argv, ProcessRole role);
+
+  // Single-threaded zygote control: service requests in the caller's poll loop.
+  Error startPassiveControlServer();
+  int passiveControlListenFd() const;
+  void handlePassiveControlClient(int timeout_ms = 1000);
+  void stopPassiveControlServer();
 
   // ISwapBackend implementation (invoked by HotswapManager / ControlServer):
   Result<hotswap::ModuleMetadataExtract> inspectCandidateBitcode(
@@ -83,6 +94,7 @@ class LLVMVM : public hotswap::ISwapBackend {
   hotswap::ControlServer* controlServer() { return control_.get(); }
 
  private:
+  std::unique_ptr<hotswap::ControlServer> makeControlServer();
   Error prepareManifest();
   Error loadExternalLibraries();
   Error materializeModuleTier0(ModuleId id);
@@ -122,6 +134,8 @@ class LLVMVM : public hotswap::ISwapBackend {
   std::unique_ptr<interp::IRInterpreter> interp_;
   std::unique_ptr<hotswap::HotswapManager> hotswap_;
   std::unique_ptr<hotswap::ControlServer> control_;
+  bool passive_control_ = false;
+  std::vector<void (*)()> deferred_swap_ctors_;
 
   mutable std::mutex vm_mu_;
   std::unordered_set<ModuleId> tier0_loaded_modules_;

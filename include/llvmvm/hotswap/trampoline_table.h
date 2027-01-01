@@ -65,7 +65,7 @@ class TrampolineTable {
 
   uint32_t slotCount() const;
   uint32_t capacity() const { return max_slots_; }
-  bool usingDualMapping() const { return tramp_memfd_ >= 0 && stub_rw_alias_ != nullptr; }
+  bool usingDualMapping() const { return stub_rw_alias_ != nullptr; }
 
  private:
   static constexpr size_t kLazyHeaderBytes = 16;  // [0..7] = asm_entry pointer, [8..15] = pad
@@ -97,13 +97,11 @@ class TrampolineTable {
   uint32_t max_slots_ = 0;
 
   // memfd dual-mapping for canonical trampolines: stub_base_ (RX) + stub_rw_alias_ (RW).
-  int tramp_memfd_ = -1;
   uint8_t* stub_rw_alias_ = nullptr;
   size_t tramp_backing_size_ = 0;
   int32_t creator_pid_ = 0;
 
   // memfd dual-mapping for per-slot lazy-entry stubs: lazy_rx_base_ (RX) + lazy_rw_alias_ (RW).
-  int lazy_memfd_ = -1;
   uint8_t* lazy_rx_base_ = nullptr;
   uint8_t* lazy_rw_alias_ = nullptr;
   size_t lazy_backing_size_ = 0;

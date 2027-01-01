@@ -44,10 +44,6 @@ TrampolineTable::~TrampolineTable() {
     munmap(stub_rw_alias_, tramp_backing_size_);
     stub_rw_alias_ = nullptr;
   }
-  if (tramp_memfd_ >= 0) {
-    close(tramp_memfd_);
-    tramp_memfd_ = -1;
-  }
   if (lazy_rx_base_ && lazy_rx_base_ != MAP_FAILED) {
     munmap(lazy_rx_base_, lazy_backing_size_);
     lazy_rx_base_ = nullptr;
@@ -55,10 +51,6 @@ TrampolineTable::~TrampolineTable() {
   if (lazy_rw_alias_ && lazy_rw_alias_ != MAP_FAILED) {
     munmap(lazy_rw_alias_, lazy_backing_size_);
     lazy_rw_alias_ = nullptr;
-  }
-  if (lazy_memfd_ >= 0) {
-    close(lazy_memfd_);
-    lazy_memfd_ = -1;
   }
   if (fork_sentinel_) {
     munmap(fork_sentinel_, kPageSize);
@@ -152,18 +144,15 @@ Error TrampolineTable::initialize(VMArena* arena) {
         void* rx = mmap(stub_base_, tramp_backing_size_, PROT_READ | PROT_EXEC,
                         MAP_SHARED | MAP_FIXED, fd, 0);
         if (rx == stub_base_) {
-          tramp_memfd_ = fd;
           stub_rw_alias_ = static_cast<uint8_t*>(rw);
         } else {
           munmap(rw, tramp_backing_size_);
-          close(fd);
         }
-      } else {
-        close(fd);
       }
-    } else {
-      close(fd);
     }
+    // The mappings keep the backing object alive. A forked worker can replace this
+    // descriptor number with guest IPC before it first emits a private trampoline.
+    close(fd);
   }
 
   // 2. Dual-map per-slot lazy-entry stub pool via sparse memfd (0 physical RAM until used!):
@@ -183,7 +172,6 @@ Error TrampolineTable::initialize(VMArena* arena) {
         void* lrx = mmap(nullptr, lazy_backing_size_, PROT_READ | PROT_EXEC,
                          MAP_SHARED, lfd, 0);
         if (lrx != MAP_FAILED) {
-          lazy_memfd_ = lfd;
           lazy_rw_alias_ = static_cast<uint8_t*>(lrw);
           lazy_rx_base_ = static_cast<uint8_t*>(lrx);
           void* cur_entry = lazy_resolver_entry_.load(std::memory_order_acquire);
@@ -192,21 +180,17 @@ Error TrampolineTable::initialize(VMArena* arena) {
           committed_lazy_bytes_ = kLazyHeaderBytes;
         } else {
           munmap(lrw, lazy_backing_size_);
-          close(lfd);
         }
-      } else {
-        close(lfd);
       }
-    } else {
-      close(lfd);
     }
+    close(lfd);
   }
 
   return Error::success();
 }
 
 Error TrampolineTable::ensureForkPrivateDualMapLocked() {
-  if (tramp_memfd_ < 0 || !stub_rw_alias_) {
+  if (!stub_rw_alias_) {
     return Error::success();
   }
   if (fork_sentinel_ && fork_sentinel_[0] == 1) {
@@ -252,8 +236,7 @@ Error TrampolineTable::ensureForkPrivateDualMapLocked() {
   }
 
   munmap(stub_rw_alias_, tramp_backing_size_);
-  close(tramp_memfd_);
-  tramp_memfd_ = new_fd;
+  close(new_fd);
   stub_rw_alias_ = static_cast<uint8_t*>(new_rw);
   creator_pid_ = cur_pid;
   if (fork_sentinel_) fork_sentinel_[0] = 1;
@@ -261,7 +244,7 @@ Error TrampolineTable::ensureForkPrivateDualMapLocked() {
 }
 
 Error TrampolineTable::ensureLazyForkPrivateDualMapLocked() {
-  if (lazy_memfd_ < 0 || !lazy_rw_alias_ || !lazy_rx_base_) {
+  if (!lazy_rw_alias_ || !lazy_rx_base_) {
     return Error::success();
   }
   if (fork_sentinel_ && fork_sentinel_[1] == 1) {
@@ -305,8 +288,7 @@ Error TrampolineTable::ensureLazyForkPrivateDualMapLocked() {
   }
 
   munmap(lazy_rw_alias_, lazy_backing_size_);
-  close(lazy_memfd_);
-  lazy_memfd_ = new_fd;
+  close(new_fd);
   lazy_rw_alias_ = static_cast<uint8_t*>(new_rw);
   lazy_creator_pid_ = cur_pid;
   if (fork_sentinel_) fork_sentinel_[1] = 1;
@@ -391,7 +373,7 @@ Error TrampolineTable::emitStubLocked(SlotId slot) {
   const size_t offset = static_cast<size_t>(slot) * kStubStrideBytes;
   const size_t end_offset = offset + kStubStrideBytes;
 
-  if (tramp_memfd_ >= 0 && stub_rw_alias_) {
+  if (stub_rw_alias_) {
     if (auto err = ensureForkPrivateDualMapLocked(); err) {
       return err;
     }

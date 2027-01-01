@@ -22,6 +22,7 @@
 #include "llvmvm/ir/passes.h"
 #include "llvmvm/jit/crash_handler.h"
 #include "llvmvm/jit/symbol_registry.h"
+#include "llvmvm/vm/zygote_fd_util.h"
 
 extern char** environ;
 
@@ -449,16 +450,7 @@ Error LLVMVM::initialize() {
       trampolines_.get(), metadata_.get(), reclaimer_.get(), this);
 
   if (cfg_.enable_control_server) {
-    control_ = std::make_unique<hotswap::ControlServer>(
-        cfg_, metadata_.get(), hotswap_.get());
-    control_->setSymbolizer(
-        [this](uint64_t address) -> std::optional<hotswap::SymbolizedAddress> {
-          auto info = jit_->symbols().lookup(static_cast<uintptr_t>(address));
-          if (!info) return std::nullopt;
-          return hotswap::SymbolizedAddress{std::move(info->symbol), std::move(info->demangled),
-                                            std::move(info->module), address - info->start,
-                                            info->generation};
-        });
+    control_ = makeControlServer();
     if (auto err = control_->start(); err) return err;
   }
 
@@ -467,6 +459,60 @@ Error LLVMVM::initialize() {
   if (cfg_.enable_crash_symbolizer) jit::CrashHandler::install();
   initialized_ = true;
   return Error::success();
+}
+
+std::unique_ptr<hotswap::ControlServer> LLVMVM::makeControlServer() {
+  auto server = std::make_unique<hotswap::ControlServer>(cfg_, metadata_.get(), hotswap_.get());
+  server->setSymbolizer(
+      [this](uint64_t address) -> std::optional<hotswap::SymbolizedAddress> {
+        auto info = jit_->symbols().lookup(static_cast<uintptr_t>(address));
+        if (!info) return std::nullopt;
+        return hotswap::SymbolizedAddress{std::move(info->symbol), std::move(info->demangled),
+                                          std::move(info->module), address - info->start,
+                                          info->generation};
+      });
+  return server;
+}
+
+Error LLVMVM::startPassiveControlServer() {
+  if (passive_control_) return Error::success();
+  if (!initialized_ || control_) {
+    return Error::make(ErrorCode::InvalidArgument,
+                       "passive control requires an initialized VM without a control thread");
+  }
+  auto server = makeControlServer();
+  server->setPostSwapCallback(
+      [this](const std::vector<std::string>& paths, const hotswap::SwapResult& result) {
+        appendDeferredSwapCtors(result.deferred_new_ctors);
+        // Don't reapply an explicit swap on the next fork, including after rollback.
+        std::vector<jit::PreloadedFileStamp> updated;
+        for (const auto& path : paths) {
+          std::error_code ec;
+          auto absolute = std::filesystem::absolute(path, ec);
+          if (ec) continue;
+          updated.push_back(jit::PreloadedFileStamp::read(absolute.lexically_normal().string()));
+        }
+        updatePreloadedFileStamps(updated);
+      });
+  if (auto err = server->startPassive(); err) return err;
+  control_ = std::move(server);
+  passive_control_ = true;
+  return Error::success();
+}
+
+int LLVMVM::passiveControlListenFd() const {
+  return passive_control_ ? control_->listenFd() : -1;
+}
+
+void LLVMVM::handlePassiveControlClient(int timeout_ms) {
+  if (passive_control_) control_->handleIncomingClient(timeout_ms);
+}
+
+void LLVMVM::stopPassiveControlServer() {
+  if (!passive_control_) return;
+  control_->stopPassive();
+  control_.reset();
+  passive_control_ = false;
 }
 
 Error LLVMVM::prepareManifest() {
@@ -847,6 +893,11 @@ Result<int> LLVMVM::runMain(int argc, char** argv) {
     return err;
   }
 
+  // Constructors introduced by pre-main swaps have no entry in the original manifest.
+  // Their trampoline addresses persist in the server, but run once per forked child.
+  for (auto ctor : deferred_swap_ctors_) ctor();
+  deferred_swap_ctors_.clear();
+
   // 2. Locate and materialize the entry symbol (`main` by default).
   std::string entry_sym = cfg_.entry_symbol;
   if (entry_sym.empty()) {
@@ -892,6 +943,7 @@ void LLVMVM::shutdown() {
   if (shims_) {
     shims_->runExitHandlers();
   }
+  stopPassiveControlServer();
   if (control_) {
     control_->stop();
   }
@@ -908,38 +960,14 @@ void LLVMVM::shutdown() {
 }
 
 Result<jit::WarmsetPreloadStats> LLVMVM::preloadWarmsetFile(const std::string& path) {
-  if (!initialized_) {
-    if (auto err = initialize(); err) return err;
-  }
-  std::ifstream in(path);
-  if (!in) {
-    return Error::make(ErrorCode::IOError,
-                       "failed to open warmset file '" + path + "'");
-  }
+  return preloadWarmsetFiles({path});
+}
 
+Result<jit::WarmsetPreloadStats> LLVMVM::preloadWarmsetFiles(
+    const std::vector<std::string>& paths) {
+  if (auto err = initialize(); err) return err;
   jit::WarmsetData ws;
-  std::string line;
-  bool saw_header = false;
-  while (std::getline(in, line)) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.empty() || line[0] == '#') continue;
-    if (!saw_header) {
-      if (line != "LLVMWS01") {
-        return Error::make(ErrorCode::ParseError,
-                           "invalid warmset header in '" + path + "' (expected LLVMWS01)");
-      }
-      saw_header = true;
-      continue;
-    }
-    if (line.starts_with("M ") && line.size() > 2) {
-      ws.module_canonical_ids.emplace_back(line.substr(2));
-    } else if (line.starts_with("S ") && line.size() > 2) {
-      ws.resolved_symbols.emplace_back(line.substr(2));
-    }
-  }
-  if (!saw_header) {
-    return Error::make(ErrorCode::ParseError, "empty warmset file '" + path + "'");
-  }
+  if (auto err = mergeWarmsetFiles(paths, ws); err) return err;
   return jit_->preloadWarmset(ws);
 }
 
@@ -1000,6 +1028,10 @@ Error LLVMVM::saveWarmsetFile(const std::string& path, size_t min_bitcode_module
 }
 
 bool LLVMVM::isWarmsetStale() const {
+  return isManifestStale() || (jit_ && jit_->hasStalePreloadedFiles());
+}
+
+bool LLVMVM::isManifestStale() const {
   if (manifest_stat_valid_ && !cfg_.manifest_path.empty()) {
     struct stat st {};
     if (stat(cfg_.manifest_path.c_str(), &st) != 0) return true;
@@ -1009,13 +1041,32 @@ bool LLVMVM::isWarmsetStale() const {
       return true;
     }
   }
-  if (jit_ && jit_->hasStalePreloadedFiles()) {
-    return true;
-  }
   return false;
 }
 
+std::vector<jit::StalePreloadedFile> LLVMVM::collectStalePreloadedFiles() const {
+  return jit_->collectStalePreloadedFiles();
+}
+
+void LLVMVM::updatePreloadedFileStamps(const std::vector<jit::PreloadedFileStamp>& updated) {
+  jit_->updatePreloadedFileStamps(updated);
+}
+
+void LLVMVM::appendDeferredSwapCtors(const std::vector<void (*)()>& ctors) {
+  for (auto ctor : ctors) {
+    if (ctor && std::find(deferred_swap_ctors_.begin(), deferred_swap_ctors_.end(), ctor) ==
+                    deferred_swap_ctors_.end()) {
+      deferred_swap_ctors_.push_back(ctor);
+    }
+  }
+}
+
 void LLVMVM::resetForForkedChild(std::vector<std::string> guest_argv, ProcessRole role) {
+  // The atfork hook already closed the listener. Never publish the parent's descriptor.
+  if (passive_control_) {
+    control_.reset();
+    passive_control_ = false;
+  }
   cfg_.guest_argv = std::move(guest_argv);
   cfg_.role = role;
   if (const char* env_sess = std::getenv("LLVMVM_SESSION"); env_sess && *env_sess) {

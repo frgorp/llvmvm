@@ -113,6 +113,7 @@ struct SwapOptions {
   bool allow_state_reset = false;
   bool force_breaking = false;
   bool parallel_compile = true;     // Inspect & compile multi-module batches concurrently
+  bool run_new_ctors = true;        // Set false in pre-main() zygote; returns deferred_new_ctors
   std::optional<Tier> target_tier;  // Force swapped functions to Tier 0 or Tier 1
   std::optional<uint8_t> codegen_opt_level;  // Optional override (0=FastISel, 1=Less, 2=Default)
 };
@@ -186,6 +187,9 @@ struct SwapResult {
   EpochId new_epoch = 0;
   std::vector<std::string> swapped_modules;
   std::vector<std::string> swapped_symbols;
+  // Populated when SwapOptions::run_new_ctors == false (pre-main() zygote swaps):
+  // genuinely new static constructors deferred for post-fork execution in runMain().
+  std::vector<void (*)()> deferred_new_ctors;
   std::vector<CompatibilityDiff> diagnostics;
   std::string error_message;
   SwapTimings timings;

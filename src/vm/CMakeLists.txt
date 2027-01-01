@@ -2,6 +2,7 @@
 add_library(llvmvm_vm STATIC
   vm.cpp
   test_zygote.cpp
+  zygote_fd_util.cpp
 )
 target_link_libraries(llvmvm_vm PUBLIC
   llvmvm_core

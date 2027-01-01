@@ -99,7 +99,7 @@ Error ManifestReader::open(const std::string& manifest_path) {
                            std::strerror(err));
   }
 
-  fd_ = fd;
+  ::close(fd);  // The mapping owns the backing file independently of its descriptor.
   mapped_data_ = static_cast<const uint8_t*>(ptr);
   mapped_size_ = map_size;
   header_ = reinterpret_cast<const ManifestHeader*>(mapped_data_);
@@ -167,12 +167,8 @@ void ManifestReader::close() {
   if (mapped_data_ != nullptr && mapped_size_ > 0) {
     ::munmap(const_cast<uint8_t*>(mapped_data_), mapped_size_);
   }
-  if (fd_ >= 0) {
-    ::close(fd_);
-  }
   mapped_data_ = nullptr;
   mapped_size_ = 0;
-  fd_ = -1;
   header_ = nullptr;
 }
 

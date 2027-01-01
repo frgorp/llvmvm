@@ -56,8 +56,20 @@ class ControlServer {
   using Symbolizer = std::function<std::optional<SymbolizedAddress>(uint64_t address)>;
   void setSymbolizer(Symbolizer symbolizer) { symbolizer_ = std::move(symbolizer); }
 
+  // Optional hook invoked after a successful `swap` JSON-RPC with the swapped input
+  // bitcode paths and SwapResult (e.g. passive zygote stamp refresh & deferred ctors).
+  using PostSwapCallback = std::function<void(const std::vector<std::string>& swapped_paths,
+                                              const SwapResult& result)>;
+  void setPostSwapCallback(PostSwapCallback cb) { post_swap_cb_ = std::move(cb); }
+
   Error start();
   void stop();
+
+  // Single-threaded passive mode for pre-main() test zygote poll() loops (zero threads).
+  Error startPassive();
+  int listenFd() const;
+  void handleIncomingClient(int timeout_ms = 1000);
+  void stopPassive();
 
   // pthread_atfork hooks so forked Chromium children close parent's FD and spawn
   // their own proc-<child_pid>.sock cleanly.
@@ -84,6 +96,7 @@ class ControlServer {
   MetadataStore* metadata_;
   HotswapManager* hotswap_;
   Symbolizer symbolizer_;
+  PostSwapCallback post_swap_cb_;
 
   std::string session_id_;
   std::string session_dir_;
@@ -94,6 +107,7 @@ class ControlServer {
   int listen_fd_ = -1;
   int wake_pipe_[2] = {-1, -1};
   std::atomic<bool> running_{false};
+  bool passive_ = false;
   bool deferred_for_zygote_ = false;
   bool after_zygote_fork_ = false;
   std::atomic<ProcessRole> last_written_role_{ProcessRole::Standalone};
