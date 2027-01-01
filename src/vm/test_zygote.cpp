@@ -23,9 +23,12 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "llvmvm/vm/vm.h"
+#include "llvmvm/vm/zygote_fd_util.h"
 
 extern char** environ;
 
@@ -39,6 +42,11 @@ constexpr uint32_t kMaxPayloadBytes = 16U * 1024U * 1024U;
 constexpr uint8_t kStatusOk = 0;
 constexpr uint8_t kStatusStale = 1;
 constexpr uint8_t kStatusForkError = 2;
+constexpr uint8_t kStatusStarted = 3;
+
+bool sameFileStamp(const jit::PreloadedFileStamp& a, const jit::PreloadedFileStamp& b) {
+  return a.mtime_sec == b.mtime_sec && a.mtime_nsec == b.mtime_nsec && a.size == b.size;
+}
 
 void clientTermHandler(int sig) {
   _exit(128 + sig);
@@ -177,16 +185,9 @@ struct ClientRequest {
   std::string cwd;
   std::vector<std::string> argv;
   std::vector<std::string> envp;
-  int fds[3] = {-1, -1, -1};
+  std::vector<InheritedFd> fds;
 
-  void closeFds() {
-    for (int& fd : fds) {
-      if (fd >= 0) {
-        close(fd);
-        fd = -1;
-      }
-    }
-  }
+  void closeFds() { closeInheritedFds(fds); }
 };
 
 enum class RecvReqStatus {
@@ -212,18 +213,10 @@ RecvReqStatus recvClientRequest(int cfd, ClientRequest& req) {
     break;
   }
 
-  uint8_t hdr[4] = {};
-  struct iovec iov {hdr, sizeof(hdr)};
-  alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 3)] = {};
-  struct msghdr msg {};
-  msg.msg_iov = &iov;
-  msg.msg_iovlen = 1;
-  msg.msg_control = cbuf;
-  msg.msg_controllen = sizeof(cbuf);
-
+  uint8_t hdr_bytes[sizeof(ZygoteHeader)] = {};
   ssize_t n = 0;
   while (true) {
-    n = recvmsg(cfd, &msg, MSG_CMSG_CLOEXEC);
+    n = recv(cfd, hdr_bytes, sizeof(hdr_bytes), 0);
     if (n < 0 && errno == EINTR) continue;
     break;
   }
@@ -233,47 +226,29 @@ RecvReqStatus recvClientRequest(int cfd, ClientRequest& req) {
   }
   if (n < 0) return RecvReqStatus::Error;
 
-  // Extract SCM_RIGHTS FDs (close any extras if malformed).
-  std::vector<int> got_fds;
-  for (struct cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr; cm = CMSG_NXTHDR(&msg, cm)) {
-    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-      size_t payload_bytes = cm->cmsg_len - CMSG_LEN(0);
-      size_t count = payload_bytes / sizeof(int);
-      const auto* fdp = reinterpret_cast<const int*>(CMSG_DATA(cm));
-      for (size_t i = 0; i < count; ++i) {
-        got_fds.push_back(fdp[i]);
-      }
-    }
-  }
-  auto closeGot = [&]() {
-    for (int f : got_fds) {
-      if (f >= 0) close(f);
-    }
-    got_fds.clear();
-  };
-
-  if ((msg.msg_flags & MSG_CTRUNC) || got_fds.size() != 3) {
-    closeGot();
-    return RecvReqStatus::Error;
-  }
-  for (int i = 0; i < 3; ++i) req.fds[i] = got_fds[i];
-
-  if (static_cast<size_t>(n) < sizeof(hdr)) {
-    if (!readExactTimeout(cfd, hdr + n, sizeof(hdr) - static_cast<size_t>(n), deadline)) {
-      req.closeFds();
+  if (static_cast<size_t>(n) < sizeof(hdr_bytes)) {
+    if (!readExactTimeout(cfd, hdr_bytes + n, sizeof(hdr_bytes) - static_cast<size_t>(n),
+                          deadline)) {
       return RecvReqStatus::Error;
     }
   }
 
-  uint32_t payload_len = 0;
-  std::memcpy(&payload_len, hdr, 4);
-  if (payload_len == 0 || payload_len > kMaxPayloadBytes) {
+  ZygoteHeader hdr;
+  std::memcpy(&hdr, hdr_bytes, sizeof(hdr));
+  if (std::memcmp(hdr.magic, kZygoteMagic, 4) != 0 ||
+      hdr.payload_len == 0 || hdr.payload_len > kMaxPayloadBytes ||
+      hdr.fd_count > kMaxZygoteFds) {
+    return RecvReqStatus::Error;
+  }
+
+  if (!recvFdsChunked(cfd, hdr.fd_count, req.fds, deadline) ||
+      req.fds.size() != hdr.fd_count) {
     req.closeFds();
     return RecvReqStatus::Error;
   }
 
-  std::vector<uint8_t> payload(payload_len);
-  if (!readExactTimeout(cfd, payload.data(), payload_len, deadline)) {
+  std::vector<uint8_t> payload(hdr.payload_len);
+  if (!readExactTimeout(cfd, payload.data(), hdr.payload_len, deadline)) {
     req.closeFds();
     return RecvReqStatus::Error;
   }
@@ -307,6 +282,15 @@ RecvReqStatus recvClientRequest(int cfd, ClientRequest& req) {
       return RecvReqStatus::Error;
     }
   }
+  for (uint32_t i = 0; i < hdr.fd_count; ++i) {
+    uint32_t target_fd = 0;
+    if (!readU32(payload.data(), payload.size(), off, target_fd) ||
+        target_fd > static_cast<uint32_t>(INT32_MAX)) {
+      req.closeFds();
+      return RecvReqStatus::Error;
+    }
+    req.fds[i].target_fd = static_cast<int>(target_fd);
+  }
   if (off != payload.size()) {
     req.closeFds();
     return RecvReqStatus::Error;
@@ -314,40 +298,26 @@ RecvReqStatus recvClientRequest(int cfd, ClientRequest& req) {
   return RecvReqStatus::Ok;
 }
 
-// Safely installs received FDs onto 0, 1, 2 without clobbering any overlapping FD numbers.
-void installStdFdsInChild(int fds[3]) {
-  for (int i = 0; i < 3; ++i) {
-    if (fds[i] >= 0 && fds[i] < 3) {
-      int moved = fcntl(fds[i], F_DUPFD_CLOEXEC, 3);
-      if (moved >= 0) {
-        close(fds[i]);
-        fds[i] = moved;
-      }
-    }
-  }
-  for (int i = 0; i < 3; ++i) {
-    if (fds[i] >= 0) {
-      while (dup2(fds[i], i) < 0 && errno == EINTR) {}
-    }
-  }
-  for (int i = 0; i < 3; ++i) {
-    if (fds[i] >= 3) {
-      close(fds[i]);
-      fds[i] = -1;
-    }
-  }
-}
-
-void applyChildEnvironment(const std::vector<std::string>& envp) {
+void applyChildEnvironment(const std::vector<std::string>& envp,
+                           bool allow_subproc_roles,
+                           const std::string& self_socket_path) {
   clearenv();
+  bool subproc_disabled = false;
   for (const auto& kv : envp) {
     size_t eq = kv.find('=');
     if (eq == std::string::npos || eq == 0) continue;
     std::string key = kv.substr(0, eq);
     if (key == "LLVMVM_TEST_ZYGOTE_SOCK") continue;
-    setenv(key.c_str(), kv.c_str() + eq + 1, 1);
+    const char* val = kv.c_str() + eq + 1;
+    if (key == "LLVMVM_SUBPROC_ZYGOTE" && std::string_view(val) == "0") {
+      subproc_disabled = true;
+    }
+    setenv(key.c_str(), val, 1);
   }
   unsetenv("LLVMVM_TEST_ZYGOTE_SOCK");
+  if (allow_subproc_roles && !subproc_disabled && !self_socket_path.empty()) {
+    setenv("LLVMVM_SUBPROC_ZYGOTE_SOCK", self_socket_path.c_str(), 0);
+  }
 }
 
 struct ActiveWorker {
@@ -392,14 +362,24 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
   }
 
   std::error_code ec;
+  std::vector<std::string> warmset_paths;
   if (!opts.warmset_path.empty() && std::filesystem::exists(opts.warmset_path, ec)) {
-    auto ws_res = vm.preloadWarmsetFile(opts.warmset_path);
+    warmset_paths.push_back(opts.warmset_path);
+  }
+  for (const auto& extra : opts.extra_warmset_paths) {
+    if (!extra.empty() && std::filesystem::exists(extra, ec)) {
+      warmset_paths.push_back(extra);
+    }
+  }
+  if (!warmset_paths.empty()) {
+    auto ws_res = vm.preloadWarmsetFiles(warmset_paths);
     if (!ws_res.ok()) {
       std::cerr << "[llvmvm:zygote] warning: warmset preload failed ("
                 << ws_res.error().message << "); serving unpreloaded zygote\n";
     } else if (opts.vm_cfg.verbose) {
       const auto& s = ws_res.value();
-      std::cerr << "[llvmvm:zygote] preloaded warmset: requested=" << s.requested_modules
+      std::cerr << "[llvmvm:zygote] preloaded warmset (" << warmset_paths.size()
+                << " file(s)): requested=" << s.requested_modules
                 << " matched=" << s.matched_modules
                 << " materialized=" << s.materialized_modules
                 << " linked=" << s.linked_modules
@@ -415,6 +395,14 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
     std::cerr << "[llvmvm:zygote] error: refusing to fork with " << thread_count
               << " active threads (must be 1)\n";
     return 2;
+  }
+
+  if (opts.enable_control) {
+    if (auto cerr = vm.startPassiveControlServer(); cerr) {
+      std::cerr << "[llvmvm:zygote] error: passive control server failed: "
+                << cerr.message << "\n";
+      return 2;
+    }
   }
 
   std::signal(SIGPIPE, SIG_IGN);
@@ -436,6 +424,7 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
 
   // Re-check parent liveness after arming signalfd so no PDEATHSIG window is missed.
   if (opts.parent_pid > 0 && getppid() != opts.parent_pid) {
+    vm.stopPassiveControlServer();
     close(sig_fd);
     return 0;
   }
@@ -443,6 +432,7 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
   int listen_fd = moveFdAboveStdio(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
   if (listen_fd < 0) {
     std::cerr << "[llvmvm:zygote] error: socket failed: " << std::strerror(errno) << "\n";
+    vm.stopPassiveControlServer();
     close(sig_fd);
     return 2;
   }
@@ -458,6 +448,7 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
   if (bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
     std::cerr << "[llvmvm:zygote] error: bind(" << opts.socket_path
               << ") failed: " << std::strerror(errno) << "\n";
+    vm.stopPassiveControlServer();
     close(listen_fd);
     close(sig_fd);
     return 2;
@@ -466,6 +457,7 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
   if (listen(listen_fd, 256) != 0) {
     std::cerr << "[llvmvm:zygote] error: listen failed: " << std::strerror(errno) << "\n";
     unlink(opts.socket_path.c_str());
+    vm.stopPassiveControlServer();
     close(listen_fd);
     close(sig_fd);
     return 2;
@@ -474,6 +466,7 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
   std::vector<ActiveWorker> workers;
   bool shutdown_requested = false;
   bool cached_stale = false;
+  std::unordered_map<std::string, jit::PreloadedFileStamp> rejected_stamps;
   Clock::time_point last_stale_check = Clock::time_point::min();
   Clock::time_point idle_since = Clock::now();
 
@@ -487,6 +480,94 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
       cached_stale = vm.isWarmsetStale();
     }
     return cached_stale;
+  };
+
+  auto prepareHotswapOnStale = [&]() -> uint8_t {
+    if (cached_stale || vm.isManifestStale()) {
+      cached_stale = true;
+      return kStatusStale;
+    }
+
+    auto stale_files = vm.collectStalePreloadedFiles();
+    if (stale_files.empty()) {
+      rejected_stamps.clear();
+      return kStatusOk;
+    }
+
+    for (const auto& s : stale_files) {
+      if (s.missing || s.new_stamp.size < 0 || s.path.empty()) {
+        if (opts.exit_on_stale) cached_stale = true;
+        return kStatusStale;
+      }
+    }
+
+    bool all_rejected = true;
+    for (const auto& s : stale_files) {
+      auto it = rejected_stamps.find(s.path);
+      if (it == rejected_stamps.end() || !sameFileStamp(it->second, s.new_stamp)) {
+        all_rejected = false;
+        break;
+      }
+    }
+    if (all_rejected) {
+      return kStatusStale;
+    }
+
+    std::vector<hotswap::SwapModuleInput> inputs;
+    std::unordered_set<std::string> seen_paths;
+    inputs.reserve(stale_files.size());
+    for (const auto& s : stale_files) {
+      if (!seen_paths.insert(s.path).second) continue;
+      hotswap::SwapModuleInput in;
+      in.bitcode_path = s.path;
+      in.sub_module_index = 0;
+      in.pin_sub_module = false;  // Auto-expand split-LTO #0..#K-1 atomically.
+      inputs.push_back(std::move(in));
+    }
+
+    hotswap::SwapOptions swap_opts;
+    swap_opts.run_new_ctors = false;
+    swap_opts.codegen_opt_level = 0;  // FastISel for minimal swap latency.
+    swap_opts.parallel_compile = true;
+
+    auto swap_res = vm.hotswap().swapModules(inputs, swap_opts);
+    int tc = 0;
+    if (!waitForSingleThreaded(1000, tc)) {
+      std::cerr << "[llvmvm:zygote] error: refusing to fork with " << tc
+                << " active threads after auto-hotswap\n";
+      return kStatusForkError;
+    }
+
+    if (!swap_res.ok) {
+      if (opts.vm_cfg.verbose) {
+        std::cerr << "[llvmvm:zygote] auto-hotswap rejected (" << swap_res.error_message
+                  << "); falling back to stale\n";
+      }
+      for (const auto& s : stale_files) {
+        rejected_stamps[s.path] = s.new_stamp;
+      }
+      return kStatusStale;
+    }
+
+    if (!swap_res.deferred_new_ctors.empty()) {
+      vm.appendDeferredSwapCtors(swap_res.deferred_new_ctors);
+    }
+    std::vector<jit::PreloadedFileStamp> updated_stamps;
+    updated_stamps.reserve(stale_files.size());
+    for (const auto& s : stale_files) {
+      rejected_stamps.erase(s.path);
+      updated_stamps.push_back(s.new_stamp);
+    }
+    vm.updatePreloadedFileStamps(updated_stamps);
+    if (auto* ctrl = vm.controlServer()) {
+      ctrl->updateProcessDescriptor();
+    }
+    if (opts.vm_cfg.verbose) {
+      std::cerr << "[llvmvm:zygote] auto-hotswapped " << swap_res.swapped_modules.size()
+                << " module(s), epoch=" << swap_res.new_epoch
+                << " (" << swap_res.timings.total_ms << "ms)\n";
+    }
+    return kStatusOk;
   };
 
   auto reapChildren = [&]() {
@@ -516,13 +597,20 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
     }
 
     std::vector<struct pollfd> pfds;
-    pfds.reserve(2 + workers.size());
+    pfds.reserve(3 + workers.size());
     pfds.push_back({sig_fd, POLLIN, 0});
     int listen_poll_idx = -1;
     if (listen_fd >= 0) {
       listen_poll_idx = static_cast<int>(pfds.size());
       pfds.push_back({listen_fd, POLLIN, 0});
     }
+    int ctrl_poll_idx = -1;
+    const int ctrl_fd = vm.passiveControlListenFd();
+    if (ctrl_fd >= 0) {
+      ctrl_poll_idx = static_cast<int>(pfds.size());
+      pfds.push_back({ctrl_fd, POLLIN, 0});
+    }
+    const size_t base_worker_poll = pfds.size();
     std::vector<pid_t> poll_to_pid;
     poll_to_pid.reserve(workers.size());
     for (size_t i = 0; i < workers.size(); ++i) {
@@ -577,7 +665,6 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
 
     // 2. Handle client disconnects (e.g. launcher timed out and SIGKILLed the thin stub).
     //    Look up by pid (not index) because reapChildren() above may have erased entries.
-    const size_t base_worker_poll = static_cast<size_t>(listen_poll_idx >= 0 ? 2 : 1);
     for (size_t pi = 0; pi < poll_to_pid.size(); ++pi) {
       short rev = pfds[base_worker_poll + pi].revents;
       if (rev == 0) continue;
@@ -615,6 +702,20 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
     }
     reapChildren();
 
+    // 3.5. Handle passive ControlServer JSON-RPC requests in-thread (zero background threads).
+    if (ctrl_poll_idx >= 0 && (pfds[static_cast<size_t>(ctrl_poll_idx)].revents & POLLIN)) {
+      const uint64_t swaps_before = vm.hotswap().totalSwapCount();
+      vm.handlePassiveControlClient(1000);
+      if (vm.hotswap().totalSwapCount() != swaps_before) {
+        rejected_stamps.clear();
+      }
+      int tc = 0;
+      if (!waitForSingleThreaded(1000, tc)) {
+        std::cerr << "[llvmvm:zygote] warning: " << tc
+                  << " active threads after passive control RPC\n";
+      }
+    }
+
     // 4. Accept incoming worker spawn requests.
     if (listen_poll_idx >= 0 && (pfds[static_cast<size_t>(listen_poll_idx)].revents & POLLIN)) {
       while (true) {
@@ -633,9 +734,29 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
           continue;
         }
 
-        if (checkStaleDebounced()) {
+        if (opts.hotswap_on_stale) {
+          const uint8_t prep = prepareHotswapOnStale();
+          if (prep != kStatusOk) {
+            req.closeFds();
+            (void)sendResponse(cfd, prep, 0);
+            close(cfd);
+            continue;
+          }
+        } else if (checkStaleDebounced()) {
           req.closeFds();
           (void)sendResponse(cfd, kStatusStale, 0);
+          close(cfd);
+          continue;
+        }
+
+        // Re-verify single-threaded state right before fork() (transient parallelFor / swap
+        // threads may still be finishing kernel exit from /proc/self/task).
+        int pre_fork_threads = 0;
+        if (!waitForSingleThreaded(1000, pre_fork_threads)) {
+          std::cerr << "[llvmvm:zygote] error: refusing to fork with " << pre_fork_threads
+                    << " active threads\n";
+          req.closeFds();
+          (void)sendResponse(cfd, kStatusForkError, 0);
           close(cfd);
           continue;
         }
@@ -663,6 +784,9 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
           sigemptyset(&empty_mask);
           (void)sigprocmask(SIG_SETMASK, &empty_mask, nullptr);
 
+          // Close ALL server-internal FDs BEFORE installFdsInChild() so they never collide
+          // with target descriptor numbers (3, 7, ...). Passive ControlServer's listen_fd_
+          // was already closed inside pthread_atfork's afterForkChild().
           if (listen_fd >= 0) close(listen_fd);
           close(sig_fd);
           close(cfd);
@@ -670,11 +794,13 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
             if (w.client_fd >= 0) close(w.client_fd);
           }
 
-          installStdFdsInChild(req.fds);
+          if (!installFdsInChild(req.fds)) {
+            _exit(127);
+          }
           if (!req.cwd.empty()) {
             (void)chdir(req.cwd.c_str());
           }
-          applyChildEnvironment(req.envp);
+          applyChildEnvironment(req.envp, opts.allow_subproc_roles, opts.socket_path);
 
           std::vector<char*> argv_ptrs;
           argv_ptrs.reserve(req.argv.size() + 1);
@@ -699,10 +825,19 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
           _exit(rc);
         }
 
-        // Parent zygote: establish process group immediately and close child's stdio copies.
+        // Parent zygote: establish process group, release parent copies of child FDs,
+        // and send 1-byte kStatusStarted ack so the thin client closes its borrowed FDs >= 3
+        // immediately (preserving exact pipe EOF semantics while the worker runs).
         (void)setpgid(child, child);
         req.closeFds();
-        workers.push_back(ActiveWorker{child, cfd, std::nullopt});
+        const uint8_t started_byte = kStatusStarted;
+        if (!writeAll(cfd, &started_byte, 1)) {
+          close(cfd);
+          (void)kill(-child, SIGTERM);
+          workers.push_back(ActiveWorker{child, -1, Clock::now() + std::chrono::milliseconds(500)});
+        } else {
+          workers.push_back(ActiveWorker{child, cfd, std::nullopt});
+        }
       }
     }
 
@@ -743,6 +878,7 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
     workers.clear();
   }
 
+  vm.stopPassiveControlServer();
   close(sig_fd);
   return 0;
 }
@@ -798,32 +934,18 @@ TestZygoteClientResult runTestZygoteClient(const std::string& socket_path,
     return out;
   }
 
-  // Gather stdio FDs (substituting /dev/null for any of 0/1/2 that were closed on entry).
-  int send_fds[3] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
-  int temp_null_fds[3] = {-1, -1, -1};
-  auto closeTempNulls = [&]() {
-    for (int& f : temp_null_fds) {
-      if (f >= 0) {
-        close(f);
-        f = -1;
-      }
-    }
-  };
-  for (int i = 0; i < 3; ++i) {
-    if (std_closed[i]) {
-      int nfd = moveFdAboveStdio(open("/dev/null", O_RDWR | O_CLOEXEC));
-      if (nfd < 0) {
-        closeTempNulls();
-        close(sock);
-        restoreSignals();
-        return out;
-      }
-      send_fds[i] = nfd;
-      temp_null_fds[i] = nfd;
-    }
+  // Collect all exec-visible (non-CLOEXEC) FDs, substituting owned /dev/null FDs for any
+  // closed stdio slots (0/1/2) while keeping live inherited FDs borrowed for safe fallback.
+  std::vector<InheritedFd> inherited_fds;
+  if (!collectInheritedFds(sock, std_closed, inherited_fds) ||
+      inherited_fds.size() > kMaxZygoteFds) {
+    closeInheritedFds(inherited_fds);
+    close(sock);
+    restoreSignals();
+    return out;
   }
 
-  // Serialize request payload: cwd, argc, argv[], envc, envp[].
+  // Serialize request payload: cwd, argc, argv[], envc, envp[], target_fd_nums[].
   std::string cwd;
   {
     std::error_code ec;
@@ -848,62 +970,66 @@ TestZygoteClientResult runTestZygoteClient(const std::string& socket_path,
   for (std::string_view ev : env_list) {
     appendStr(payload, ev);
   }
+  for (const auto& entry : inherited_fds) {
+    appendU32(payload, static_cast<uint32_t>(entry.target_fd));
+  }
 
   if (payload.size() > kMaxPayloadBytes) {
-    closeTempNulls();
+    closeInheritedFds(inherited_fds);
     close(sock);
     restoreSignals();
     return out;
   }
 
-  // Send 4-byte payload_len + 3 stdio FDs via SCM_RIGHTS, then stream the payload.
-  uint8_t hdr[4];
-  uint32_t plen = static_cast<uint32_t>(payload.size());
-  std::memcpy(hdr, &plen, 4);
-  struct iovec iov {hdr, sizeof(hdr)};
-  alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 3)] = {};
-  struct msghdr msg {};
-  msg.msg_iov = &iov;
-  msg.msg_iovlen = 1;
-  msg.msg_control = cbuf;
-  msg.msg_controllen = sizeof(cbuf);
-  struct cmsghdr* cm = CMSG_FIRSTHDR(&msg);
-  cm->cmsg_level = SOL_SOCKET;
-  cm->cmsg_type = SCM_RIGHTS;
-  cm->cmsg_len = CMSG_LEN(sizeof(int) * 3);
-  std::memcpy(CMSG_DATA(cm), send_fds, sizeof(send_fds));
+  ZygoteHeader hdr;
+  hdr.payload_len = static_cast<uint32_t>(payload.size());
+  hdr.fd_count = static_cast<uint32_t>(inherited_fds.size());
 
-  ssize_t sn = 0;
-  while (true) {
-    sn = sendmsg(sock, &msg, MSG_NOSIGNAL);
-    if (sn < 0 && errno == EINTR) continue;
-    break;
-  }
-  closeTempNulls();
-
-  if (sn <= 0) {
+  const auto send_deadline = Clock::now() + std::chrono::seconds(5);
+  if (!writeAll(sock, &hdr, sizeof(hdr)) ||
+      !sendFdsChunked(sock, inherited_fds, send_deadline) ||
+      !writeAll(sock, payload.data(), payload.size())) {
+    closeInheritedFds(inherited_fds);
     close(sock);
     restoreSignals();
     return out;
   }
-  if (static_cast<size_t>(sn) < sizeof(hdr)) {
-    if (!writeAll(sock, hdr + sn, sizeof(hdr) - static_cast<size_t>(sn))) {
-      close(sock);
-      restoreSignals();
-      return out;
+
+  // Wait for 1-byte kStatusStarted ack (delegation committed) or rejection (kStatusStale /
+  // kStatusForkError -> fall back locally with all borrowed FDs still intact).
+  uint8_t first_status = 0;
+  if (!readExactBlocking(sock, &first_status, 1)) {
+    closeInheritedFds(inherited_fds);
+    close(sock);
+    restoreSignals();
+    return out;
+  }
+  if (first_status != kStatusStarted) {
+    uint8_t discard[4] = {};
+    (void)readExactBlocking(sock, discard, sizeof(discard));
+    closeInheritedFds(inherited_fds);
+    close(sock);
+    restoreSignals();
+    return out;
+  }
+
+  // Delegation is committed: immediately close all borrowed FDs >= 3 (plus owned /dev/null
+  // substitutes) so pipes observe exact EOF when the remote worker closes its ends.
+  for (const auto& entry : inherited_fds) {
+    if (!entry.owned && entry.src_fd >= 3) {
+      close(entry.src_fd);
     }
   }
-  if (!writeAll(sock, payload.data(), payload.size())) {
-    close(sock);
-    restoreSignals();
-    return out;
-  }
+  closeInheritedFds(inherited_fds);
 
   // Block until worker exits on the zygote server and returns {status, wstatus}.
   uint8_t resp[5] = {};
   if (!readExactBlocking(sock, resp, sizeof(resp))) {
     close(sock);
     restoreSignals();
+    out.delegated = true;
+    out.signaled = false;
+    out.exit_code = 1;
     return out;
   }
   close(sock);
@@ -913,7 +1039,9 @@ TestZygoteClientResult runTestZygoteClient(const std::string& socket_path,
   int32_t wstatus = 0;
   std::memcpy(&wstatus, resp + 1, sizeof(wstatus));
   if (status != kStatusOk) {
-    // Stale warmset or fork error -> caller falls through to normal local execution.
+    out.delegated = true;
+    out.signaled = false;
+    out.exit_code = 1;
     return out;
   }
 

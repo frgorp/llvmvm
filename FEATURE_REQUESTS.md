@@ -33,7 +33,7 @@ Implement symbolization in three incremental layers:
 
 ## FR-002: Persistent In-Process Test Runner & Live Hotswap Loop
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -51,7 +51,7 @@ Even with `1.5–5s` `.cc` compiles and a pre-`main()` fork-server zygote, multi
 
 ## FR-003: Subprocess Zygote Support for Multi-Process Child Roles
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** Medium
 
 ### Problem

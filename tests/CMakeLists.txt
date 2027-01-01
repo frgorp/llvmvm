@@ -65,6 +65,12 @@ llvmvm_add_unit_test(test_symbol_registry
 )
 set_tests_properties(test_symbol_registry PROPERTIES LABELS "unit;m3")
 
+llvmvm_add_unit_test(test_zygote_fd_util
+  unit/test_zygote_fd_util.cpp
+  llvmvm_vm
+)
+set_tests_properties(test_zygote_fd_util PROPERTIES LABELS "unit;m3")
+
 # M1 Integration Gates
 llvmvm_add_py_test(m1_multilang_tiers       integration/m1_multilang_tiers.py       "integration;m1" 120)
 llvmvm_add_py_test(m1_interp_stress         integration/m1_interp_stress.py         "integration;m1" 120)
@@ -90,6 +96,8 @@ llvmvm_add_py_test(m3_zlib_isolation             integration/m3_zlib_isolation.p
 llvmvm_add_py_test(m3_multiprocess_fork_launcher integration/m3_multiprocess_fork_launcher.py "integration;m3" 120)
 llvmvm_add_py_test(m3_gtest_ctor_prune           integration/m3_gtest_ctor_prune.py           "integration;m3" 120)
 llvmvm_add_py_test(m3_test_zygote                integration/m3_test_zygote.py                "integration;m3" 120)
+llvmvm_add_py_test(m3_subproc_zygote             integration/m3_subproc_zygote.py             "integration;m3" 120)
+llvmvm_add_py_test(m3_zygote_hotswap             integration/m3_zygote_hotswap.py             "integration;m3" 120)
 llvmvm_add_py_test(m3_jit_symbols                integration/m3_jit_symbols.py                "integration;m3" 120)
 
 # M4 Chromium End-to-End Gates

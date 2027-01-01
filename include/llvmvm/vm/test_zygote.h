@@ -3,6 +3,7 @@
 #include <sys/types.h>
 
 #include <string>
+#include <vector>
 
 #include "llvmvm/core/config.h"
 
@@ -12,9 +13,13 @@ struct TestZygoteServerOptions {
   VMConfig vm_cfg;
   std::string socket_path;
   std::string warmset_path;
-  pid_t parent_pid = 0;       // If > 0, arm PR_SET_PDEATHSIG(SIGTERM) & verify getppid()
-  int idle_timeout_sec = 0;   // If > 0, exit cleanly after N seconds with 0 active workers
-  bool exit_on_stale = false; // Stop accepting & exit once active workers drain after staleness
+  std::vector<std::string> extra_warmset_paths;
+  pid_t parent_pid = 0;            // If > 0, arm PR_SET_PDEATHSIG(SIGTERM) & verify getppid()
+  int idle_timeout_sec = 0;        // If > 0, exit cleanly after N seconds with 0 active workers
+  bool exit_on_stale = false;      // Stop accepting & exit once active workers drain after staleness
+  bool enable_control = false;     // Multiplex passive single-threaded ControlServer in poll() loop
+  bool hotswap_on_stale = false;   // Auto-hotswap modified preloaded .o files in-place before fork()
+  bool allow_subproc_roles = false; // Forward LLVMVM_SUBPROC_ZYGOTE_SOCK to forked children
 };
 
 struct TestZygoteClientResult {
