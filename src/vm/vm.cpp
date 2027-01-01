@@ -1,0 +1,908 @@
+// Unified VM lifecycle & ISwapBackend implementation.
+#include "llvmvm/vm/vm.h"
+
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Support/MemoryBuffer.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <pthread.h>
+#include <unistd.h>
+
+#include "llvmvm/index/indexer.h"
+#include "llvmvm/ir/loader.h"
+#include "llvmvm/ir/passes.h"
+
+extern char** environ;
+
+namespace llvmvm {
+
+namespace {
+
+LLVMVM* g_active_vm = nullptr;
+
+std::string generateSessionId() {
+  auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+  return "sess-" + std::to_string(static_cast<long>(getpid())) + "-" +
+         std::to_string(now_ms);
+}
+
+std::string parentDirOf(const std::string& path) {
+  if (path.empty()) return {};
+  std::error_code ec;
+  auto p = std::filesystem::path(path).parent_path();
+  return p.empty() ? std::string(".") : p.string();
+}
+
+}  // namespace
+
+LLVMVM::LLVMVM(VMConfig cfg) : cfg_(std::move(cfg)) {}
+
+LLVMVM::~LLVMVM() { shutdown(); }
+
+Error LLVMVM::initialize() {
+  if (initialized_) return Error::success();
+
+  // 1. Propagate session ID via environment so all Chromium subprocesses join the same session.
+  if (cfg_.session_id.empty()) {
+    if (const char* env_sess = std::getenv("LLVMVM_SESSION"); env_sess && *env_sess) {
+      cfg_.session_id = env_sess;
+    } else {
+      cfg_.session_id = generateSessionId();
+    }
+  }
+  setenv("LLVMVM_SESSION", cfg_.session_id.c_str(), 1);
+
+  if (cfg_.control_dir.empty()) {
+    cfg_.control_dir = defaultControlBaseDir();
+  }
+  if (cfg_.object_cache_dir.empty()) {
+    cfg_.object_cache_dir = defaultObjectCacheDir();
+  }
+
+  // Compile optional --interpret regex early so invalid regex fails fast.
+  if (!cfg_.interpret_filter_regex.empty()) {
+    try {
+      interpret_filter_re_.emplace(cfg_.interpret_filter_regex);
+    } catch (const std::regex_error& e) {
+      return Error::make(ErrorCode::InvalidArgument,
+                         std::string("invalid --interpret regex: ") + e.what());
+    }
+  }
+
+  // Chromium's Linux Zygote (`content/zygote/zygote_main_linux.cc:146`) enforces
+  // `CHECK(sandbox::ThreadHelpers::IsSingleThreaded())` before forking renderers.
+  // Keep Zygote strictly single-threaded: force compile_threads = 1 and defer
+  // ControlServer::start() until afterForkChild() in forked renderer/utility children!
+  if (cfg_.role == ProcessRole::Zygote) {
+    cfg_.compile_threads = 1;
+  }
+
+  // 2. Open pre-built manifest OR auto-index direct input files into a temporary manifest.
+  if (auto err = prepareManifest(); err) return err;
+
+  // 3. Reserve 2 GiB contiguous VMArena & initialize TrampolineTable, MetadataStore, EpochReclaimer.
+  arena_ = std::make_unique<VMArena>();
+  if (auto err = arena_->initialize(cfg_.arena_total_bytes,
+                                    cfg_.trampoline_arena_bytes,
+                                    cfg_.dispatch_table_bytes);
+      err) {
+    return err;
+  }
+
+  trampolines_ = std::make_unique<hotswap::TrampolineTable>();
+  if (auto err = trampolines_->initialize(arena_.get()); err) return err;
+
+  metadata_ = std::make_unique<hotswap::MetadataStore>();
+  reclaimer_ = std::make_unique<hotswap::EpochReclaimer>(
+      cfg_.reclaim_mode, cfg_.retired_memory_budget_bytes);
+  reclaimer_->setReclaimCallback(
+      [this](hotswap::GenerationResourceHandle h) { reclaimGeneration(h); });
+
+  cache_ = std::make_unique<jit::ObjectCache>(cfg_.object_cache_dir, cfg_.enable_object_cache);
+  init_runner_ = std::make_unique<jit::InitRunner>();
+
+  // 4. Initialize RuntimeShims & Guest External Library Pool (strict guest-first isolation).
+  shims_ = std::make_unique<jit::RuntimeShims>();
+  if (auto err = shims_->initialize(
+          cfg_,
+          [this](std::string_view sym) -> void* {
+            return resolveGuestOrExternalSymbol(sym);
+          });
+      err) {
+    return err;
+  }
+  if (auto err = loadExternalLibraries(); err) return err;
+
+  // 5. Initialize Tier 0 IRInterpreter & Tier 1 JITEngine with bidirectional wiring.
+  interp_ = std::make_unique<interp::IRInterpreter>(
+      cfg_, trampolines_.get(), metadata_.get(), reclaimer_.get());
+  if (!cfg_.trace_ir_regex.empty()) {
+    interp_->setTraceRegex(cfg_.trace_ir_regex);
+  }
+  interp_->setSymbolResolver([this](std::string_view name) -> void* {
+    return resolveGuestOrExternalSymbol(name);
+  });
+  if (cfg_.tier_policy == TierPolicy::Auto) {
+    interp_->setTierUpCallback(
+        [this](std::string_view canonical_name, const std::string& module_id) {
+          handleTierUpRequest(canonical_name, module_id);
+        });
+  }
+
+  jit_ = std::make_unique<jit::JITEngine>(
+      cfg_, arena_.get(), manifest_.get(), trampolines_.get(),
+      metadata_.get(), cache_.get(), shims_.get());
+
+  jit_->setTier0ClosureProvider(
+      [this](std::string_view canonical_name, const std::string& module_id) -> void* {
+        const bool want_tier0 =
+            cfg_.tier_policy == TierPolicy::Tier0Only ||
+            cfg_.tier_policy == TierPolicy::Auto ||
+            matchesInterpretFilter(canonical_name);
+        if (!want_tier0) return nullptr;
+
+        if (void* existing = interp_->getClosureForFunction(canonical_name)) {
+          return existing;
+        }
+        if (auto mod_id = manifest_->findModuleByCanonicalId(module_id)) {
+          if (auto err = materializeModuleTier0(*mod_id); !err) {
+            return interp_->getClosureForFunction(canonical_name);
+          }
+        }
+        return nullptr;
+      });
+
+  if (auto err = jit_->initialize(); err) return err;
+
+  // 6. Initialize HotswapManager & Unix-socket ControlServer + pthread_atfork hooks.
+  hotswap_ = std::make_unique<hotswap::HotswapManager>(
+      trampolines_.get(), metadata_.get(), reclaimer_.get(), this);
+
+  if (cfg_.enable_control_server) {
+    control_ = std::make_unique<hotswap::ControlServer>(
+        cfg_, metadata_.get(), hotswap_.get());
+    if (auto err = control_->start(); err) return err;
+  }
+
+  g_active_vm = this;
+  registerAtForkHooks();
+  initialized_ = true;
+  return Error::success();
+}
+
+Error LLVMVM::prepareManifest() {
+  manifest_ = std::make_unique<index::ManifestReader>();
+
+  if (!cfg_.manifest_path.empty()) {
+    return manifest_->open(cfg_.manifest_path);
+  }
+
+  if (cfg_.input_files.empty()) {
+    return Error::make(ErrorCode::InvalidArgument,
+                       "no manifest or input files specified");
+  }
+
+  // Build an automatic temporary manifest for direct `llvmvm run foo.bc bar.o ...` invocations.
+  auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+  temp_manifest_path_ = "/tmp/llvmvm-auto-" + std::to_string(static_cast<long>(getpid())) +
+                        "-" + std::to_string(now_ns) + ".llvmvm.manifest";
+
+  index::IndexOptions idx_opts;
+  idx_opts.output_manifest_path = temp_manifest_path_;
+  idx_opts.base_dir = std::filesystem::current_path().string();
+  idx_opts.entry_symbol = cfg_.entry_symbol.empty() ? "main" : cfg_.entry_symbol;
+  idx_opts.compute_reachability = true;
+  idx_opts.include_all_direct_objects = true;
+  idx_opts.verbose = cfg_.verbose;
+
+  index::ManifestIndexer indexer(idx_opts);
+  for (const auto& path : cfg_.input_files) {
+    index::LinkerInputItem item;
+    item.path = path;
+    const bool is_archive =
+        path.ends_with(".a") || path.ends_with(".rlib");
+    item.is_lazy_lib = is_archive;
+    indexer.addInput(std::move(item));
+  }
+  for (const auto& lib : cfg_.external_libs) {
+    indexer.addExternalLib(lib);
+  }
+  for (const auto& rp : cfg_.rpaths) {
+    indexer.addRPath(rp);
+  }
+
+  auto stats_res = indexer.buildManifest();
+  if (!stats_res.ok()) {
+    return stats_res.error();
+  }
+  cfg_.manifest_path = temp_manifest_path_;
+  return manifest_->open(temp_manifest_path_);
+}
+
+Error LLVMVM::loadExternalLibraries() {
+  std::string origin_dir;
+  if (!cfg_.virtual_exe_path.empty()) {
+    origin_dir = parentDirOf(cfg_.virtual_exe_path);
+  } else if (manifest_->isOpen() && !manifest_->baseDir().empty()) {
+    origin_dir = std::string(manifest_->baseDir());
+  } else if (!cfg_.manifest_path.empty()) {
+    origin_dir = parentDirOf(cfg_.manifest_path);
+  } else {
+    origin_dir = std::filesystem::current_path().string();
+  }
+  shims_->externalLibs().setOriginDir(origin_dir);
+
+  for (const auto& rp : manifest_->getRPaths()) {
+    shims_->externalLibs().addRPath(rp);
+  }
+  for (const auto& rp : cfg_.rpaths) {
+    shims_->externalLibs().addRPath(rp);
+  }
+
+  auto tryLoad = [&](const std::string& lib) {
+    if (auto err = shims_->externalLibs().loadLibrary(lib); err && cfg_.verbose) {
+      std::cerr << "[llvmvm] note: could not eagerly dlopen '" << lib
+                << "': " << err.message << "\n";
+    }
+  };
+  for (const auto& lib : manifest_->getExternalLibs()) {
+    tryLoad(lib);
+  }
+  for (const auto& lib : cfg_.external_libs) {
+    tryLoad(lib);
+  }
+  return Error::success();
+}
+
+bool LLVMVM::matchesInterpretFilter(std::string_view symbol_name) const {
+  if (!interpret_filter_re_.has_value()) return false;
+  return std::regex_search(symbol_name.begin(), symbol_name.end(), *interpret_filter_re_);
+}
+
+Error LLVMVM::materializeModuleTier0(ModuleId id) {
+  {
+    std::lock_guard<std::mutex> lk(vm_mu_);
+    if (tier0_loaded_modules_.contains(id)) {
+      return Error::success();
+    }
+  }
+
+  auto desc_opt = manifest_->getModule(id);
+  if (!desc_opt.has_value()) {
+    return Error::make(ErrorCode::NotFound,
+                       "module ID not found in manifest: " + std::to_string(id));
+  }
+  const auto& desc = *desc_opt;
+
+  // Native pure-assembly ELF objects cannot be interpreted in IR -> load via Tier 1 JITLink.
+  if (desc.kind == index::ManifestModuleKind::NativeElf) {
+    return jit_->materializeModule(id);
+  }
+
+  // Load raw bitcode bytes (direct file or archive member), resolving relative to manifest baseDir().
+  auto resolvePath = [&](const std::string& p) -> std::string {
+    std::filesystem::path fp(p);
+    if (fp.is_absolute() || manifest_->baseDir().empty()) return p;
+    return (std::filesystem::path(manifest_->baseDir()) / fp).lexically_normal().string();
+  };
+  const std::string abs_file_path = resolvePath(desc.file_path);
+
+  std::unique_ptr<llvm::MemoryBuffer> raw_buf;
+  if (desc.flags & index::kModFlagIsArchiveMember) {
+    const bool is_thin = (desc.flags & index::kModFlagIsThinArchive) != 0;
+    auto mem_res = ir::BitcodeLoader::readArchiveMemberBytes(
+        abs_file_path, desc.member_name, desc.member_offset, desc.member_size, is_thin);
+    if (!mem_res.ok()) return mem_res.error();
+    raw_buf = std::move(mem_res.value());
+  } else {
+    auto buf_or_err = llvm::MemoryBuffer::getFile(abs_file_path);
+    if (!buf_or_err) {
+      return Error::make(ErrorCode::IOError,
+                         "failed to read bitcode file '" + abs_file_path +
+                             "': " + buf_or_err.getError().message());
+    }
+    raw_buf = std::move(*buf_or_err);
+  }
+
+  auto ctx = std::make_unique<llvm::LLVMContext>();
+  auto loaded_res = ir::BitcodeLoader::loadSubModuleFromMemory(
+      raw_buf->getMemBufferRef(), desc.sub_module_index, *ctx, desc.canonical_id);
+  if (!loaded_res.ok()) return loaded_res.error();
+  auto loaded = std::move(loaded_res.value());
+
+  // Extract metadata before running lowering passes.
+  auto meta = ir::extractModuleMetadata(
+      *loaded.module, desc.canonical_id, loaded.bitcode_sha256);
+
+  if (auto err = ir::runLowerLTOIntrinsicsPass(*loaded.module); err) {
+    return err;
+  }
+
+  // Preserve any already-allocated globals (e.g. from cross-module common/weak bindings).
+  auto preserved = metadata_->collectPreservedGlobals(desc.canonical_id, meta, false);
+
+  auto reg_res = interp_->registerModule(
+      desc.canonical_id, std::move(ctx), std::move(loaded.module), /*generation=*/1, preserved);
+  if (!reg_res.ok()) return reg_res.error();
+  auto reg = std::move(reg_res.value());
+
+  {
+    std::lock_guard<std::mutex> lk(vm_mu_);
+    tier0_loaded_modules_.insert(id);
+    if (reg.resource_handle != hotswap::kInvalidResourceHandle) {
+      tier0_resource_handles_.insert(reg.resource_handle);
+    }
+    module_id_to_file_path_[desc.canonical_id] = abs_file_path;
+    module_id_to_sub_index_[desc.canonical_id] = desc.sub_module_index;
+  }
+
+  metadata_->registerModule(meta);
+
+  // Wire every interpreted function through a canonical TrampolineTable stub and publish
+  // the stub address in JITEngine so Tier 1 / native ELF modules call seamlessly into Tier 0.
+  for (const auto& [canonical_name, closure_addr] : reg.function_closures) {
+    auto slot_res = trampolines_->getOrCreateSlot(canonical_name, closure_addr);
+    if (!slot_res.ok()) return slot_res.error();
+    SlotId slot = slot_res.value();
+    trampolines_->setTarget(slot, closure_addr);
+    void* stub = trampolines_->getStubAddr(slot);
+    if (auto err = jit_->defineAbsoluteSymbol(canonical_name, stub); err) {
+      return err;
+    }
+    metadata_->updateSymbolBinding(
+        canonical_name, slot, stub, closure_addr, Tier::Tier0Interp, /*generation=*/1);
+  }
+
+  // Publish interpreter-allocated globals so JIT / native modules share the exact same addresses.
+  for (const auto& [global_name, global_addr] : reg.allocated_globals) {
+    if (auto err = jit_->defineAbsoluteSymbol(global_name, global_addr); err) {
+      return err;
+    }
+    metadata_->updateSymbolBinding(
+        global_name, kInvalidSlotId, global_addr, global_addr, Tier::Tier0Interp, /*generation=*/1);
+  }
+
+  for (const auto& [prio, ctor_sym] : reg.ctors) {
+    jit::CtorRecord rec;
+    rec.priority = prio;
+    rec.link_order = desc.link_order;
+    rec.module_id = id;
+    rec.symbol_name = ctor_sym;
+    init_runner_->addConstructor(std::move(rec));
+  }
+
+  return Error::success();
+}
+
+Error LLVMVM::materializeModuleForActivePolicy(ModuleId id) {
+  auto desc_opt = manifest_->getModule(id);
+  if (!desc_opt.has_value()) {
+    return Error::make(ErrorCode::NotFound,
+                       "module ID not found: " + std::to_string(id));
+  }
+  const auto& desc = *desc_opt;
+  if (desc.kind == index::ManifestModuleKind::NativeElf ||
+      cfg_.tier_policy == TierPolicy::Tier1Only) {
+    return jit_->materializeModule(id);
+  }
+  return materializeModuleTier0(id);
+}
+
+void* LLVMVM::resolveGuestOrExternalSymbol(std::string_view name) {
+  // 1. Check built-in VM runtime shims (emutls, vm_dlsym, vm_dlopen, __cxa_atexit, __dso_handle, etc.).
+  if (auto shim = shims_->lookupRuntimeShim(name); shim.has_value()) {
+    return *shim;
+  }
+
+  // 2. Check already-allocated TrampolineTable slots (canonical function addresses).
+  //    If a slot was pre-allocated by JITEngine::addPreparedLinkGraph() with target == nullptr
+  //    (graph not yet lazily emitted by ORC), force JITLink emission via jit_->lookupCanonical()
+  //    so the slot target is populated before returning StubAddr!
+  if (auto slot = trampolines_->lookupSlot(name); slot.has_value()) {
+    if (trampolines_->getTarget(*slot) == nullptr) {
+      auto jit_res = jit_->lookupCanonical(name);
+      if (!jit_res.ok()) {
+        std::cerr << "[llvmvm] lookupCanonical('" << name
+                  << "') failed: " << jit_res.error().message << "\n";
+      }
+      if (trampolines_->getTarget(*slot) == nullptr) {
+        const std::string body_name = makeVersionedBodyName(name, 1);
+        auto body_res = jit_->lookupCanonical(body_name);
+        if (!body_res.ok()) {
+          std::cerr << "[llvmvm] lookupCanonical('" << body_name
+                    << "') failed: " << body_res.error().message << "\n";
+        }
+      }
+      if (jit_res.ok() && jit_res.value() != nullptr &&
+          trampolines_->getTarget(*slot) != nullptr) {
+        return jit_res.value();
+      }
+    }
+    if (trampolines_->getTarget(*slot) != nullptr) {
+      return trampolines_->getStubAddr(*slot);
+    }
+  }
+
+  // 3. Check already-bound symbols in MetadataStore (globals, vtables, materialized functions).
+  if (auto sym = metadata_->getSymbol(name);
+      sym.has_value() && sym->canonical_addr != nullptr) {
+    if (sym->kind != SymbolKind::Function || sym->current_impl_addr != nullptr) {
+      return sym->canonical_addr;
+    }
+  }
+
+  // 4. Guest-first manifest lookup (triggers lazy materialization of the defining module).
+  if (auto found = manifest_->lookupSymbol(name); found.has_value()) {
+    const bool force_tier0 =
+        cfg_.tier_policy == TierPolicy::Tier0Only ||
+        cfg_.tier_policy == TierPolicy::Auto ||
+        matchesInterpretFilter(name);
+
+    if (force_tier0) {
+      auto desc = manifest_->getModule(found->module_id);
+      if (desc.has_value() && desc->kind != index::ManifestModuleKind::NativeElf) {
+        if (auto err = materializeModuleTier0(found->module_id); !err) {
+          if (auto slot = trampolines_->lookupSlot(name); slot.has_value()) {
+            return trampolines_->getStubAddr(*slot);
+          }
+          if (auto sym = metadata_->getSymbol(name); sym.has_value() && sym->canonical_addr) {
+            return sym->canonical_addr;
+          }
+        }
+      }
+    }
+
+    auto jit_res = jit_->lookupCanonical(name);
+    if (jit_res.ok() && jit_res.value() != nullptr) {
+      return jit_res.value();
+    }
+    if (!jit_res.ok()) {
+      std::cerr << "[llvmvm] lookupCanonical('" << name
+                << "') failed: " << jit_res.error().message << "\n";
+    }
+  }
+
+  // 5. Strict guest-first fallback: resolve ONLY from the declared Guest External Library Pool.
+  return shims_->externalLibs().resolveSymbol(name);
+}
+
+void LLVMVM::handleTierUpRequest(std::string_view canonical_name,
+                                 const std::string& module_id) {
+  auto slot_opt = trampolines_->lookupSlot(canonical_name);
+  if (!slot_opt.has_value()) return;
+
+  // Materialize Tier 1 native code and atomically promote the trampoline dispatch slot.
+  auto res = materializeSymbolForTier(canonical_name, Tier::Tier1Jit);
+  if (!res.ok() || res.value() == nullptr) {
+    if (cfg_.verbose) {
+      std::cerr << "[llvmvm] tier-up skipped for '" << canonical_name
+                << "' (" << module_id << "): " << res.error().message << "\n";
+    }
+    return;
+  }
+
+  SlotId slot = *slot_opt;
+  void* stub = trampolines_->getStubAddr(slot);
+  void* tier1_body = res.value();
+  trampolines_->setTarget(slot, tier1_body);
+
+  GenerationId gen = 1;
+  if (auto sym = metadata_->getSymbol(canonical_name); sym.has_value()) {
+    gen = sym->generation;
+  }
+  metadata_->updateSymbolBinding(
+      canonical_name, slot, stub, tier1_body, Tier::Tier1Jit, gen);
+
+  if (cfg_.verbose) {
+    std::cerr << "[llvmvm] tiered up '" << canonical_name
+              << "' -> Tier 1 (" << tier1_body << ")\n";
+  }
+}
+
+Result<int> LLVMVM::runMain(int argc, char** argv) {
+  if (!initialized_) {
+    if (auto err = initialize(); err) return err;
+  }
+
+  // 1. Materialize and execute static constructors in strict (priority, link_order) order.
+  if (cfg_.tier_policy == TierPolicy::Tier1Only) {
+    if (auto err = jit_->materializeConstructors(init_runner_.get()); err) {
+      return err;
+    }
+  } else {
+    for (const auto& ctor : manifest_->getConstructors()) {
+      if (auto err = materializeModuleForActivePolicy(ctor.module_id); err) {
+        return err;
+      }
+    }
+  }
+
+  if (auto err = init_runner_->runPendingConstructors(
+          [this](const std::string& sym) -> void* {
+            return resolveGuestOrExternalSymbol(sym);
+          });
+      err) {
+    return err;
+  }
+
+  // 2. Locate and materialize the entry symbol (`main` by default).
+  std::string entry_sym = cfg_.entry_symbol;
+  if (entry_sym.empty()) {
+    entry_sym = std::string(manifest_->entrySymbol());
+    if (entry_sym.empty()) entry_sym = "main";
+  }
+
+  void* entry_addr = resolveGuestOrExternalSymbol(entry_sym);
+  if (!entry_addr) {
+    return Error::make(ErrorCode::NotFound,
+                       "entry symbol '" + entry_sym + "' could not be resolved");
+  }
+
+  // Update process descriptor so `llvmvm-ctl ps` reflects initialized modules before main() blocks.
+  if (control_) {
+    control_->updateProcessDescriptor();
+  }
+
+  // 3. Build guest argv array (if cfg_.guest_argv provided, prefer it over raw main args).
+  std::vector<char*> argv_ptrs;
+  int guest_argc = argc;
+  char** guest_argv = argv;
+  if (!cfg_.guest_argv.empty()) {
+    argv_ptrs.reserve(cfg_.guest_argv.size() + 1);
+    for (auto& s : cfg_.guest_argv) {
+      argv_ptrs.push_back(s.data());
+    }
+    argv_ptrs.push_back(nullptr);
+    guest_argc = static_cast<int>(cfg_.guest_argv.size());
+    guest_argv = argv_ptrs.data();
+  }
+
+  // Invoke via canonical address (works uniformly for Tier 1 JIT body, Tier 0 libffi closure,
+  // and 0/2/3-arg `main` under x86_64 SysV ABI).
+  using MainFn = int (*)(int, char**, char**);
+  auto entry_fn = reinterpret_cast<MainFn>(entry_addr);
+  int exit_code = entry_fn(guest_argc, guest_argv, environ);
+  return exit_code;
+}
+
+void LLVMVM::shutdown() {
+  if (!initialized_) return;
+  if (shims_) {
+    shims_->runExitHandlers();
+  }
+  if (control_) {
+    control_->stop();
+  }
+  if (!temp_manifest_path_.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(temp_manifest_path_, ec);
+    temp_manifest_path_.clear();
+  }
+  if (g_active_vm == this) {
+    g_active_vm = nullptr;
+  }
+  initialized_ = false;
+}
+
+std::string LLVMVM::resolveModuleIdForSwap(
+    const hotswap::SwapModuleInput& input,
+    const hotswap::ModuleMetadataExtract& extract) const {
+  if (!input.module_id.empty()) return input.module_id;
+
+  // 1. Match by source file path or basename against currently loaded modules.
+  const auto existing_mods = metadata_->listModules();
+  if (!extract.provenance.source_file.empty()) {
+    const auto cand_fname = std::filesystem::path(extract.provenance.source_file).filename();
+    for (const auto& m : existing_mods) {
+      if (m.source_file == extract.provenance.source_file) return m.module_id;
+    }
+    for (const auto& m : existing_mods) {
+      if (!m.source_file.empty() &&
+          std::filesystem::path(m.source_file).filename() == cand_fname) {
+        return m.module_id;
+      }
+    }
+  }
+
+  // 2. Match by canonical file path in manifest.
+  if (auto mod_id = manifest_->findModuleByFilePath(input.bitcode_path, input.sub_module_index)) {
+    if (auto desc = manifest_->getModule(*mod_id)) {
+      return desc->canonical_id;
+    }
+  }
+
+  // 3. Match by maximum overlap of defined non-local function symbols.
+  std::unordered_map<std::string, size_t> votes;
+  for (const auto& sym : extract.symbols) {
+    if (sym.kind == SymbolKind::Function && !sym.is_address_taken_local) {
+      if (auto live = metadata_->getSymbol(sym.mangled_name)) {
+        votes[live->module_id]++;
+      }
+    }
+  }
+  std::string best_mod;
+  size_t best_votes = 0;
+  for (const auto& [mid, count] : votes) {
+    if (count > best_votes) {
+      best_votes = count;
+      best_mod = mid;
+    }
+  }
+  if (!best_mod.empty()) return best_mod;
+
+  return input.bitcode_path + "#" + std::to_string(input.sub_module_index);
+}
+
+Result<hotswap::ModuleMetadataExtract> LLVMVM::inspectCandidateBitcode(
+    const hotswap::SwapModuleInput& input) {
+  llvm::LLVMContext ctx;
+  auto loaded_res = ir::BitcodeLoader::loadModulesFromFile(input.bitcode_path, ctx);
+  if (!loaded_res.ok()) return loaded_res.error();
+  auto& mods = loaded_res.value();
+  if (input.sub_module_index >= mods.size()) {
+    return Error::make(ErrorCode::InvalidArgument,
+                       "sub_module_index " + std::to_string(input.sub_module_index) +
+                           " out of range for '" + input.bitcode_path + "'");
+  }
+
+  auto& target = mods[input.sub_module_index];
+  std::string tentative_id = input.module_id.empty()
+                                 ? (input.bitcode_path + "#" + std::to_string(input.sub_module_index))
+                                 : input.module_id;
+  auto extract = ir::extractModuleMetadata(*target.module, tentative_id, target.bitcode_sha256);
+
+  // Auto-resolve module_id to match the currently loaded module if caller omitted it.
+  std::string resolved_id = resolveModuleIdForSwap(input, extract);
+  if (resolved_id != tentative_id) {
+    extract = ir::extractModuleMetadata(*target.module, resolved_id, target.bitcode_sha256);
+  }
+  return extract;
+}
+
+Result<hotswap::CompiledSwapArtifact> LLVMVM::compileSwapCandidate(
+    const hotswap::SwapModuleInput& input,
+    GenerationId new_generation,
+    const std::unordered_map<std::string, void*>& preserved_globals,
+    std::optional<Tier> target_tier) {
+  Tier effective_tier = target_tier.value_or(
+      cfg_.tier_policy == TierPolicy::Tier0Only ? Tier::Tier0Interp : Tier::Tier1Jit);
+
+  if (effective_tier == Tier::Tier1Jit) {
+    auto res = jit_->compileModuleForSwap(input, new_generation, preserved_globals);
+    if (res.ok()) {
+      std::lock_guard<std::mutex> lk(vm_mu_);
+      module_id_to_file_path_[res.value().module_id] = input.bitcode_path;
+      module_id_to_sub_index_[res.value().module_id] = input.sub_module_index;
+    }
+    return res;
+  }
+
+  // Tier 0 swap path: load new bitcode into IRInterpreter preserving mutable globals.
+  auto ctx = std::make_unique<llvm::LLVMContext>();
+  auto loaded_res = ir::BitcodeLoader::loadModulesFromFile(input.bitcode_path, *ctx);
+  if (!loaded_res.ok()) return loaded_res.error();
+  auto& mods = loaded_res.value();
+  if (input.sub_module_index >= mods.size()) {
+    return Error::make(ErrorCode::InvalidArgument, "sub_module_index out of range");
+  }
+
+  auto& chosen = mods[input.sub_module_index];
+  std::string mod_id = input.module_id;
+  if (mod_id.empty()) {
+    auto probe = ir::extractModuleMetadata(*chosen.module, input.bitcode_path, chosen.bitcode_sha256);
+    mod_id = resolveModuleIdForSwap(input, probe);
+  }
+
+  auto extract = ir::extractModuleMetadata(*chosen.module, mod_id, chosen.bitcode_sha256);
+  extract.provenance.generation = new_generation;
+  if (auto err = ir::runLowerLTOIntrinsicsPass(*chosen.module); err) return err;
+
+  auto reg_res = interp_->registerModule(
+      mod_id, std::move(ctx), std::move(chosen.module), new_generation, preserved_globals);
+  if (!reg_res.ok()) return reg_res.error();
+  auto reg = std::move(reg_res.value());
+
+  {
+    std::lock_guard<std::mutex> lk(vm_mu_);
+    if (reg.resource_handle != hotswap::kInvalidResourceHandle) {
+      tier0_resource_handles_.insert(reg.resource_handle);
+    }
+    module_id_to_file_path_[mod_id] = input.bitcode_path;
+    module_id_to_sub_index_[mod_id] = input.sub_module_index;
+  }
+
+  hotswap::CompiledSwapArtifact artifact;
+  artifact.module_id = mod_id;
+  artifact.generation = new_generation;
+  artifact.metadata = std::move(extract);
+  artifact.resource_handle = reg.resource_handle;
+  for (const auto& [canonical_name, closure_addr] : reg.function_closures) {
+    artifact.compiled_functions.emplace_back(canonical_name, closure_addr, Tier::Tier0Interp);
+  }
+  for (const auto& [global_name, global_addr] : reg.allocated_globals) {
+    if (!preserved_globals.contains(global_name)) {
+      (void)jit_->defineAbsoluteSymbol(global_name, global_addr);
+    }
+  }
+  for (const auto& [prio, ctor_sym] : reg.ctors) {
+    (void)prio;
+    if (void* fn = interp_->getClosureForFunction(ctor_sym)) {
+      artifact.new_ctors.push_back(reinterpret_cast<void (*)()>(fn));
+    }
+  }
+  return artifact;
+}
+
+Result<void*> LLVMVM::materializeSymbolForTier(std::string_view canonical_name,
+                                               Tier target_tier) {
+  auto sym_opt = metadata_->getSymbol(canonical_name);
+  std::string module_id;
+  GenerationId cur_gen = 1;
+  if (sym_opt.has_value()) {
+    module_id = sym_opt->module_id;
+    cur_gen = sym_opt->generation;
+  } else if (auto found = manifest_->lookupSymbol(canonical_name)) {
+    if (auto desc = manifest_->getModule(found->module_id)) {
+      module_id = desc->canonical_id;
+    }
+  }
+  if (module_id.empty()) {
+    return Error::make(ErrorCode::NotFound,
+                       "symbol '" + std::string(canonical_name) + "' not found for tier switch");
+  }
+
+  // Locate bitcode file for the module (either from a prior swap or from the manifest).
+  std::string file_path;
+  uint32_t sub_idx = 0;
+  {
+    std::lock_guard<std::mutex> lk(vm_mu_);
+    if (auto it = module_id_to_file_path_.find(module_id); it != module_id_to_file_path_.end()) {
+      file_path = it->second;
+      sub_idx = module_id_to_sub_index_[module_id];
+    }
+  }
+  if (file_path.empty()) {
+    if (auto mod_id = manifest_->findModuleByCanonicalId(module_id)) {
+      if (auto desc = manifest_->getModule(*mod_id)) {
+        std::filesystem::path fp(desc->file_path);
+        file_path = (fp.is_absolute() || manifest_->baseDir().empty())
+                        ? desc->file_path
+                        : (std::filesystem::path(manifest_->baseDir()) / fp)
+                              .lexically_normal()
+                              .string();
+        sub_idx = desc->sub_module_index;
+      }
+    }
+  }
+
+  if (target_tier == Tier::Tier0Interp) {
+    if (void* existing = interp_->getClosureForFunction(canonical_name)) {
+      return existing;
+    }
+    if (auto mod_id = manifest_->findModuleByCanonicalId(module_id)) {
+      if (auto err = materializeModuleTier0(*mod_id); !err) {
+        if (void* closure = interp_->getClosureForFunction(canonical_name)) {
+          return closure;
+        }
+      }
+    }
+    if (file_path.empty()) {
+      return Error::make(ErrorCode::NotFound,
+                         "no bitcode path available to switch '" +
+                             std::string(canonical_name) + "' to Tier 0");
+    }
+    hotswap::SwapModuleInput in{module_id, file_path, sub_idx};
+    auto ext_res = inspectCandidateBitcode(in);
+    if (!ext_res.ok()) return ext_res.error();
+    auto preserved = metadata_->collectPreservedGlobals(module_id, ext_res.value(), false);
+    auto art_res = compileSwapCandidate(in, cur_gen, preserved, Tier::Tier0Interp);
+    if (!art_res.ok()) return art_res.error();
+    for (const auto& [name, addr, tier] : art_res.value().compiled_functions) {
+      if (name == canonical_name) return addr;
+    }
+    return Error::make(ErrorCode::NotFound,
+                       "symbol not present in Tier 0 artifact: " + std::string(canonical_name));
+  }
+
+  // target_tier == Tier::Tier1Jit
+  {
+    std::lock_guard<std::mutex> lk(vm_mu_);
+    if (auto it = tier1_body_cache_.find(std::string(canonical_name));
+        it != tier1_body_cache_.end() && it->second.first >= cur_gen && it->second.second) {
+      return it->second.second;
+    }
+  }
+
+  // Check if a compiled Tier 1 body for current generation is already linked in JITEngine.
+  std::string body_sym = makeVersionedBodyName(canonical_name, cur_gen);
+  if (auto body_res = jit_->lookupCanonical(body_sym);
+      body_res.ok() && body_res.value() != nullptr) {
+    std::lock_guard<std::mutex> lk(vm_mu_);
+    tier1_body_cache_[std::string(canonical_name)] = {cur_gen, body_res.value()};
+    return body_res.value();
+  }
+
+  if (file_path.empty()) {
+    return Error::make(ErrorCode::NotFound,
+                       "no bitcode path available to compile '" +
+                           std::string(canonical_name) + "' to Tier 1");
+  }
+
+  hotswap::SwapModuleInput in{module_id, file_path, sub_idx};
+  auto ext_res = inspectCandidateBitcode(in);
+  if (!ext_res.ok()) return ext_res.error();
+  auto preserved = metadata_->collectPreservedGlobals(module_id, ext_res.value(), false);
+  // Compile a fresh Tier 1 body generation preserving all live mutable globals.
+  const GenerationId tier1_gen = cur_gen + 1;
+  auto art_res = jit_->compileModuleForSwap(in, tier1_gen, preserved);
+  if (!art_res.ok()) return art_res.error();
+  void* found_addr = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(vm_mu_);
+    for (const auto& [name, addr, tier] : art_res.value().compiled_functions) {
+      tier1_body_cache_[name] = {tier1_gen, addr};
+      if (name == canonical_name) found_addr = addr;
+    }
+  }
+  if (found_addr) return found_addr;
+  return Error::make(ErrorCode::NotFound,
+                     "symbol not present in Tier 1 artifact: " + std::string(canonical_name));
+}
+
+void LLVMVM::reclaimGeneration(hotswap::GenerationResourceHandle handle) {
+  if (handle == hotswap::kInvalidResourceHandle) return;
+  bool is_tier0 = false;
+  {
+    std::lock_guard<std::mutex> lk(vm_mu_);
+    is_tier0 = tier0_resource_handles_.erase(handle) > 0;
+  }
+  if (is_tier0) {
+    if (interp_) interp_->reclaimModule(handle);
+  } else {
+    if (jit_) jit_->reclaimResource(handle);
+  }
+}
+
+void LLVMVM::registerAtForkHooks() {
+  static bool registered = false;
+  if (!registered) {
+    pthread_atfork(&LLVMVM::atForkPrepare, &LLVMVM::atForkParent, &LLVMVM::atForkChild);
+    registered = true;
+  }
+}
+
+// Canonical lock acquisition order to prevent deadlocks across fork():
+//   ControlServer -> HotswapManager -> JITEngine -> LLVMVM::vm_mu_
+void LLVMVM::atForkPrepare() {
+  if (!g_active_vm) return;
+  if (g_active_vm->control_) g_active_vm->control_->beforeFork();
+  if (g_active_vm->hotswap_) g_active_vm->hotswap_->lockForFork();
+  if (g_active_vm->jit_) g_active_vm->jit_->lockForFork();
+  g_active_vm->vm_mu_.lock();
+}
+
+void LLVMVM::atForkParent() {
+  if (!g_active_vm) return;
+  g_active_vm->vm_mu_.unlock();
+  if (g_active_vm->jit_) g_active_vm->jit_->unlockAfterForkParent();
+  if (g_active_vm->hotswap_) g_active_vm->hotswap_->unlockAfterFork();
+  if (g_active_vm->control_) g_active_vm->control_->afterForkParent();
+}
+
+void LLVMVM::atForkChild() {
+  if (!g_active_vm) return;
+  g_active_vm->vm_mu_.unlock();
+  if (g_active_vm->jit_) g_active_vm->jit_->unlockAfterForkChild();
+  if (g_active_vm->hotswap_) g_active_vm->hotswap_->unlockAfterFork();
+  if (g_active_vm->control_) g_active_vm->control_->afterForkChild();
+}
+
+}  // namespace llvmvm

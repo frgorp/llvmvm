@@ -1,0 +1,845 @@
+#include "llvmvm/hotswap/control_server.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <poll.h>
+#include <sstream>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "llvmvm/hotswap/json_util.h"
+
+namespace llvmvm::hotswap {
+
+namespace {
+
+uint64_t nowEpochSeconds() {
+  using namespace std::chrono;
+  return static_cast<uint64_t>(
+      duration_cast<seconds>(system_clock::now().time_since_epoch()).count());
+}
+
+uint64_t nowEpochMillis() {
+  using namespace std::chrono;
+  return static_cast<uint64_t>(
+      duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+}
+
+ProcessRole parseProcessRole(std::string_view s) {
+  if (s == "browser") return ProcessRole::Browser;
+  if (s == "renderer") return ProcessRole::Renderer;
+  if (s == "gpu" || s == "gpu-process") return ProcessRole::Gpu;
+  if (s == "utility") return ProcessRole::Utility;
+  if (s == "zygote") return ProcessRole::Zygote;
+  return ProcessRole::Standalone;
+}
+
+bool sendAll(int fd, std::string_view data, int timeout_ms) {
+  size_t sent = 0;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (sent < data.size()) {
+    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         deadline - std::chrono::steady_clock::now())
+                         .count();
+    if (remaining <= 0) return false;
+    struct pollfd pfd {fd, POLLOUT, 0};
+    int pr = poll(&pfd, 1, static_cast<int>(remaining));
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (pr == 0) return false;
+    ssize_t n = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool readLineWithTimeout(int fd, std::string& out, int timeout_ms, size_t max_bytes = 16ULL << 20) {
+  out.clear();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  char buf[4096];
+  while (out.size() < max_bytes) {
+    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         deadline - std::chrono::steady_clock::now())
+                         .count();
+    if (remaining <= 0) return false;
+    struct pollfd pfd {fd, POLLIN, 0};
+    int pr = poll(&pfd, 1, static_cast<int>(remaining));
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (pr == 0) return false;
+    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) {
+      return !out.empty();
+    }
+    for (ssize_t i = 0; i < n; ++i) {
+      if (buf[i] == '\n') {
+        return true;
+      }
+      if (buf[i] != '\r') {
+        out.push_back(buf[i]);
+      }
+    }
+  }
+  return false;
+}
+
+const char* diffSeverityToStr(CompatibilityDiff::Severity s) {
+  switch (s) {
+    case CompatibilityDiff::Severity::Info: return "info";
+    case CompatibilityDiff::Severity::Warning: return "warning";
+    case CompatibilityDiff::Severity::Breaking: return "breaking";
+  }
+  return "breaking";
+}
+
+json::Value swapResultToJson(const SwapResult& res) {
+  json::Value obj = json::Value::object();
+  obj["ok"] = res.ok;
+  obj["new_epoch"] = res.new_epoch;
+  obj["error_message"] = res.error_message;
+
+  json::Value mods = json::Value::array();
+  for (const auto& m : res.swapped_modules) mods.asArrayMut().emplace_back(m);
+  obj["swapped_modules"] = std::move(mods);
+
+  json::Value syms = json::Value::array();
+  for (const auto& s : res.swapped_symbols) syms.asArrayMut().emplace_back(s);
+  obj["swapped_symbols"] = std::move(syms);
+
+  json::Value diags = json::Value::array();
+  for (const auto& d : res.diagnostics) {
+    json::Value dj = json::Value::object();
+    dj["severity"] = diffSeverityToStr(d.severity);
+    dj["category"] = d.category;
+    dj["name"] = d.name;
+    dj["detail"] = d.detail;
+    diags.asArrayMut().push_back(std::move(dj));
+  }
+  obj["diagnostics"] = std::move(diags);
+  return obj;
+}
+
+std::string makeJsonRpcResult(const json::Value& id, const json::Value& result_val) {
+  json::Value resp = json::Value::object();
+  resp["jsonrpc"] = "2.0";
+  resp["id"] = id;
+  resp["result"] = result_val;
+  return json::dump(resp);
+}
+
+std::string makeJsonRpcError(const json::Value& id, int code, std::string_view message) {
+  json::Value resp = json::Value::object();
+  resp["jsonrpc"] = "2.0";
+  resp["id"] = id;
+  json::Value err = json::Value::object();
+  err["code"] = code;
+  err["message"] = std::string(message);
+  resp["error"] = std::move(err);
+  return json::dump(resp);
+}
+
+std::vector<std::string> readProcCmdlineArgv() {
+  std::vector<std::string> args;
+  std::ifstream f("/proc/self/cmdline", std::ios::binary);
+  if (!f) return args;
+  std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  size_t start = 0;
+  for (size_t i = 0; i < raw.size(); ++i) {
+    // Split on both NUL and ASCII whitespace so Chromium's SetProcessTitleFromCommandLine()
+    // (which rewrites argv with spaces in forked Zygote children!) is parsed accurately.
+    if (raw[i] == '\0' || raw[i] == ' ' || raw[i] == '\t') {
+      if (i > start) args.push_back(raw.substr(start, i - start));
+      start = i + 1;
+    }
+  }
+  if (start < raw.size()) args.push_back(raw.substr(start));
+  return args;
+}
+
+bool isPidAlive(int32_t pid) {
+  if (pid <= 0) return false;
+  if (kill(static_cast<pid_t>(pid), 0) == 0) return true;
+  return errno == EPERM;
+}
+
+}  // namespace
+
+// ===========================================================================
+// ControlServer
+// ===========================================================================
+
+ControlServer::ControlServer(const VMConfig& cfg,
+                             MetadataStore* metadata,
+                             HotswapManager* hotswap)
+    : cfg_(cfg), metadata_(metadata), hotswap_(hotswap) {}
+
+ControlServer::~ControlServer() { stop(); }
+
+ProcessRole ControlServer::detectCurrentRole() const {
+  // Check LIVE /proc/self/cmdline FIRST (handles Chromium Zygote children that rewrite
+  // argv via SetProcessTitleFromCommandLine after fork()!).
+  auto self_argv = readProcCmdlineArgv();
+
+  bool looks_like_chrome = false;
+  auto scanChromeHint = [&](const std::vector<std::string>& vec) {
+    for (const auto& a : vec) {
+      if (a.find("chrome") != std::string::npos || a.find("headless_shell") != std::string::npos ||
+          a.find("content_shell") != std::string::npos) {
+        looks_like_chrome = true;
+        break;
+      }
+    }
+  };
+  scanChromeHint(self_argv);
+  if (!looks_like_chrome) scanChromeHint(cfg_.guest_argv);
+  if (cfg_.manifest_path.find("chrome") != std::string::npos ||
+      cfg_.manifest_path.find("headless") != std::string::npos) {
+    looks_like_chrome = true;
+  }
+
+  ProcessRole live_role = detectProcessRole(self_argv, looks_like_chrome);
+  if (live_role == ProcessRole::Renderer || live_role == ProcessRole::Gpu ||
+      live_role == ProcessRole::Utility || live_role == ProcessRole::Zygote) {
+    return live_role;
+  }
+
+  ProcessRole cfg_argv_role = detectProcessRole(cfg_.guest_argv, looks_like_chrome);
+  if (cfg_argv_role != ProcessRole::Standalone && cfg_argv_role != ProcessRole::Browser) {
+    return cfg_argv_role;
+  }
+  if (cfg_.role != ProcessRole::Standalone) {
+    return cfg_.role;
+  }
+  return live_role;
+}
+
+std::string ControlServer::readSelfCmdline() const {
+  auto args = readProcCmdlineArgv();
+  if (args.empty()) args = cfg_.guest_argv;
+  std::ostringstream oss;
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (i > 0) oss << ' ';
+    oss << args[i];
+  }
+  return oss.str();
+}
+
+Error ControlServer::start() {
+  std::lock_guard<std::mutex> lock(srv_mu_);
+  if (running_.load(std::memory_order_acquire)) {
+    return Error::success();
+  }
+
+  const int32_t pid = static_cast<int32_t>(getpid());
+  owner_pid_ = pid;
+  started_at_sec_ = nowEpochSeconds();
+
+  const std::string base_dir =
+      cfg_.control_dir.empty() ? defaultControlBaseDir() : cfg_.control_dir;
+
+  if (!cfg_.session_id.empty()) {
+    session_id_ = cfg_.session_id;
+  } else if (const char* env_sess = std::getenv("LLVMVM_SESSION"); env_sess && *env_sess) {
+    session_id_ = env_sess;
+  } else {
+    session_id_ = "session-" + std::to_string(pid) + "-" + std::to_string(nowEpochMillis());
+  }
+  // Propagate session ID to all child processes spawned via fork/exec (Chrome multi-process!).
+  setenv("LLVMVM_SESSION", session_id_.c_str(), 0);
+
+  // CRITICAL for Chromium Linux Zygote (`content/zygote/zygote_main_linux.cc:146`):
+  // The Zygote process asserts `sandbox::ThreadHelpers::IsSingleThreaded()` before
+  // entering the zygote loop and forking renderers/utilities. Defer spawning the
+  // ControlServer thread in the Zygote parent; `afterForkChild()` will start it in
+  // every forked renderer/utility child!
+  if (!after_zygote_fork_ && detectCurrentRole() == ProcessRole::Zygote) {
+    deferred_for_zygote_ = true;
+    return Error::success();
+  }
+  deferred_for_zygote_ = false;
+
+  session_dir_ = base_dir + "/" + session_id_;
+  std::error_code ec;
+  std::filesystem::create_directories(session_dir_, ec);
+  if (ec) {
+    return Error::make(ErrorCode::IOError,
+                       "failed to create control session dir '" + session_dir_ +
+                           "': " + ec.message());
+  }
+  chmod(session_dir_.c_str(), 0700);
+
+  socket_path_ = session_dir_ + "/proc-" + std::to_string(pid) + ".sock";
+  desc_path_ = session_dir_ + "/proc-" + std::to_string(pid) + ".json";
+
+  if (socket_path_.size() >= sizeof(sockaddr_un::sun_path)) {
+    return Error::make(ErrorCode::InvalidArgument,
+                       "control socket path exceeds sun_path limit: " + socket_path_);
+  }
+
+  unlink(socket_path_.c_str());
+
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return Error::make(ErrorCode::IOError,
+                       std::string("ControlServer socket() failed: ") + std::strerror(errno));
+  }
+
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, socket_path_.c_str(), sizeof(addr.sun_path) - 1);
+
+  if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+    int err = errno;
+    close(fd);
+    return Error::make(ErrorCode::IOError,
+                       "ControlServer bind(" + socket_path_ + ") failed: " + std::strerror(err));
+  }
+  chmod(socket_path_.c_str(), 0600);
+
+  if (listen(fd, 32) != 0) {
+    int err = errno;
+    close(fd);
+    unlink(socket_path_.c_str());
+    return Error::make(ErrorCode::IOError,
+                       std::string("ControlServer listen() failed: ") + std::strerror(err));
+  }
+
+  if (pipe2(wake_pipe_, O_CLOEXEC | O_NONBLOCK) != 0) {
+    int err = errno;
+    close(fd);
+    unlink(socket_path_.c_str());
+    return Error::make(ErrorCode::IOError,
+                       std::string("ControlServer pipe2() failed: ") + std::strerror(err));
+  }
+
+  listen_fd_ = fd;
+  writeDescriptorFile();
+
+  running_.store(true, std::memory_order_release);
+  server_thread_ = std::make_unique<std::thread>(&ControlServer::acceptLoop, this);
+  return Error::success();
+}
+
+void ControlServer::stop() {
+  std::unique_ptr<std::thread> thread_to_join;
+  int wake_w = -1;
+  {
+    std::lock_guard<std::mutex> lock(srv_mu_);
+    if (!running_.exchange(false, std::memory_order_acq_rel)) {
+      return;
+    }
+    wake_w = wake_pipe_[1];
+    thread_to_join = std::move(server_thread_);
+  }
+
+  if (wake_w >= 0) {
+    char b = 1;
+    ssize_t ignored = write(wake_w, &b, 1);
+    (void)ignored;
+  }
+
+  if (thread_to_join && thread_to_join->joinable()) {
+    if (thread_to_join->get_id() != std::this_thread::get_id()) {
+      thread_to_join->join();
+    } else {
+      thread_to_join->detach();
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(srv_mu_);
+  if (listen_fd_ >= 0) {
+    close(listen_fd_);
+    listen_fd_ = -1;
+  }
+  for (int& pfd : wake_pipe_) {
+    if (pfd >= 0) {
+      close(pfd);
+      pfd = -1;
+    }
+  }
+  if (owner_pid_ == static_cast<int32_t>(getpid())) {
+    removeDescriptorFiles();
+  }
+}
+
+void ControlServer::beforeFork() {
+  srv_mu_.lock();
+}
+
+void ControlServer::afterForkParent() {
+  srv_mu_.unlock();
+}
+
+void ControlServer::afterForkChild() {
+  // CRITICAL: In a forked child, only the calling thread exists. The parent's acceptLoop
+  // thread is gone; destroying a joinable std::thread would call std::terminate() and
+  // detaching a non-existent pthread_t can crash glibc. Release the dead thread wrapper!
+  if (server_thread_) {
+    (void)server_thread_.release();
+  }
+
+  // Close inherited parent FDs WITHOUT unlinking the parent's .sock or .json files!
+  if (listen_fd_ >= 0) {
+    close(listen_fd_);
+    listen_fd_ = -1;
+  }
+  for (int& pfd : wake_pipe_) {
+    if (pfd >= 0) {
+      close(pfd);
+      pfd = -1;
+    }
+  }
+
+  const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
+  const bool was_deferred_zygote = deferred_for_zygote_;
+  deferred_for_zygote_ = false;
+  if (was_deferred_zygote) {
+    after_zygote_fork_ = true;
+    cfg_.role = ProcessRole::Standalone;
+    cfg_.guest_argv.clear();
+  }
+  socket_path_.clear();
+  desc_path_.clear();
+  owner_pid_ = 0;
+
+  srv_mu_.unlock();
+
+  // Spawn a brand-new ControlServer bound to proc-<child_pid>.sock in the child!
+  if (was_running || was_deferred_zygote) {
+    (void)start();
+  }
+}
+
+void ControlServer::updateProcessDescriptor() {
+  std::lock_guard<std::mutex> lock(srv_mu_);
+  if (desc_path_.empty()) return;
+  writeDescriptorFile();
+}
+
+void ControlServer::writeDescriptorFile() {
+  if (desc_path_.empty()) return;
+  const ProcessRole cur_role = detectCurrentRole();
+  last_written_role_.store(cur_role, std::memory_order_release);
+  json::Value obj = json::Value::object();
+  obj["pid"] = static_cast<int64_t>(getpid());
+  obj["ppid"] = static_cast<int64_t>(getppid());
+  obj["session_id"] = session_id_;
+  obj["role"] = std::string(processRoleToString(cur_role));
+  obj["socket_path"] = socket_path_;
+  obj["manifest_path"] = cfg_.manifest_path;
+  obj["cmdline"] = readSelfCmdline();
+  obj["started_at"] = started_at_sec_;
+  obj["epoch"] = hotswap_ ? hotswap_->currentEpoch() : uint64_t{0};
+  obj["swaps"] = hotswap_ ? hotswap_->totalSwapCount() : uint64_t{0};
+  obj["loaded_modules"] = metadata_ ? static_cast<uint64_t>(metadata_->moduleCount()) : uint64_t{0};
+
+  const std::string payload = json::dump(obj, 2) + "\n";
+  const std::string tmp_path = desc_path_ + ".tmp";
+  int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  ssize_t written = write(fd, payload.data(), payload.size());
+  close(fd);
+  if (written == static_cast<ssize_t>(payload.size())) {
+    rename(tmp_path.c_str(), desc_path_.c_str());
+  } else {
+    unlink(tmp_path.c_str());
+  }
+}
+
+void ControlServer::removeDescriptorFiles() {
+  if (!socket_path_.empty()) unlink(socket_path_.c_str());
+  if (!desc_path_.empty()) unlink(desc_path_.c_str());
+}
+
+void ControlServer::acceptLoop() {
+  while (running_.load(std::memory_order_acquire)) {
+    struct pollfd pfds[2] = {
+        {listen_fd_, POLLIN, 0},
+        {wake_pipe_[0], POLLIN, 0},
+    };
+    const ProcessRole last_role = last_written_role_.load(std::memory_order_acquire);
+    const int timeout_ms = (after_zygote_fork_ && last_role == ProcessRole::Zygote) ? 50 : 250;
+    int pr = poll(pfds, 2, timeout_ms);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0) {
+      // Refresh descriptor if Chromium updated /proc/self/cmdline after Zygote fork().
+      if (detectCurrentRole() != last_written_role_.load(std::memory_order_acquire)) {
+        updateProcessDescriptor();
+      }
+      continue;
+    }
+    if (pfds[1].revents & POLLIN) {
+      // Shutdown wake signal.
+      break;
+    }
+    if (pfds[0].revents & POLLIN) {
+      int cfd = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+      if (cfd < 0) {
+        if (errno == EINTR || errno == EAGAIN) continue;
+        break;
+      }
+      handleClient(cfd);
+      close(cfd);
+    }
+  }
+}
+
+void ControlServer::handleClient(int client_fd) {
+  // Handle one or more newline-delimited JSON-RPC 2.0 requests on this connection.
+  while (running_.load(std::memory_order_acquire)) {
+    std::string line;
+    if (!readLineWithTimeout(client_fd, line, 10000)) {
+      break;
+    }
+    if (line.empty()) continue;
+    std::string resp = handleJsonRpcRequest(line);
+    resp.push_back('\n');
+    if (!sendAll(client_fd, resp, 10000)) {
+      break;
+    }
+    // Check immediately if client closed or sent another request; avoid lingering idle conn.
+    struct pollfd pfd {client_fd, POLLIN, 0};
+    int pr = poll(&pfd, 1, 5);
+    if (pr <= 0 || (pfd.revents & (POLLHUP | POLLERR))) {
+      break;
+    }
+  }
+}
+
+std::string ControlServer::handleJsonRpcRequest(std::string_view line) {
+  auto parsed = json::parse(line);
+  if (!parsed.ok() || !parsed.value().isObject()) {
+    return makeJsonRpcError(json::Value(nullptr), -32700,
+                            parsed.ok() ? "request must be a JSON object"
+                                        : parsed.error().message);
+  }
+  const auto& req = parsed.value();
+  json::Value id = req.get("id") ? *req.get("id") : json::Value(nullptr);
+  const auto* method_val = req.get("method");
+  if (!method_val || !method_val->isString()) {
+    return makeJsonRpcError(id, -32600, "missing string 'method'");
+  }
+  const std::string& method = method_val->asString();
+  const json::Value empty_params = json::Value::object();
+  const json::Value& params = req.get("params") ? *req.get("params") : empty_params;
+
+  // --- status / ping ---
+  if (method == "status" || method == "ping") {
+    json::Value res = json::Value::object();
+    res["pid"] = static_cast<int64_t>(getpid());
+    res["ppid"] = static_cast<int64_t>(getppid());
+    res["session_id"] = session_id_;
+    res["role"] = std::string(processRoleToString(detectCurrentRole()));
+    res["socket_path"] = socket_path_;
+    res["manifest_path"] = cfg_.manifest_path;
+    res["cmdline"] = readSelfCmdline();
+    res["started_at"] = started_at_sec_;
+    res["epoch"] = hotswap_ ? hotswap_->currentEpoch() : uint64_t{0};
+    res["swaps"] = hotswap_ ? hotswap_->totalSwapCount() : uint64_t{0};
+    res["loaded_modules"] = metadata_ ? static_cast<uint64_t>(metadata_->moduleCount()) : uint64_t{0};
+    res["symbol_count"] = metadata_ ? static_cast<uint64_t>(metadata_->symbolCount()) : uint64_t{0};
+    updateProcessDescriptor();
+    return makeJsonRpcResult(id, res);
+  }
+
+  // --- inspect ---
+  if (method == "inspect") {
+    if (!metadata_) {
+      return makeJsonRpcError(id, -32000, "MetadataStore unavailable");
+    }
+    std::string what = "summary";
+    if (const auto* w = params.get("what"); w && w->isString()) {
+      what = w->asString();
+    }
+
+    std::string raw_json;
+    if (what == "modules") {
+      raw_json = metadata_->toJsonModules();
+    } else if (what == "symbol") {
+      const auto* n = params.get("name");
+      if (!n || !n->isString()) return makeJsonRpcError(id, -32602, "missing params.name");
+      raw_json = metadata_->toJsonSymbol(n->asString());
+    } else if (what == "module" || what == "metadata") {
+      const auto* m = params.get("id") ? params.get("id") : params.get("module_id");
+      if (!m || !m->isString()) return makeJsonRpcError(id, -32602, "missing params.id");
+      raw_json = metadata_->toJsonModuleDetail(m->asString());
+    } else if (what == "type" || what == "types") {
+      const auto* t = params.get("name");
+      raw_json = metadata_->toJsonType(t && t->isString() ? t->asString() : "");
+    } else if (what == "deps") {
+      const auto* s = params.get("symbol") ? params.get("symbol") : params.get("name");
+      if (!s || !s->isString()) return makeJsonRpcError(id, -32602, "missing params.symbol");
+      raw_json = metadata_->toJsonDependencies(s->asString());
+    } else {
+      json::Value summary = json::Value::object();
+      summary["pid"] = static_cast<int64_t>(getpid());
+      summary["role"] = std::string(processRoleToString(detectCurrentRole()));
+      summary["session_id"] = session_id_;
+      summary["epoch"] = hotswap_ ? hotswap_->currentEpoch() : uint64_t{0};
+      summary["swaps"] = hotswap_ ? hotswap_->totalSwapCount() : uint64_t{0};
+      summary["loaded_modules"] = static_cast<uint64_t>(metadata_->moduleCount());
+      summary["symbol_count"] = static_cast<uint64_t>(metadata_->symbolCount());
+      return makeJsonRpcResult(id, summary);
+    }
+
+    auto sub = json::parse(raw_json);
+    if (!sub.ok()) {
+      return makeJsonRpcError(id, -32603, "internal JSON error: " + sub.error().message);
+    }
+    return makeJsonRpcResult(id, sub.value());
+  }
+
+  // --- swap ---
+  if (method == "swap") {
+    if (!hotswap_) {
+      return makeJsonRpcError(id, -32000, "HotswapManager unavailable");
+    }
+    std::vector<SwapModuleInput> inputs;
+    if (const auto* mods = params.get("modules"); mods && mods->isArray()) {
+      for (const auto& item : mods->asArray()) {
+        if (!item.isObject()) continue;
+        SwapModuleInput in;
+        if (const auto* mid = item.get("module_id"); mid && mid->isString()) {
+          in.module_id = mid->asString();
+        }
+        if (const auto* bp = item.get("bitcode_path"); bp && bp->isString()) {
+          in.bitcode_path = bp->asString();
+        }
+        if (const auto* sm = item.get("sub_module_index"); sm && sm->isNumber()) {
+          in.sub_module_index = static_cast<uint32_t>(sm->asUint());
+        }
+        if (const auto* pin = item.get("pin_sub_module"); pin && pin->isBool()) {
+          in.pin_sub_module = pin->asBool();
+        }
+        inputs.push_back(std::move(in));
+      }
+    } else if (const auto* bp = params.get("bitcode_path"); bp && bp->isString()) {
+      SwapModuleInput in;
+      in.bitcode_path = bp->asString();
+      if (const auto* mid = params.get("module_id"); mid && mid->isString()) {
+        in.module_id = mid->asString();
+      }
+      if (const auto* sm = params.get("sub_module_index"); sm && sm->isNumber()) {
+        in.sub_module_index = static_cast<uint32_t>(sm->asUint());
+      }
+      if (const auto* pin = params.get("pin_sub_module"); pin && pin->isBool()) {
+        in.pin_sub_module = pin->asBool();
+      }
+      inputs.push_back(std::move(in));
+    }
+
+    if (inputs.empty()) {
+      return makeJsonRpcError(id, -32602, "swap requires params.modules[] or params.bitcode_path");
+    }
+
+    SwapOptions opts;
+    if (const auto* v = params.get("allow_state_reset"); v && v->isBool()) {
+      opts.allow_state_reset = v->asBool();
+    }
+    if (const auto* v = params.get("force_breaking"); v && v->isBool()) {
+      opts.force_breaking = v->asBool();
+    }
+    if (const auto* v = params.get("tier"); v && v->isNumber()) {
+      int64_t t = v->asInt();
+      if (t == 0) opts.target_tier = Tier::Tier0Interp;
+      else if (t == 1) opts.target_tier = Tier::Tier1Jit;
+    }
+
+    auto res = hotswap_->swapModules(inputs, opts);
+    updateProcessDescriptor();
+    return makeJsonRpcResult(id, swapResultToJson(res));
+  }
+
+  // --- rollback ---
+  if (method == "rollback") {
+    if (!hotswap_) {
+      return makeJsonRpcError(id, -32000, "HotswapManager unavailable");
+    }
+    const auto* mid = params.get("module_id");
+    if (!mid || !mid->isString() || mid->asString().empty()) {
+      return makeJsonRpcError(id, -32602, "rollback requires params.module_id");
+    }
+    GenerationId gen = 0;
+    if (const auto* g = params.get("generation"); g && g->isNumber()) {
+      gen = static_cast<GenerationId>(g->asUint());
+    }
+    auto res = hotswap_->rollbackModule(mid->asString(), gen);
+    updateProcessDescriptor();
+    return makeJsonRpcResult(id, swapResultToJson(res));
+  }
+
+  // --- tier ---
+  if (method == "tier") {
+    if (!hotswap_) {
+      return makeJsonRpcError(id, -32000, "HotswapManager unavailable");
+    }
+    const auto* re = params.get("symbol_regex");
+    const auto* tv = params.get("tier");
+    if (!re || !re->isString() || !tv || !tv->isNumber()) {
+      return makeJsonRpcError(id, -32602, "tier requires params.symbol_regex and params.tier");
+    }
+    const int64_t t = tv->asInt();
+    if (t != 0 && t != 1) {
+      return makeJsonRpcError(id, -32602, "tier must be 0 or 1");
+    }
+    Tier target = (t == 0) ? Tier::Tier0Interp : Tier::Tier1Jit;
+    auto sw = hotswap_->setTierForPattern(re->asString(), target);
+    if (!sw.ok()) {
+      return makeJsonRpcError(id, -32001, sw.error().message);
+    }
+    updateProcessDescriptor();
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["switched_count"] = static_cast<uint64_t>(sw.value());
+    res["tier"] = t;
+    res["epoch"] = hotswap_->currentEpoch();
+    return makeJsonRpcResult(id, res);
+  }
+
+  // --- reclaim ---
+  if (method == "reclaim") {
+    if (!hotswap_) {
+      return makeJsonRpcError(id, -32000, "HotswapManager unavailable");
+    }
+    bool force = false;
+    if (const auto* f = params.get("force_scan"); f && f->isBool()) {
+      force = f->asBool();
+    }
+    size_t freed = hotswap_->tryReclaim(force);
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["reclaimed_count"] = static_cast<uint64_t>(freed);
+    return makeJsonRpcResult(id, res);
+  }
+
+  return makeJsonRpcError(id, -32601, "unknown method: " + method);
+}
+
+// ===========================================================================
+// ControlClient
+// ===========================================================================
+
+std::vector<ProcessDescriptor> ControlClient::listProcesses(
+    const std::string& control_base_dir,
+    const std::string& session_filter) {
+  std::vector<ProcessDescriptor> out;
+  const std::string base =
+      control_base_dir.empty() ? defaultControlBaseDir() : control_base_dir;
+
+  std::error_code ec;
+  if (!std::filesystem::exists(base, ec)) return out;
+
+  for (const auto& sess_entry : std::filesystem::directory_iterator(base, ec)) {
+    if (!sess_entry.is_directory(ec)) continue;
+    const std::string sess_name = sess_entry.path().filename().string();
+    if (!session_filter.empty() && sess_name != session_filter) continue;
+
+    for (const auto& file_entry : std::filesystem::directory_iterator(sess_entry.path(), ec)) {
+      const auto fname = file_entry.path().filename().string();
+      if (!fname.starts_with("proc-") || !fname.ends_with(".json")) continue;
+
+      std::ifstream f(file_entry.path());
+      if (!f) continue;
+      std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      auto parsed = json::parse(content);
+      if (!parsed.ok() || !parsed.value().isObject()) continue;
+      const auto& obj = parsed.value();
+
+      ProcessDescriptor pd;
+      if (const auto* v = obj.get("pid")) pd.pid = static_cast<int32_t>(v->asInt());
+      if (const auto* v = obj.get("ppid")) pd.ppid = static_cast<int32_t>(v->asInt());
+      if (const auto* v = obj.get("session_id")) pd.session_id = v->asString();
+      if (pd.session_id.empty()) pd.session_id = sess_name;
+      if (const auto* v = obj.get("role")) pd.role = parseProcessRole(v->asString());
+      if (const auto* v = obj.get("socket_path")) pd.socket_path = v->asString();
+      if (const auto* v = obj.get("manifest_path")) pd.manifest_path = v->asString();
+      if (const auto* v = obj.get("cmdline")) pd.cmdline = v->asString();
+      if (const auto* v = obj.get("started_at")) pd.started_at_epoch_sec = v->asUint();
+      if (const auto* v = obj.get("epoch")) pd.epoch = v->asUint();
+      if (const auto* v = obj.get("swaps")) pd.swaps = v->asUint();
+      if (const auto* v = obj.get("loaded_modules")) pd.loaded_modules = v->asUint();
+
+      // Skip stale descriptors from dead processes.
+      if (!isPidAlive(pd.pid)) continue;
+      if (pd.socket_path.empty() || !std::filesystem::exists(pd.socket_path, ec)) continue;
+
+      out.push_back(std::move(pd));
+    }
+  }
+
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+    if (a.session_id != b.session_id) return a.session_id < b.session_id;
+    return a.pid < b.pid;
+  });
+  return out;
+}
+
+Result<std::string> ControlClient::sendRequest(const std::string& socket_path,
+                                               const std::string& json_request,
+                                               int timeout_ms) {
+  if (socket_path.empty() || socket_path.size() >= sizeof(sockaddr_un::sun_path)) {
+    return Error::make(ErrorCode::InvalidArgument, "invalid Unix socket path: " + socket_path);
+  }
+
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return Error::make(ErrorCode::IOError,
+                       std::string("socket() failed: ") + std::strerror(errno));
+  }
+
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, socket_path.c_str(), sizeof(addr.sun_path) - 1);
+
+  if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+    int err = errno;
+    close(fd);
+    return Error::make(ErrorCode::IOError,
+                       "connect(" + socket_path + ") failed: " + std::strerror(err));
+  }
+
+  std::string payload = json_request;
+  if (payload.empty() || payload.back() != '\n') payload.push_back('\n');
+
+  if (!sendAll(fd, payload, timeout_ms)) {
+    close(fd);
+    return Error::make(ErrorCode::IOError, "failed to send request to " + socket_path);
+  }
+
+  std::string resp;
+  if (!readLineWithTimeout(fd, resp, timeout_ms)) {
+    close(fd);
+    return Error::make(ErrorCode::IOError, "timed out waiting for response from " + socket_path);
+  }
+
+  close(fd);
+  return resp;
+}
+
+}  // namespace llvmvm::hotswap

@@ -1,0 +1,102 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "llvmvm/core/config.h"
+#include "llvmvm/core/types.h"
+#include "llvmvm/hotswap/hotswap_manager.h"
+#include "llvmvm/hotswap/metadata_store.h"
+
+namespace llvmvm::hotswap {
+
+struct ProcessDescriptor {
+  int32_t pid = 0;
+  int32_t ppid = 0;
+  std::string session_id;
+  ProcessRole role = ProcessRole::Standalone;
+  std::string socket_path;
+  std::string manifest_path;
+  std::string cmdline;
+  uint64_t started_at_epoch_sec = 0;
+  EpochId epoch = 0;
+  uint64_t swaps = 0;
+  uint64_t loaded_modules = 0;
+};
+
+// Unix domain socket JSON-RPC 2.0 server + process registry for live hotswap control.
+// Safe across Chromium's Zygote fork() via explicit beforeFork/afterForkParent/afterForkChild.
+class ControlServer {
+ public:
+  ControlServer(const VMConfig& cfg,
+                MetadataStore* metadata,
+                HotswapManager* hotswap);
+  ~ControlServer();
+
+  ControlServer(const ControlServer&) = delete;
+  ControlServer& operator=(const ControlServer&) = delete;
+
+  Error start();
+  void stop();
+
+  // pthread_atfork hooks so forked Chromium children close parent's FD and spawn
+  // their own proc-<child_pid>.sock cleanly.
+  void beforeFork();
+  void afterForkParent();
+  void afterForkChild();
+
+  const std::string& socketPath() const { return socket_path_; }
+  const std::string& sessionId() const { return session_id_; }
+
+  // Refreshes proc-<pid>.json descriptor on disk.
+  void updateProcessDescriptor();
+
+ private:
+  void acceptLoop();
+  void handleClient(int client_fd);
+  std::string handleJsonRpcRequest(std::string_view line);
+  void writeDescriptorFile();
+  void removeDescriptorFiles();
+  ProcessRole detectCurrentRole() const;
+  std::string readSelfCmdline() const;
+
+  VMConfig cfg_;
+  MetadataStore* metadata_;
+  HotswapManager* hotswap_;
+
+  std::string session_id_;
+  std::string session_dir_;
+  std::string socket_path_;
+  std::string desc_path_;
+
+  mutable std::mutex srv_mu_;
+  int listen_fd_ = -1;
+  int wake_pipe_[2] = {-1, -1};
+  std::atomic<bool> running_{false};
+  bool deferred_for_zygote_ = false;
+  bool after_zygote_fork_ = false;
+  std::atomic<ProcessRole> last_written_role_{ProcessRole::Standalone};
+  std::unique_ptr<std::thread> server_thread_;
+  uint64_t started_at_sec_ = 0;
+  int32_t owner_pid_ = 0;
+};
+
+// Client helpers used by `llvmvm-ctl` to discover running VM processes and send JSON-RPC.
+class ControlClient {
+ public:
+  static std::vector<ProcessDescriptor> listProcesses(
+      const std::string& control_base_dir,
+      const std::string& session_filter = "");
+
+  static Result<std::string> sendRequest(const std::string& socket_path,
+                                         const std::string& json_request,
+                                         int timeout_ms = 30000);
+};
+
+}  // namespace llvmvm::hotswap

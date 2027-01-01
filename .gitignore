@@ -1,0 +1,14 @@
+build*/
+__pycache__/
+*.pyc
+*.llvmvm.manifest
+*.o
+*.bc
+*.so
+*.a
+.cache/
+compile_commands.json
+.vscode/
+.idea/
+*.swp
+*~
