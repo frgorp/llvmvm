@@ -20,6 +20,8 @@
 #include "llvmvm/index/indexer.h"
 #include "llvmvm/ir/loader.h"
 #include "llvmvm/ir/passes.h"
+#include "llvmvm/jit/crash_handler.h"
+#include "llvmvm/jit/symbol_registry.h"
 
 extern char** environ;
 
@@ -324,6 +326,11 @@ Error LLVMVM::initialize() {
     setenv("LLVMVM_CACHE_DIR", cfg_.object_cache_dir.c_str(), 0);
   }
 
+  // Options that came from the command line must reach re-executed child processes too.
+  if (!cfg_.enable_crash_symbolizer) setenv("LLVMVM_NO_CRASH_SYMBOLIZER", "1", 1);
+  if (cfg_.enable_perf_map) setenv("LLVMVM_PERF_MAP", "1", 1);
+  if (cfg_.enable_gdb_jit) setenv("LLVMVM_GDB_JIT", "1", 1);
+
   // Compile optional --interpret regex early so invalid regex fails fast.
   if (!cfg_.interpret_filter_regex.empty()) {
     try {
@@ -444,11 +451,20 @@ Error LLVMVM::initialize() {
   if (cfg_.enable_control_server) {
     control_ = std::make_unique<hotswap::ControlServer>(
         cfg_, metadata_.get(), hotswap_.get());
+    control_->setSymbolizer(
+        [this](uint64_t address) -> std::optional<hotswap::SymbolizedAddress> {
+          auto info = jit_->symbols().lookup(static_cast<uintptr_t>(address));
+          if (!info) return std::nullopt;
+          return hotswap::SymbolizedAddress{std::move(info->symbol), std::move(info->demangled),
+                                            std::move(info->module), address - info->start,
+                                            info->generation};
+        });
     if (auto err = control_->start(); err) return err;
   }
 
   g_active_vm = this;
   registerAtForkHooks();
+  if (cfg_.enable_crash_symbolizer) jit::CrashHandler::install();
   initialized_ = true;
   return Error::success();
 }
@@ -887,6 +903,7 @@ void LLVMVM::shutdown() {
   if (g_active_vm == this) {
     g_active_vm = nullptr;
   }
+  jit::CrashHandler::uninstall();
   initialized_ = false;
 }
 
@@ -1352,10 +1369,12 @@ void LLVMVM::atForkPrepare() {
   if (g_active_vm->hotswap_) g_active_vm->hotswap_->lockForFork();
   if (g_active_vm->jit_) g_active_vm->jit_->lockForFork();
   g_active_vm->vm_mu_.lock();
+  jit::CrashHandler::lockForFork();
 }
 
 void LLVMVM::atForkParent() {
   if (!g_active_vm) return;
+  jit::CrashHandler::unlockAfterFork();
   g_active_vm->vm_mu_.unlock();
   if (g_active_vm->jit_) g_active_vm->jit_->unlockAfterForkParent();
   if (g_active_vm->hotswap_) g_active_vm->hotswap_->unlockAfterFork();
@@ -1364,6 +1383,7 @@ void LLVMVM::atForkParent() {
 
 void LLVMVM::atForkChild() {
   if (!g_active_vm) return;
+  jit::CrashHandler::unlockAfterFork();
   g_active_vm->vm_mu_.unlock();
   if (g_active_vm->jit_) g_active_vm->jit_->unlockAfterForkChild();
   if (g_active_vm->hotswap_) g_active_vm->hotswap_->unlockAfterFork();

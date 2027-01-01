@@ -4,6 +4,8 @@ add_library(llvmvm_jit STATIC
   runtime_shims.cpp
   init_runner.cpp
   jit_engine.cpp
+  symbol_registry.cpp
+  crash_handler.cpp
 )
 target_link_libraries(llvmvm_jit PUBLIC
   llvmvm_core

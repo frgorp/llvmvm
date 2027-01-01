@@ -6,7 +6,7 @@ Tracking prioritized feature requests and engineering improvements for `llvmvm`.
 
 ## FR-001: JIT Crash Backtrace & Debugger Symbolization
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -67,7 +67,7 @@ The pre-`main()` test zygote (`llvmvm zygote`) eliminates browser-process JIT st
 
 ## FR-004: Avoid Transitive Static Host-Generator Relinks in `build-objs`
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** Medium
 
 ### Problem

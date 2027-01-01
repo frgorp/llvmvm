@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -30,6 +31,15 @@ struct ProcessDescriptor {
   uint64_t loaded_modules = 0;
 };
 
+// Result of the `symbolize` RPC for one address.
+struct SymbolizedAddress {
+  std::string symbol;
+  std::string demangled;
+  std::string module;
+  uint64_t offset = 0;
+  GenerationId generation = 1;
+};
+
 // Unix domain socket JSON-RPC 2.0 server + process registry for live hotswap control.
 // Safe across Chromium's Zygote fork() via explicit beforeFork/afterForkParent/afterForkChild.
 class ControlServer {
@@ -41,6 +51,10 @@ class ControlServer {
 
   ControlServer(const ControlServer&) = delete;
   ControlServer& operator=(const ControlServer&) = delete;
+
+  // Resolves code addresses for the `symbolize` RPC. Set before start().
+  using Symbolizer = std::function<std::optional<SymbolizedAddress>(uint64_t address)>;
+  void setSymbolizer(Symbolizer symbolizer) { symbolizer_ = std::move(symbolizer); }
 
   Error start();
   void stop();
@@ -69,6 +83,7 @@ class ControlServer {
   VMConfig cfg_;
   MetadataStore* metadata_;
   HotswapManager* hotswap_;
+  Symbolizer symbolizer_;
 
   std::string session_id_;
   std::string session_dir_;

@@ -24,6 +24,8 @@
 
 namespace llvmvm::jit {
 
+class SymbolRegistry;
+
 struct JITStats {
   uint64_t bitcode_modules_loaded = 0;
   uint64_t native_elf_modules_loaded = 0;
@@ -172,6 +174,9 @@ class JITEngine {
   void unlockAfterForkChild();
 
   JITStats stats() const;
+
+  // Address-to-symbol lookup for JIT code. Valid after initialize().
+  SymbolRegistry& symbols() const;
 
  private:
   struct Impl;

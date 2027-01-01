@@ -41,6 +41,7 @@
 #include <llvm/ExecutionEngine/JITLink/x86_64.h>
 #include <llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>
 #include <llvm/ExecutionEngine/Orc/Core.h>
+#include <llvm/ExecutionEngine/Orc/Debugging/ELFDebugObjectPlugin.h>
 #include <llvm/ExecutionEngine/Orc/EHFrameRegistrationPlugin.h>
 #include <llvm/ExecutionEngine/Orc/LinkGraphLayer.h>
 #include <llvm/ExecutionEngine/Orc/LinkGraphLinkingLayer.h>
@@ -66,6 +67,8 @@
 
 #include "llvmvm/ir/loader.h"
 #include "llvmvm/ir/passes.h"
+#include "llvmvm/jit/crash_handler.h"
+#include "llvmvm/jit/symbol_registry.h"
 
 extern "C" void* llvmvm_lazy_resolve(uint32_t slot_id);
 extern "C" void __llvmvm_lazy_resolve_asm();
@@ -1120,6 +1123,35 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
 };
 
 // ============================================================================
+// Function symbol helpers for SymbolRegistry
+// ============================================================================
+
+bool isExecutable(const llvm::jitlink::Section& s) {
+  return (static_cast<unsigned>(s.getMemProt()) &
+          static_cast<unsigned>(llvm::orc::MemProt::Exec)) != 0;
+}
+
+// Assembly labels have no size. Bound them by their block; SymbolRegistry trims overlaps.
+uint64_t functionSize(const llvm::jitlink::Symbol& s) {
+  return s.getSize() ? s.getSize() : s.getBlock().getSize() - s.getOffset();
+}
+
+// Relocations refer to local functions through their section's unnamed symbol, so JITLink prunes
+// the named symbol as unused while keeping the code. Move the name to the symbol that survives.
+void nameAnonymousFunctions(llvm::ArrayRef<llvm::jitlink::Symbol*> local_functions,
+                            llvm::ArrayRef<llvm::jitlink::Symbol*> section_symbols) {
+  if (local_functions.empty() || section_symbols.empty()) return;
+  llvm::SmallDenseMap<const llvm::jitlink::Block*, llvm::jitlink::Symbol*, 32> by_block;
+  for (auto* f : local_functions) {
+    if (f->getOffset() == 0) by_block.try_emplace(&f->getBlock(), f);
+  }
+  for (auto* s : section_symbols) {
+    auto it = by_block.find(&s->getBlock());
+    if (it != by_block.end()) s->setName(it->second->getName());
+  }
+}
+
+// ============================================================================
 // CoalescedLinkGraphLayer (single SymbolDependenceGroup per LinkGraph)
 // ============================================================================
 // LLVM 23's stock LinkGraphLinkingLayer emits one SymbolDependenceGroup per
@@ -1151,10 +1183,15 @@ class CoalescedLinkGraphLayer final : public llvm::orc::LinkGraphLayer,
     return *this;
   }
 
+  // Supplies plugins with the object file behind a LinkGraph (needed by the GDB JIT plugin).
+  using InputObjectFn = std::function<llvm::MemoryBufferRef(llvm::StringRef graph_name)>;
+  void setInputObjectProvider(InputObjectFn fn) { input_object_ = std::move(fn); }
+
   void emit(std::unique_ptr<llvm::orc::MaterializationResponsibility> mr,
             std::unique_ptr<llvm::jitlink::LinkGraph> g) override {
     auto ctx = std::make_unique<JITLinkCtx>(*this, std::move(mr));
-    ctx->notifyMaterializing(*g);
+    ctx->notifyMaterializing(
+        *g, input_object_ ? input_object_(g->getName()) : llvm::MemoryBufferRef());
     llvm::jitlink::link(std::move(g), std::move(ctx));
   }
 
@@ -1220,9 +1257,9 @@ class CoalescedLinkGraphLayer final : public llvm::orc::LinkGraphLayer,
       return layer_.mem_mgr_;
     }
 
-    void notifyMaterializing(llvm::jitlink::LinkGraph& g) {
+    void notifyMaterializing(llvm::jitlink::LinkGraph& g, llvm::MemoryBufferRef object) {
       for (auto& p : plugins_) {
-        p->notifyMaterializing(*mr_, g, *this, llvm::MemoryBufferRef());
+        p->notifyMaterializing(*mr_, g, *this, object);
       }
     }
 
@@ -1357,11 +1394,21 @@ class CoalescedLinkGraphLayer final : public llvm::orc::LinkGraphLayer,
         const llvm::Triple&) const override {
       return [this](llvm::jitlink::LinkGraph& g) -> llvm::Error {
         const auto& mr_syms = mr_->getSymbols();
+        llvm::SmallVector<llvm::jitlink::Symbol*, 16> local_functions;
+        llvm::SmallVector<llvm::jitlink::Symbol*, 16> section_symbols;
         for (auto* sym : g.defined_symbols()) {
-          if (sym->hasName() && mr_syms.count(sym->getName())) {
-            sym->setLive(true);
+          if (sym->hasName()) {
+            if (mr_syms.count(sym->getName())) {
+              sym->setLive(true);
+            } else if (sym->getScope() == llvm::jitlink::Scope::Local &&
+                       isExecutable(sym->getBlock().getSection())) {
+              local_functions.push_back(sym);
+            }
+          } else if (sym->getOffset() == 0 && isExecutable(sym->getBlock().getSection())) {
+            section_symbols.push_back(sym);
           }
         }
+        nameAnonymousFunctions(local_functions, section_symbols);
         return llvm::Error::success();
       };
     }
@@ -1396,6 +1443,7 @@ class CoalescedLinkGraphLayer final : public llvm::orc::LinkGraphLayer,
   }
 
   llvm::jitlink::JITLinkMemoryManager& mem_mgr_;
+  InputObjectFn input_object_;
   std::mutex mu_;
   std::vector<std::shared_ptr<Plugin>> plugins_;
   llvm::DenseMap<llvm::orc::ResourceKey,
@@ -1577,6 +1625,10 @@ struct JITEngine::Impl {
       void* stub_addr = nullptr;
     };
     std::vector<PreboundTrampoline> trampoline_bindings;
+
+    // SymbolRegistry table for this graph's code, and the swap resource that owns it.
+    SymbolRegistry::TableId symbol_table = 0;
+    uint64_t symbol_resource = 0;
 
     // Optional capture for live hotswap (generation >= 2).
     bool capture_for_swap = false;
@@ -1827,6 +1879,16 @@ struct JITEngine::Impl {
             }
 
             // Build fast lookup from defined symbol name -> executor address in LG.
+            // Collect function ranges for the SymbolRegistry in the same pass.
+            uint64_t code_start = UINT64_MAX;
+            uint64_t code_end = 0;
+            for (const auto& r : ctx->captured_code_ranges) {
+              code_start = std::min<uint64_t>(code_start, r.start);
+              code_end = std::max<uint64_t>(code_end, r.end);
+            }
+            const bool has_code = code_start < code_end && code_end - code_start <= UINT32_MAX;
+            std::vector<SymbolRegistry::Symbol> functions;
+
             llvm::DenseMap<llvm::StringRef, void*> defined_addrs;
             defined_addrs.reserve(ctx->trampoline_bindings.size() + 64);
             const bool collect_globals =
@@ -1839,11 +1901,20 @@ struct JITEngine::Impl {
               llvm::StringRef sname(*sptr);
               void* addr = Sym->getAddress().toPtr<void*>();
               defined_addrs[sname] = addr;
+              if (has_code && isExecutable(Sym->getBlock().getSection())) {
+                functions.push_back(
+                    {sptr, static_cast<uint32_t>(Sym->getAddress().getValue() - code_start),
+                     static_cast<uint32_t>(functionSize(*Sym))});
+              }
               if (ctx->capture_for_swap) {
                 ctx->captured_symbols[sname.str()] = addr;
               } else if (collect_globals && !sname.contains("$llvmvm_v")) {
                 ctx->pending_meta_globals.push_back({sptr, addr, global_tier});
               }
+            }
+
+            if (has_code) {
+              owner_->registerCodeSymbols(*ctx, code_start, code_end, std::move(functions));
             }
 
             // Gen 1: prepare TrampolineTable dispatch updates & MetadataStore bindings,
@@ -1987,6 +2058,7 @@ struct JITEngine::Impl {
       auto it = owner_->inflight_buffers_.find(&MR);
       if (it != owner_->inflight_buffers_.end()) {
         if (it->second) {
+          owner_->symbols_->remove(it->second->symbol_table);
           it->second->backing_buffer.reset();
           it->second->pending_slot_updates.clear();
           it->second->pending_meta_globals.clear();
@@ -2263,6 +2335,35 @@ struct JITEngine::Impl {
   };
 
   // Helper methods on Impl
+
+  std::optional<SymbolRegistry::StubTarget> stubTarget(SlotId slot) {
+    ForkReadGuard fork_guard(fork_mu_);
+    SymbolRegistry::StubTarget target;
+    ModuleId module_id = kInvalidModuleId;
+    {
+      std::lock_guard<std::mutex> lock(lazy_mu_);
+      if (slot >= lazy_slots_.size() || lazy_slots_[slot].canonical_name.empty()) {
+        return std::nullopt;
+      }
+      target.symbol = lazy_slots_[slot].canonical_name.str();
+      module_id = lazy_slots_[slot].module_id;
+    }
+    if (manifest_ && module_id != kInvalidModuleId) {
+      if (auto desc = manifest_->getModule(module_id)) {
+        target.module = std::move(desc->canonical_id);
+      }
+    }
+    return target;
+  }
+
+  // Makes the graph's functions resolvable by address. `syms` offsets are relative to `start`.
+  // Runs after relocation, when addresses are final, and before the code can execute.
+  void registerCodeSymbols(GraphLinkContext& ctx, uint64_t start, uint64_t end,
+                           std::vector<SymbolRegistry::Symbol> syms) {
+    ctx.symbol_table = symbols_->add(ctx.module_id, ctx.generation, start, end, std::move(syms),
+                                     ctx.symbol_resource);
+  }
+
   std::string resolveModulePath(const index::ModuleDescriptor& desc) const {
     std::filesystem::path p(desc.file_path);
     if (p.is_absolute() || !manifest_ || !manifest_->isOpen()) {
@@ -3949,6 +4050,7 @@ struct JITEngine::Impl {
 
   void reclaimResourceInternal(hotswap::GenerationResourceHandle handle) {
     if (handle == hotswap::kInvalidResourceHandle) return;
+    symbols_->removeResource(handle);  // Before its address range can be reused.
     llvm::orc::ResourceTrackerSP rt;
     {
       std::lock_guard<std::mutex> lock(rt_mu_);
@@ -4022,6 +4124,7 @@ struct JITEngine::Impl {
     graph_ctx->generation = prep.new_generation;
     graph_ctx->is_native_elf = false;
     graph_ctx->capture_for_swap = true;
+    graph_ctx->symbol_resource = handle;
 
     llvm::orc::SymbolLookupSet probe_set;
     std::unordered_map<std::string, std::string> body_remap;
@@ -4728,6 +4831,9 @@ struct JITEngine::Impl {
     }
   };
 
+  // Declared after `es_` because it holds references into the session's SymbolStringPool.
+  std::unique_ptr<SymbolRegistry> symbols_;
+
   // Synchronization & tracking
   //
   // Serializes every ExecutionSession::lookup(). Overlapping lookups queue on
@@ -4862,6 +4968,7 @@ JITEngine::~JITEngine() {
     if (auto err = impl_->es_->endSession()) {
       llvm::consumeError(std::move(err));
     }
+    impl_->symbols_.reset();
     {
       std::lock_guard<std::mutex> dlock(impl_->deferred_meta_mu_);
       impl_->deferred_meta_.clear();
@@ -4940,6 +5047,13 @@ Error JITEngine::initialize() {
     }
   });
 
+  impl_->symbols_ = std::make_unique<SymbolRegistry>(
+      reinterpret_cast<uint64_t>(impl_->arena_->jitSlabBase()), impl_->arena_->jitSlabSize(),
+      impl_->trampolines_, [impl = impl_.get()](SlotId slot) { return impl->stubTarget(slot); });
+  if (impl_->cfg_.enable_perf_map) impl_->symbols_->enablePerfMap();
+  SymbolRegistry::setActive(impl_->symbols_.get());
+  CrashHandler::setEngineBusyCheck([]() { return Impl::ForkReadGuard::tlsDepth() > 0; });
+
   impl_->obj_layer_ = std::make_unique<CoalescedLinkGraphLayer>(*impl_->es_);
 
   // Register .eh_frame C++ exception support via JITLink EHFrameRegistrationPlugin.
@@ -4955,6 +5069,26 @@ Error JITEngine::initialize() {
   // Register llvmvm's TLS, Trampoline wiring, CodeRange, and CustomSection plugin.
   impl_->plugin_ = std::make_shared<Impl::LLVMVMPlugin>(impl_.get());
   impl_->obj_layer_->addPlugin(impl_->plugin_);
+
+  if (impl_->cfg_.enable_gdb_jit) {
+    impl_->obj_layer_->setInputObjectProvider([impl = impl_.get()](llvm::StringRef graph_name) {
+      std::lock_guard<std::mutex> lock(impl->plugin_mu_);
+      auto it = impl->pending_graph_ctxs_.find(graph_name.str());
+      return it != impl->pending_graph_ctxs_.end() && it->second->backing_buffer
+                 ? it->second->backing_buffer->getMemBufferRef()
+                 : llvm::MemoryBufferRef();
+    });
+    // Register modules without debug info too, so at least function names show up.
+    llvm::Error err = llvm::Error::success();
+    auto gdb_plugin = std::make_shared<llvm::orc::ELFDebugObjectPlugin>(
+        *impl_->es_, /*RequireDebugSections=*/false, /*AutoRegisterCode=*/true, err);
+    if (err) {
+      std::cerr << "[llvmvm:jit] GDB JIT interface unavailable: "
+                << llvmErrToString(std::move(err)) << "\n";
+    } else {
+      impl_->obj_layer_->addPlugin(std::move(gdb_plugin));
+    }
+  }
 
   impl_->guest_jd_ = &impl_->es_->createBareJITDylib("llvmvm.guest");
 
@@ -5350,16 +5484,25 @@ void* JITEngine::resolveLazySlot(SlotId slot_id) {
   return impl_->resolveLazySlot(slot_id);
 }
 
-void JITEngine::lockForFork() { pthread_rwlock_wrlock(&impl_->fork_mu_); }
-void JITEngine::unlockAfterForkParent() { pthread_rwlock_unlock(&impl_->fork_mu_); }
+void JITEngine::lockForFork() {
+  pthread_rwlock_wrlock(&impl_->fork_mu_);
+  impl_->symbols_->lockForFork();
+}
+void JITEngine::unlockAfterForkParent() {
+  impl_->symbols_->unlockAfterForkParent();
+  pthread_rwlock_unlock(&impl_->fork_mu_);
+}
 void JITEngine::unlockAfterForkChild() {
   // Re-initialize rwlock in child (only 1 thread exists right after fork(), and glibc
   // pthread_rwlock_t stores the parent writer TID so unlock() in child is invalid!).
   pthread_rwlock_init(&impl_->fork_mu_, nullptr);
+  impl_->symbols_->unlockAfterForkChild();
   if (impl_->mem_mgr_) {
     impl_->mem_mgr_->reinitAfterForkChild();
   }
 }
+
+SymbolRegistry& JITEngine::symbols() const { return *impl_->symbols_; }
 
 JITStats JITEngine::stats() const {
   JITStats st;

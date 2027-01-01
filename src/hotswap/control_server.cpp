@@ -567,6 +567,46 @@ std::string ControlServer::handleJsonRpcRequest(std::string_view line) {
   const json::Value empty_params = json::Value::object();
   const json::Value& params = req.get("params") ? *req.get("params") : empty_params;
 
+  // --- symbolize ---
+  if (method == "symbolize") {
+    const auto* addrs = params.get("addresses");
+    if (!addrs || !addrs->isArray()) {
+      return makeJsonRpcError(id, -32602, "symbolize requires an 'addresses' array");
+    }
+    json::Value frames = json::Value::array();
+    for (const auto& a : addrs->asArray()) {
+      // "0x..." is hexadecimal and plain digits are decimal. Anything else, e.g. an address
+      // pasted without its prefix, is tried as hexadecimal.
+      if (!a.isString() || a.asString().empty()) {
+        return makeJsonRpcError(id, -32602, "symbolize addresses must be non-empty strings");
+      }
+      const std::string& text = a.asString();
+      const bool decimal = text.find_first_not_of("0123456789") == std::string::npos;
+      char* parsed_end = nullptr;
+      errno = 0;
+      const uint64_t address = std::strtoull(text.c_str(), &parsed_end, decimal ? 10 : 16);
+      if (*parsed_end != '\0' || errno != 0) {
+        return makeJsonRpcError(id, -32602, "symbolize: invalid address '" + text + "'");
+      }
+      char hex[24];
+      std::snprintf(hex, sizeof(hex), "0x%llx", static_cast<unsigned long long>(address));
+      auto sym = symbolizer_ ? symbolizer_(address) : std::nullopt;
+      json::Value f = json::Value::object();
+      f["address"] = std::string(hex);
+      f["found"] = sym.has_value();
+      f["symbol"] = sym ? sym->symbol : std::string();
+      f["demangled"] = sym ? sym->demangled : std::string();
+      f["offset"] = sym ? sym->offset : uint64_t{0};
+      f["module"] = sym ? sym->module : std::string();
+      f["generation"] = static_cast<uint64_t>(sym ? sym->generation : 0);
+      frames.asArrayMut().push_back(std::move(f));
+    }
+    json::Value res = json::Value::object();
+    res["pid"] = static_cast<int64_t>(getpid());
+    res["frames"] = std::move(frames);
+    return makeJsonRpcResult(id, std::move(res));
+  }
+
   // --- status / ping ---
   if (method == "status" || method == "ping") {
     json::Value res = json::Value::object();

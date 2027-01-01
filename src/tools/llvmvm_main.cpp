@@ -67,6 +67,11 @@ void printUsage(const char* prog) {
       << "  --rpath=<dir>               Additional RPATH directory for external .so loading\n"
       << "  --interpose-malloc          Allow guest malloc/free interposition (default: off)\n"
       << "  --no-gtest-ctor-prune       Disable selective test-ctor pruning for --gtest_filter/subprocesses\n"
+      << "  --no-crash-symbolizer       Don't print symbolized JIT backtraces on fatal signals\n"
+      << "                              (also LLVMVM_NO_CRASH_SYMBOLIZER=1)\n"
+      << "  --perf-map                  Write /tmp/perf-<pid>.map for perf (also LLVMVM_PERF_MAP=1)\n"
+      << "  --gdb-jit                   Expose JIT code to gdb/lldb; slow and memory-hungry for large\n"
+      << "                              programs (also LLVMVM_GDB_JIT=1)\n"
       << "  -v / --verbose              Enable verbose diagnostic output\n";
 }
 
@@ -118,6 +123,13 @@ void applyEnvOverrides(llvmvm::VMConfig& cfg) {
   if (const char* v = std::getenv("LLVMVM_VERBOSE"); v && std::string_view(v) == "1") {
     cfg.verbose = true;
   }
+  const auto envFlag = [](const char* name) {
+    const char* v = std::getenv(name);
+    return v && std::string_view(v) == "1";
+  };
+  if (envFlag("LLVMVM_NO_CRASH_SYMBOLIZER")) cfg.enable_crash_symbolizer = false;
+  if (envFlag("LLVMVM_PERF_MAP")) cfg.enable_perf_map = true;
+  if (envFlag("LLVMVM_GDB_JIT")) cfg.enable_gdb_jit = true;
   if (const char* rec = std::getenv("LLVMVM_RECLAIM"); rec && *rec) {
     if (std::string_view(rec) == "stack-scan") {
       cfg.reclaim_mode = llvmvm::ReclaimMode::StackScan;
@@ -213,6 +225,12 @@ int runZygoteSubcommand(int argc, char** argv, llvmvm::VMConfig base_cfg) {
           std::strtol(std::string(arg.substr(15)).c_str(), nullptr, 10));
     } else if (arg == "--exit-on-stale") {
       opts.exit_on_stale = true;
+    } else if (arg == "--no-crash-symbolizer") {
+      opts.vm_cfg.enable_crash_symbolizer = false;
+    } else if (arg == "--perf-map") {
+      opts.vm_cfg.enable_perf_map = true;
+    } else if (arg == "--gdb-jit") {
+      opts.vm_cfg.enable_gdb_jit = true;
     } else if (arg == "--cache-dir") {
       std::string_view v;
       if (!requireVal(arg, v)) return 2;
@@ -554,6 +572,12 @@ int main(int argc, char** argv) {
       std::string_view v;
       if (!requireVal(arg, v)) return 2;
       cfg.control_dir = std::string(v);
+    } else if (arg == "--no-crash-symbolizer") {
+      cfg.enable_crash_symbolizer = false;
+    } else if (arg == "--perf-map") {
+      cfg.enable_perf_map = true;
+    } else if (arg == "--gdb-jit") {
+      cfg.enable_gdb_jit = true;
     } else if (arg == "--no-control") {
       cfg.enable_control_server = false;
     } else if (arg.starts_with("--reclaim=")) {

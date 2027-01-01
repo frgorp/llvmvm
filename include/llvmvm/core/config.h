@@ -45,6 +45,11 @@ struct VMConfig {
   ReclaimMode reclaim_mode = ReclaimMode::Pinned;
   size_t retired_memory_budget_bytes = 256ULL * 1024 * 1024;
 
+  // Crash & debugger support
+  bool enable_crash_symbolizer = true;  // Print symbolized JIT backtraces on fatal signals
+  bool enable_perf_map = false;         // Write /tmp/perf-<pid>.map for `perf`
+  bool enable_gdb_jit = false;          // Register modules through the GDB JIT interface
+
   // Chrome & multi-process compatibility
   std::string virtual_exe_path;          // Path reported for readlink("/proc/self/exe")
   std::string entry_symbol = "main";

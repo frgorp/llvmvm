@@ -1,6 +1,7 @@
 #include "llvmvm/jit/runtime_shims.h"
 
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <getopt.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -20,6 +21,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "llvmvm/jit/crash_handler.h"
+#include "llvmvm/jit/symbol_registry.h"
 
 extern "C" {
 [[noreturn]] void __stack_chk_fail();
@@ -677,6 +681,101 @@ Error RuntimeShims::initialize(const VMConfig& cfg, GuestLookupFn guest_lookup) 
       return ::dlsym(handle, symbol);
     }
 
+    static int dladdrFn(const void* addr, Dl_info* info) {
+      if (SymbolRegistry* reg = SymbolRegistry::active(); reg && info) {
+        if (auto s = reg->lookupStable(reinterpret_cast<uintptr_t>(addr))) {
+          info->dli_fname = s->module;
+          info->dli_fbase = s->base;
+          info->dli_sname = s->symbol;
+          info->dli_saddr = s->start;
+          return 1;
+        }
+      }
+      return ::dladdr(addr, info);
+    }
+
+    static int dladdr1Fn(const void* addr, Dl_info* info, void** extra, int flags) {
+      SymbolRegistry* reg = SymbolRegistry::active();
+      if (reg && info && reg->lookupStable(reinterpret_cast<uintptr_t>(addr))) {
+        if (extra) *extra = nullptr;  // JIT code has no ELF symbol entry or link map.
+        return dladdrFn(addr, info);
+      }
+      return ::dladdr1(addr, info, extra, flags);
+    }
+
+    // Same format as glibc: `<file>(<symbol>+0x<offset>) [0x<address>]`. Like glibc's, the result
+    // is a single malloc() block that the caller frees.
+    static char** backtraceSymbolsFn(void* const* buffer, int size) {
+      SymbolRegistry* reg = SymbolRegistry::active();
+      char** native = ::backtrace_symbols(buffer, size);
+      if (!reg || !native || size <= 0) return native;
+      std::vector<std::string> lines(static_cast<size_t>(size));
+      size_t bytes = lines.size() * sizeof(char*);
+      bool any_jit = false;
+      for (size_t i = 0; i < lines.size(); ++i) {
+        const auto pc = reinterpret_cast<uintptr_t>(buffer[i]);
+        // Return addresses may point just past the end of a function that never returns.
+        auto s = reg->lookup(pc);
+        if (!s && pc) s = reg->lookup(pc - 1);
+        if (s) {
+          char tail[64];
+          std::snprintf(tail, sizeof(tail), "+0x%llx) [0x%llx]",
+                        static_cast<unsigned long long>(pc - s->start),
+                        static_cast<unsigned long long>(pc));
+          lines[i] = s->module + "(" + s->symbol + tail;
+          any_jit = true;
+        } else {
+          lines[i] = native[i];
+        }
+        bytes += lines[i].size() + 1;
+      }
+      if (!any_jit) return native;
+      std::free(native);
+      auto** out = static_cast<char**>(std::malloc(bytes));
+      if (!out) return nullptr;
+      char* text = reinterpret_cast<char*>(out + lines.size());
+      for (size_t i = 0; i < lines.size(); ++i) {
+        out[i] = text;
+        std::memcpy(text, lines[i].c_str(), lines[i].size() + 1);
+        text += lines[i].size() + 1;
+      }
+      return out;
+    }
+
+    // Called from crash handlers, so it must not allocate or lock.
+    static void backtraceSymbolsFdFn(void* const* buffer, int size, int fd) {
+      SymbolRegistry* reg = SymbolRegistry::active();
+      for (int i = 0; i < size; ++i) {
+        const auto pc = reinterpret_cast<uintptr_t>(buffer[i]);
+        if (reg) {
+          SymbolRegistry::ReadGuard guard(*reg);
+          SymbolRegistry::Match m;
+          if (reg->lookupAsyncSignalSafe(pc, guard, &m) ||
+              (pc && reg->lookupAsyncSignalSafe(pc - 1, guard, &m))) {
+            auto put = [fd](std::string_view s) {
+              [[maybe_unused]] ssize_t n = ::write(fd, s.data(), s.size());
+            };
+            auto putHex = [&put](uint64_t v) {
+              char buf[16];
+              size_t p = sizeof(buf);
+              do buf[--p] = "0123456789abcdef"[v & 15]; while (v >>= 4);
+              put({buf + p, sizeof(buf) - p});
+            };
+            put(m.module);
+            put("(");
+            put(m.symbol);
+            put("+0x");
+            putHex(pc - m.start);
+            put(") [0x");
+            putHex(pc);
+            put("]\n");
+            continue;
+          }
+        }
+        ::backtrace_symbols_fd(buffer + i, 1, fd);
+      }
+    }
+
     static void* dlvsymFn(void* handle, const char* symbol, const char* version) {
       if (!symbol) return nullptr;
       RuntimeShims* s = RuntimeShims::activeInstance();
@@ -799,6 +898,23 @@ Error RuntimeShims::initialize(const VMConfig& cfg, GuestLookupFn guest_lookup) 
     builtin_shims_["dlopen"] = reinterpret_cast<void*>(&ShimsTrampoline::dlopenFn);
     builtin_shims_["dlsym"] = reinterpret_cast<void*>(&ShimsTrampoline::dlsymFn);
     builtin_shims_["dlvsym"] = reinterpret_cast<void*>(&ShimsTrampoline::dlvsymFn);
+    builtin_shims_["dladdr"] = reinterpret_cast<void*>(&ShimsTrampoline::dladdrFn);
+    builtin_shims_["dladdr1"] = reinterpret_cast<void*>(&ShimsTrampoline::dladdr1Fn);
+    builtin_shims_["backtrace_symbols"] =
+        reinterpret_cast<void*>(&ShimsTrampoline::backtraceSymbolsFn);
+    builtin_shims_["backtrace_symbols_fd"] =
+        reinterpret_cast<void*>(&ShimsTrampoline::backtraceSymbolsFdFn);
+    if (cfg_.enable_crash_symbolizer) {
+      builtin_shims_["sigaction"] = reinterpret_cast<void*>(&CrashHandler::guestSigaction);
+      builtin_shims_["__sigaction"] = reinterpret_cast<void*>(&CrashHandler::guestSigaction);
+      builtin_shims_["signal"] = reinterpret_cast<void*>(&CrashHandler::guestSignal);
+      builtin_shims_["_exit"] = reinterpret_cast<void*>(&CrashHandler::guestExit);
+      for (const char* name : {"longjmp", "_longjmp", "siglongjmp", "__longjmp_chk"}) {
+        builtin_shims_[name] = reinterpret_cast<void*>(&CrashHandler::guestLongjmp);
+      }
+      builtin_shims_["_Exit"] = reinterpret_cast<void*>(&CrashHandler::guestExit);
+      builtin_shims_["bsd_signal"] = reinterpret_cast<void*>(&CrashHandler::guestSignal);
+    }
     builtin_shims_["__cxa_atexit"] =
         reinterpret_cast<void*>(&ShimsTrampoline::cxaAtExitFn);
     builtin_shims_["atexit"] = reinterpret_cast<void*>(&ShimsTrampoline::atExitFn);
