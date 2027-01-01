@@ -1,4 +1,5 @@
 // `llvmvm` CLI & auto-discovering `chrome-vm` launcher.
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -148,7 +149,12 @@ int main(int argc, char** argv) {
       std::cerr << "[llvmvm] fatal: " << res.error().message << "\n";
       return 127;
     }
-    return res.value();
+    const int rc = res.value();
+    vm.shutdown();
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(nullptr);
+    _exit(rc);
   }
 
   // Standard CLI mode.
