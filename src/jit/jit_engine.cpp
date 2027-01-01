@@ -2398,6 +2398,7 @@ struct JITEngine::Impl {
 
   llvm::Expected<llvm::orc::ExecutorSymbolDef> lookupAll(
       std::string_view name) {
+    std::lock_guard<std::recursive_mutex> orc_lock(orc_lookup_mu_);
     return es_->lookup(
         llvm::orc::JITDylibSearchOrder{
             {guest_jd_, llvm::orc::JITDylibLookupFlags::MatchAllSymbols}},
@@ -4166,6 +4167,7 @@ struct JITEngine::Impl {
     // SymbolState::Ready BEFORE returning to HotswapManager!
     auto t_lk = SteadyClock::now();
     if (!linked.probe_set.empty()) {
+      std::lock_guard<std::recursive_mutex> orc_lock(orc_lookup_mu_);
       auto probe_res = es_->lookup(
           llvm::orc::JITDylibSearchOrder{
               {guest_jd_, llvm::orc::JITDylibLookupFlags::MatchAllSymbols}},
@@ -4304,6 +4306,14 @@ struct JITEngine::Impl {
   };
 
   // Synchronization & tracking
+  //
+  // Serializes every ExecutionSession::lookup(). Overlapping lookups queue on
+  // ManifestDefGenerator, and ORC can resume a queued lookup while holding the session lock
+  // (OL_applyQueryPhase1). With the in-place dispatcher that runs tryToGenerate() right there,
+  // which takes sym_claim_mu_ and deadlocks against addPreparedLinkGraph() (sym_claim_mu_, then
+  // session lock). With a single lookup at a time nothing ever queues. Module compilation and
+  // parsing don't need this lock and stay parallel.
+  std::recursive_mutex orc_lookup_mu_;
   pthread_rwlock_t fork_mu_ = PTHREAD_RWLOCK_INITIALIZER;
   mutable std::mutex mod_mu_;
   std::condition_variable mod_cv_;
