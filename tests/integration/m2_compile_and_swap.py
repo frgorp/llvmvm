@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -134,6 +135,9 @@ build obj/poly.o: cxx ../src/poly.cc
         )
         j_cold = json.loads(r_cold.stdout)
         assert j_cold.get("ok") is True and j_cold.get("in_place") is True, j_cold
+        poly_cold = next(f for f in j_cold["files"] if f["source"].endswith("poly.cc"))
+        assert poly_cold.get("pch") == "miss", poly_cold
+        assert poly_cold.get("pch_ms", 0) > 0 and poly_cold.get("body_ms", 0) > 0, poly_cold
         poly_o = out_dir / "obj/poly.o"
         main_o = out_dir / "obj/main.o"
         assert poly_o.is_file() and main_o.is_file()
@@ -176,6 +180,7 @@ build obj/poly.o: cxx ../src/poly.cc
         )
         j_warm = json.loads(r_warm.stdout)
         assert j_warm.get("ok") is True and j_warm["files"][0].get("pch") == "hit", j_warm
+        assert "pch_ms" not in j_warm["files"][0] and j_warm["files"][0].get("body_ms", 0) > 0, j_warm
         assert poly_o.stat().st_ino != ino_before, "Expected atomic rename to replace inode"
         n_mods_v2 = count_bitcode_modules(poly_o)
         if n_mods_v2 != -1:
@@ -237,7 +242,91 @@ build obj/poly.o: cxx ../src/poly.cc
             check=False,
         )
         assert r_mutex.returncode != 0, "Expected --in-place + --out-obj-dir to be rejected"
-        print("PASS: standalone `llvmvm-ctl compile` (split-LTO --in-place, warm PCH, --out-obj-dir, atomic failure, mutex OK)")
+
+        # 7. Restore poly.cc and verify sequential vs parallel cold PCH warmup (pch_ms/body_ms + text output + warm hit)
+        write_poly("POLY_V3", 99)
+        for mode_label, flag_val in (("seq", "0"), ("par", "1")):
+            pdir = tmp / f"pch_{mode_label}"
+            env_m = dict(env)
+            env_m["LLVMVM_PCH_PARALLEL_WARMUP"] = flag_val
+            rc_m = tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "compile",
+                    "--out-dir", str(out_dir), "--pch-dir", str(pdir), "--json",
+                    str(poly_cc),
+                ],
+                env=env_m,
+            )
+            jm = json.loads(rc_m.stdout)
+            fm = jm["files"][0]
+            assert jm.get("ok") is True and fm.get("pch") == "miss", jm
+            assert fm.get("pch_ms", 0) > 0 and fm.get("body_ms", 0) > 0, fm
+            # Next invocation against the same pch dir must hit the published PCH
+            rw_m = tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "compile",
+                    "--out-dir", str(out_dir), "--pch-dir", str(pdir), "--json",
+                    str(poly_cc),
+                ],
+                env=env_m,
+            )
+            jw_m = json.loads(rw_m.stdout)
+            assert jw_m.get("ok") is True and jw_m["files"][0].get("pch") == "hit", jw_m
+
+        # 8. Text-mode cold PCH reports [pch=...ms tu=...ms], plus compile --build-cmd= and $NINJA
+        pdir_txt = tmp / "pch_txt"
+        env_txt = dict(env)
+        env_txt["LLVMVM_PCH_PARALLEL_WARMUP"] = "1"
+        r_txt = tc.run_cmd(
+            [
+                str(bins.llvmvm_ctl), "compile",
+                "--out-dir", str(out_dir), "--pch-dir", str(pdir_txt),
+                str(poly_cc),
+            ],
+            env=env_txt,
+        )
+        assert "pch=miss" in r_txt.stdout and "[pch=" in r_txt.stdout and "tu=" in r_txt.stdout, r_txt.stdout
+
+        if ninja_dir:
+            ninja_bin = str(Path(ninja_dir) / "ninja")
+            ctl_log = tmp / "compile_wrapper.log"
+            w_cmd = tmp / "compile_wrap.sh"
+            tc.write_text(
+                w_cmd,
+                f"#!/bin/sh\necho \"$1\" >> {shlex.quote(str(ctl_log))}\nshift\n"
+                f"exec {shlex.quote(ninja_bin)} \"$@\"\n",
+            )
+            w_cmd.chmod(0o755)
+            tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "compile",
+                    "--out-dir", str(out_dir),
+                    f"--build-cmd={w_cmd} eq -C {{out_dir}} {{targets}}",
+                    str(poly_cc),
+                ],
+                env=env,
+            )
+            w_nj = tmp / "compile_ninja.sh"
+            tc.write_text(
+                w_nj,
+                f"#!/bin/sh\necho ninja_env >> {shlex.quote(str(ctl_log))}\n"
+                f"exec {shlex.quote(ninja_bin)} \"$@\"\n",
+            )
+            w_nj.chmod(0o755)
+            env_nj = dict(env)
+            env_nj["NINJA"] = str(w_nj)
+            tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "compile",
+                    "--out-dir", str(out_dir), "--ninja",
+                    str(poly_cc),
+                ],
+                env=env_nj,
+            )
+            logged = ctl_log.read_text().strip().splitlines()
+            assert logged == ["eq", "ninja_env"], f"unexpected compile wrapper log: {logged}"
+
+        print("PASS: standalone `llvmvm-ctl compile` (split-LTO --in-place, warm/parallel PCH, pch_ms/body_ms, --build-cmd=, $NINJA, --out-obj-dir, atomic failure, mutex OK)")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -67,15 +67,17 @@ void printUsage() {
       << "      Atomically swap one or more bitcode modules into matching live processes.\n"
       << "      Repeat --module once per input file to pin explicit module IDs.\n\n"
       << "  build-objs [--out-dir <out/LlvmVm>] --target <name>\n"
-      << "       [--reindex] [--manifest <path>] [--build-cmd <cmd>] [--jobs <N> | -j <N>]\n"
-      << "       [--no-order-only] [--dry-run | -n] [--keep-ninja-file] [--json]\n"
+      << "       [--reindex [--full-reindex]] [--manifest <path>] [--build-cmd <cmd>]\n"
+      << "       [--jobs <N> | -j <N>] [--no-order-only] [--dry-run | -n] [--keep-ninja-file] [--json]\n"
       << "      Rebuild ONLY the dirty link-step inputs (.o, .a, .rlib, .so, and order-only data deps)\n"
       << "      of a Ninja target, skipping the final LINK step (useful after header edits). Uses\n"
-      << "      `autoninja` if on PATH else `ninja`, via a temporary `subninja build.ninja` wrapper\n"
-      << "      containing chunked phony targets (avoids OS argv length limits on large targets).\n"
-      << "      With --build-cmd, {out_dir}, {ninja_file}, and {targets} are substituted (otherwise\n"
+      << "      $LLVMVM_BUILD_CMD (when --build-cmd is omitted), else $NINJA, else `autoninja` if on\n"
+      << "      PATH, else `ninja`, via a temporary `subninja build.ninja` wrapper with chunked phony\n"
+      << "      targets (avoids OS argv length limits on large targets). With --build-cmd (or\n"
+      << "      --build-cmd=CMD), {out_dir}, {ninja_file}, and {targets} are substituted (otherwise\n"
       << "      `-f <wrapper> <phony>` is appended with cwd=<out-dir>). With --reindex, runs\n"
-      << "      `llvmvm-index --ninja-dir <out-dir> --target <name> -o <manifest>` afterwards.\n\n"
+      << "      `llvmvm-index --incremental --ninja-dir <out-dir> --target <name> -o <manifest>`\n"
+      << "      afterwards (pass --full-reindex to omit --incremental).\n\n"
       << "  compile [--out-dir <out/LlvmVm>] [--in-place | --out-obj-dir <dir>]\n"
       << "       [--local | --ninja | --build-cmd <cmd>] [--jobs <N> | -j <N>]\n"
       << "       [--opt=<0|1|2|3>] [--no-debug | --keep-debug] [--keep-plugins]\n"
@@ -1898,12 +1900,22 @@ std::optional<std::string> findLlvmvmIndexBinary() {
   return findExecutableOnPath("llvmvm-index");
 }
 
+std::string resolveNinjaTool() {
+  if (const char* env_ninja = std::getenv("NINJA"); env_ninja && *env_ninja) {
+    return env_ninja;
+  }
+  if (auto an = findExecutableOnPath("autoninja")) return *an;
+  if (auto nj = findExecutableOnPath("ninja")) return *nj;
+  return "ninja";
+}
+
 int cmdBuildObjs(const std::vector<std::string>& args) {
   std::string out_dir_opt = "out/LlvmVm";
   std::string target;
   std::string manifest_path;
   std::string build_cmd;
   bool reindex = false;
+  bool full_reindex = false;
   bool include_order_only = true;
   bool dry_run = false;
   bool keep_ninja_file = false;
@@ -1920,7 +1932,9 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     else if (a == "--manifest" && i + 1 < args.size()) manifest_path = args[++i];
     else if (a.starts_with("--manifest=")) manifest_path = a.substr(11);
     else if (a == "--build-cmd" && i + 1 < args.size()) build_cmd = args[++i];
+    else if (a.starts_with("--build-cmd=")) build_cmd = a.substr(12);
     else if (a == "--reindex") reindex = true;
+    else if (a == "--full-reindex") { reindex = true; full_reindex = true; }
     else if (a == "--no-order-only") include_order_only = false;
     else if (a == "--dry-run" || a == "-n") dry_run = true;
     else if (a == "--keep-ninja-file") keep_ninja_file = true;
@@ -2047,13 +2061,17 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     }
   } remover{wrapper_path, !keep_ninja_file};
 
+  if (build_cmd.empty()) {
+    if (const char* env_cmd = std::getenv("LLVMVM_BUILD_CMD"); env_cmd && *env_cmd) {
+      build_cmd = env_cmd;
+    }
+  }
+
   std::string cmd;
   std::string run_cwd;
   const std::string out_dir_str = abs_out.string();
   if (build_cmd.empty()) {
-    std::string tool = "ninja";
-    if (auto an = findExecutableOnPath("autoninja")) tool = *an;
-    else if (auto nj = findExecutableOnPath("ninja")) tool = *nj;
+    const std::string tool = resolveNinjaTool();
     cmd = shellQuote(tool) + " -C " + shellQuote(out_dir_str) +
           " -f " + shellQuote(wrapper_name);
     if (jobs > 0) cmd += " -j " + std::to_string(jobs);
@@ -2112,8 +2130,10 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     } else {
       final_manifest = manifest_path;
     }
-    std::string idx_cmd = shellQuote(*indexer) + " --ninja-dir " + shellQuote(out_dir_str) +
-                          " --target " + shellQuote(target) + " -o " + shellQuote(final_manifest);
+    std::string idx_cmd = shellQuote(*indexer);
+    if (!full_reindex) idx_cmd += " --incremental";
+    idx_cmd += " --ninja-dir " + shellQuote(out_dir_str) +
+               " --target " + shellQuote(target) + " -o " + shellQuote(final_manifest);
     if (!json_output) {
       std::cout << "Re-indexing manifest -> " << final_manifest << "...\n";
     }
@@ -2146,6 +2166,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     o["dry_run"] = dry_run;
     o["build_ms"] = std::round(build_ms * 100.0) / 100.0;
     o["reindexed"] = did_reindex;
+    o["incremental_reindex"] = (did_reindex && !full_reindex);
     o["reindex_ms"] = std::round(reindex_ms * 100.0) / 100.0;
     o["manifest_path"] = final_manifest;
     std::cout << json::dump(o, 2) << "\n";
@@ -2171,6 +2192,8 @@ struct SingleCompileResult {
   bool ok = false;
   int exit_code = 0;
   double compile_ms = 0.0;
+  double pch_ms = 0.0;
+  double body_ms = 0.0;
   std::string pch_status = "off";  // "hit", "miss", "off", "skip", "fallback"
   std::string pch_path_used;
   std::string output;
@@ -2183,7 +2206,8 @@ SingleCompileResult compileOneLocal(const NinjaCompileSpec& spec,
                                     const std::string& temp_out_obj,
                                     const std::string& tmp_dir,
                                     const fs::path& pch_dir,
-                                    const FastCompileOptions& opts) {
+                                    const FastCompileOptions& opts,
+                                    bool allow_parallel_pch_warmup = false) {
   SingleCompileResult res;
   res.bitcode_path = temp_out_obj;
   const auto t0 = std::chrono::steady_clock::now();
@@ -2336,12 +2360,46 @@ SingleCompileResult compileOneLocal(const NinjaCompileSpec& spec,
 
   bool was_hit = isPchFresh(pch_path, dep_path, spec.work_dir, compiler_abs, parsed.pcm_files);
   if (!was_hit) {
+    if (allow_parallel_pch_warmup) {
+      // Overlap direct TU compilation with cold PCH emission so wall time is
+      // max(T_direct, T_pch) instead of T_pch + T_body (and if PCH fails, zero retry cost).
+      bool pch_ok = false;
+      std::string pch_err;
+      std::thread pch_thread([&]() {
+        const auto tp = std::chrono::steady_clock::now();
+        pch_ok = buildPch(pch_err);
+        res.pch_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp)
+                .count();
+      });
+      const auto tb = std::chrono::steady_clock::now();
+      runDirect("miss");
+      res.body_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count();
+      pch_thread.join();
+      cleanupTemps();
+      if (pch_ok) {
+        res.pch_status = "miss";
+        res.pch_path_used = pch_path.string();
+      } else {
+        res.pch_status = "fallback";
+      }
+      return finish();
+    }
+
     std::string pch_err;
-    if (!buildPch(pch_err)) {
+    const auto tp = std::chrono::steady_clock::now();
+    const bool pch_ok = buildPch(pch_err);
+    res.pch_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
+    if (!pch_ok) {
       cleanupTemps();
       // Fall back to direct compilation so any header error is reported cleanly against
       // the original source path and any PCH-specific quirk never breaks a swap.
+      const auto tb = std::chrono::steady_clock::now();
       runDirect("fallback");
+      res.body_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count();
       return finish();
     }
   } else {
@@ -2383,7 +2441,10 @@ SingleCompileResult compileOneLocal(const NinjaCompileSpec& spec,
   };
 
   const std::string body_cmd = makeBodyCmd();
+  const auto tb = std::chrono::steady_clock::now();
   res.exit_code = runShellCommandInDir(spec.work_dir, body_cmd, res.output);
+  res.body_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count();
   if (res.exit_code != 0 && was_hit && isStalePchCompilerError(res.output)) {
     // Stale/corrupted PCH detected by Clang; rebuild once and retry.
     std::error_code e2;
@@ -2813,6 +2874,11 @@ int parseCommonCompileFlag(const std::vector<std::string>& args,
     comp_opts.build_cmd = args[++i];
     return 1;
   }
+  if (a.starts_with("--build-cmd=")) {
+    comp_opts.mode = BuildMode::CustomCmd;
+    comp_opts.build_cmd = a.substr(12);
+    return 1;
+  }
   if (parseKeyValIntFlag(args, i, "--jobs", tmp_int) ||
       parseKeyValIntFlag(args, i, "-j", tmp_int)) {
     if (tmp_int > 0) comp_opts.jobs = static_cast<size_t>(tmp_int);
@@ -3006,6 +3072,10 @@ BatchCompileResult compileBatch(const fs::path& out_dir,
     const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
     const size_t nthreads =
         std::min<size_t>(n, comp_opts.jobs > 0 ? comp_opts.jobs : hw);
+    bool parallel_pch_warmup = (hw >= 8 && n <= 4 && nthreads * 2 <= hw);
+    if (const char* env_pw = std::getenv("LLVMVM_PCH_PARALLEL_WARMUP"); env_pw && *env_pw) {
+      parallel_pch_warmup = (std::string_view(env_pw) != "0");
+    }
 
     if (!quiet_stdout) {
       std::cout << "Recompiling " << n << " file(s) locally (jobs=" << nthreads
@@ -3024,7 +3094,8 @@ BatchCompileResult compileBatch(const fs::path& out_dir,
             size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
             if (idx >= n) break;
             comp_results[idx] = compileOneLocal(
-                out.specs[idx], source_files[idx], stage_objs[idx], tmp_dir, pch_dir, comp_opts);
+                out.specs[idx], source_files[idx], stage_objs[idx], tmp_dir, pch_dir, comp_opts,
+                parallel_pch_warmup);
           }
         });
       }
@@ -3032,7 +3103,8 @@ BatchCompileResult compileBatch(const fs::path& out_dir,
     } else {
       for (size_t i = 0; i < n; ++i) {
         comp_results[i] = compileOneLocal(
-            out.specs[i], source_files[i], stage_objs[i], tmp_dir, pch_dir, comp_opts);
+            out.specs[i], source_files[i], stage_objs[i], tmp_dir, pch_dir, comp_opts,
+            parallel_pch_warmup);
       }
     }
 
@@ -3055,7 +3127,11 @@ BatchCompileResult compileBatch(const fs::path& out_dir,
       } else if (!quiet_stdout) {
         std::cout << "  [ok] " << source_files[i] << " (" << std::fixed << std::setprecision(1)
                   << cr.compile_ms << " ms, " << (cr.bitcode_bytes / 1024) << " KB, pch="
-                  << cr.pch_status << ")\n";
+                  << cr.pch_status;
+        if (cr.pch_ms > 0.0) {
+          std::cout << " [pch=" << cr.pch_ms << "ms tu=" << cr.body_ms << "ms]";
+        }
+        std::cout << ")\n";
       }
       json::Value fj = json::Value::object();
       fj["source"] = source_files[i];
@@ -3064,6 +3140,8 @@ BatchCompileResult compileBatch(const fs::path& out_dir,
       fj["bitcode_path"] = out.output_objs[i];
       fj["ok"] = cr.ok;
       fj["compile_ms"] = std::round(cr.compile_ms * 100.0) / 100.0;
+      if (cr.pch_ms > 0.0) fj["pch_ms"] = std::round(cr.pch_ms * 100.0) / 100.0;
+      if (cr.body_ms > 0.0) fj["body_ms"] = std::round(cr.body_ms * 100.0) / 100.0;
       fj["bitcode_bytes"] = cr.bitcode_bytes;
       fj["pch"] = cr.pch_status;
       out.files_json.asArrayMut().push_back(std::move(fj));
@@ -3116,9 +3194,7 @@ BatchCompileResult compileBatch(const fs::path& out_dir,
   std::string cmd;
   std::string run_cwd = out_dir_str;
   if (comp_opts.mode == BuildMode::Ninja) {
-    std::string tool = "ninja";
-    if (auto an = findExecutableOnPath("autoninja")) tool = *an;
-    else if (auto nj = findExecutableOnPath("ninja")) tool = *nj;
+    const std::string tool = resolveNinjaTool();
     cmd = shellQuote(tool) + " -C " + shellQuote(out_dir_str);
     if (comp_opts.jobs > 0) cmd += " -j " + std::to_string(comp_opts.jobs);
     cmd += " " + targets_str;
@@ -3649,6 +3725,9 @@ int cmdWatch(const std::vector<std::string>& args) {
     else if (a == "--build-cmd" && i + 1 < args.size()) {
       comp_opts.mode = BuildMode::CustomCmd;
       comp_opts.build_cmd = args[++i];
+    } else if (a.starts_with("--build-cmd=")) {
+      comp_opts.mode = BuildMode::CustomCmd;
+      comp_opts.build_cmd = a.substr(12);
     } else if (a == "--no-pch") {
       comp_opts.use_pch = false;
     } else if (a == "--pch") {

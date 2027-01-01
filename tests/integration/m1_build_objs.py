@@ -282,10 +282,13 @@ build app_alias: phony phony/app/my_app
         )
         j3 = json.loads(r3.stdout)
         assert j3["ok"] is True and j3["order_only_inputs"] == 2 and j3["reindexed"] is True, j3
+        assert j3.get("incremental_reindex") is True, j3
         assert j3["manifest_path"] == str(custom_manifest), j3
         assert (out_dir / "data/cfg.stamp").is_file()
         assert (out_dir / "data/extra.stamp").is_file()
         assert custom_manifest.is_file()
+        custom_scancache = Path(str(custom_manifest) + ".scancache")
+        assert custom_scancache.is_file(), "expected --reindex to invoke llvmvm-index --incremental"
         assert_no_link_or_stray_wrappers(out_dir, "step3-reindex-custom")
 
         out_v1 = run_guest(bins, custom_manifest, cache_dir, out_dir, tmp, "v1")
@@ -313,7 +316,7 @@ build app_alias: phony phony/app/my_app
             env=base_env,
         )
         j4 = json.loads(r4.stdout)
-        assert j4["ok"] is True and j4["reindexed"] is False, j4
+        assert j4["ok"] is True and j4["reindexed"] is False and j4.get("incremental_reindex") is False, j4
         assert (out_dir / "obj/app/dep_a.o").stat().st_mtime_ns > mt_a_before
         assert (out_dir / "obj/app/dep_b.o").stat().st_mtime_ns > mt_b_before
         assert (out_dir / "obj/app/untouched.o").stat().st_mtime_ns == mt_untouched_before
@@ -370,7 +373,71 @@ build app_alias: phony phony/app/my_app
         assert_no_link_or_stray_wrappers(out_dir, "step6-keep-wrapper")
         print("6. --keep-ninja-file text mode OK (subninja + chunked phony verified)")
 
-        # 7. Error paths (missing --target, unknown target, missing build.ninja, failing compile -> no stray wrapper).
+        # 7. --build-cmd= syntax, $LLVMVM_BUILD_CMD / $NINJA precedence, and --full-reindex opt-out.
+        log_file = tmp / "wrapper_calls.log"
+        def make_wrapper(name: str) -> Path:
+            w = tmp / f"wrap_{name}.sh"
+            tc.write_text(
+                w,
+                f"#!/bin/sh\necho {name} >> {shlex.quote(str(log_file))}\n"
+                f"exec {shlex.quote(ninja_bin)} \"$@\"\n",
+            )
+            w.chmod(0o755)
+            return w
+
+        w_flag = make_wrapper("flag")
+        w_env_cmd = make_wrapper("env_cmd")
+        w_env_ninja = make_wrapper("env_ninja")
+
+        # 7a. --build-cmd= overrides $LLVMVM_BUILD_CMD and $NINJA
+        env_all = dict(base_env)
+        env_all["LLVMVM_BUILD_CMD"] = shlex.quote(str(w_env_cmd))
+        env_all["NINJA"] = str(w_env_ninja)
+        run_ctl(
+            bins,
+            ["--out-dir", str(out_dir), "--target", "app_alias", f"--build-cmd={w_flag}", "--json"],
+            env=env_all,
+        )
+        # 7b. $LLVMVM_BUILD_CMD overrides $NINJA when --build-cmd is omitted
+        run_ctl(
+            bins,
+            ["--out-dir", str(out_dir), "--target", "app_alias", "--json"],
+            env=env_all,
+        )
+        # 7c. $NINJA overrides PATH ninja when --build-cmd and $LLVMVM_BUILD_CMD are unset
+        env_ninja_only = dict(base_env)
+        env_ninja_only.pop("LLVMVM_BUILD_CMD", None)
+        env_ninja_only["NINJA"] = str(w_env_ninja)
+        run_ctl(
+            bins,
+            ["--out-dir", str(out_dir), "--target", "app_alias", "--json"],
+            env=env_ninja_only,
+        )
+        calls = log_file.read_text().strip().splitlines()
+        assert calls == ["flag", "env_cmd", "env_ninja"], f"unexpected precedence calls: {calls}"
+
+        # 7d. --reindex --full-reindex and standalone --full-reindex omit --incremental (no .scancache)
+        for flags in (["--reindex", "--full-reindex"], ["--full-reindex"]):
+            if custom_scancache.exists():
+                custom_scancache.unlink()
+            rf = run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out_dir),
+                    "--target", "app_alias",
+                    "--manifest", str(custom_manifest),
+                    *flags,
+                    "--json",
+                ],
+                env=env_ninja_only,
+            )
+            jf = json.loads(rf.stdout)
+            assert jf["ok"] is True and jf["reindexed"] is True and jf.get("incremental_reindex") is False, jf
+            assert not custom_scancache.exists(), f"expected {flags} to skip creating .scancache"
+        assert_no_link_or_stray_wrappers(out_dir, "step7-env-and-full-reindex")
+        print("7. --build-cmd=, $LLVMVM_BUILD_CMD/$NINJA precedence, and --full-reindex OK")
+
+        # 8. Error paths (missing --target, unknown target, missing build.ninja, failing compile -> no stray wrapper).
         re_missing = run_ctl(bins, ["--out-dir", str(out_dir), "--json"], env=base_env, expect_ok=False)
         je_missing = json.loads(re_missing.stdout)
         assert je_missing["ok"] is False and "--target" in je_missing["error"], je_missing
@@ -399,10 +466,10 @@ build app_alias: phony phony/app/my_app
         )
         je_fail = json.loads(re_fail.stdout)
         assert je_fail["ok"] is False, je_fail
-        assert_no_link_or_stray_wrappers(out_dir, "step7-compile-fail")
-        print("7. Error paths OK (0 stray wrappers on compile failure)")
+        assert_no_link_or_stray_wrappers(out_dir, "step8-compile-fail")
+        print("8. Error paths OK (0 stray wrappers on compile failure)")
 
-        print("PASS: m1_build_objs (all 7 no-link incremental Ninja builder scenarios verified)")
+        print("PASS: m1_build_objs (all 8 no-link incremental Ninja builder scenarios verified)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
