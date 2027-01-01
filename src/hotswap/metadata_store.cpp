@@ -229,34 +229,45 @@ bool isPureVirtualSlot(std::string_view slot) {
   return slot == "__cxa_pure_virtual" || slot == "__cxa_deleted_virtual";
 }
 
-bool hasMigrationHook(const ModuleMetadataExtract& candidate, std::string_view sym_name) {
-  std::string hook = "__llvmvm_migrate_";
-  hook.append(sym_name);
-  for (const auto& s : candidate.symbols) {
-    if (s.mangled_name == hook && s.kind == SymbolKind::Function) {
-      return true;
-    }
-  }
-  return false;
+std::string_view basenameView(std::string_view p) {
+  auto slash = p.rfind('/');
+  return slash == std::string_view::npos ? p : p.substr(slash + 1);
 }
 
-void insertSortedUnique(std::vector<std::string>& vec, const std::string& val) {
-  auto it = std::lower_bound(vec.begin(), vec.end(), val);
-  if (it == vec.end() || *it != val) {
-    vec.insert(it, val);
-  }
+std::string_view stripSubmoduleSuffix(std::string_view id) {
+  auto hash = id.rfind('#');
+  return hash == std::string_view::npos ? id : id.substr(0, hash);
 }
 
-void eraseFromSorted(std::vector<std::string>& vec, const std::string& val) {
-  auto it = std::lower_bound(vec.begin(), vec.end(), val);
-  if (it != vec.end() && *it == val) {
-    vec.erase(it);
-  }
+std::string_view extractShortCppName(std::string_view demangled) {
+  auto lparen = demangled.find('(');
+  if (lparen != std::string_view::npos) demangled = demangled.substr(0, lparen);
+  auto langle = demangled.find('<');
+  if (langle != std::string_view::npos) demangled = demangled.substr(0, langle);
+  auto colons = demangled.rfind("::");
+  if (colons != std::string_view::npos) demangled = demangled.substr(colons + 2);
+  auto space = demangled.rfind(' ');
+  if (space != std::string_view::npos) demangled = demangled.substr(space + 1);
+  return demangled;
+}
+
+void appendUniqueId(std::vector<uint32_t>& vec, uint32_t id) {
+  // Fast O(1) path: callers register one module at a time with deduplicated edges.
+  if (!vec.empty() && vec.back() == id) return;
+  vec.push_back(id);
+}
+
+void eraseAllId(std::vector<uint32_t>& vec, uint32_t id) {
+  vec.erase(std::remove(vec.begin(), vec.end(), id), vec.end());
 }
 
 std::string normalizePath(std::string_view p) {
   if (p.empty()) return {};
-  std::error_code ec;
+  // Fast ASCII path normalization avoiding heavy std::filesystem::path heap churn.
+  if (p.find("//") == std::string_view::npos && p.find("./") == std::string_view::npos &&
+      p.find("..") == std::string_view::npos) {
+    return std::string(p);
+  }
   auto norm = std::filesystem::path(p).lexically_normal().string();
   while (norm.size() > 2 && norm[0] == '.' && norm[1] == '/') {
     norm.erase(0, 2);
@@ -334,7 +345,8 @@ class BinReader {
 json::Value symbolToJsonValue(const SymbolMetadata& sym) {
   json::Value obj = json::Value::object();
   obj["mangled_name"] = sym.mangled_name;
-  obj["demangled_name"] = sym.demangled_name;
+  obj["demangled_name"] =
+      sym.demangled_name.empty() ? demangleSymbol(sym.mangled_name) : sym.demangled_name;
   obj["module_id"] = sym.module_id;
   obj["kind"] = symbolKindToStr(sym.kind);
   obj["linkage"] = linkageKindToStr(sym.linkage);
@@ -431,48 +443,207 @@ std::string MetadataStore::computeTypeLayoutHash(const TypeSchema& schema) {
   return h.finalHex();
 }
 
+uint32_t MetadataStore::internModuleIdLocked(std::string_view module_id,
+                                             std::string_view source_file) {
+  auto it = mod_id_to_intern_.find(module_id);
+  uint32_t id = 0;
+  if (it != mod_id_to_intern_.end()) {
+    id = it->second;
+  } else {
+    id = static_cast<uint32_t>(interned_mod_ids_.size());
+    interned_mod_ids_.emplace_back(module_id);
+    interned_source_files_.emplace_back();
+    interned_norm_sources_.emplace_back();
+    module_symbols_.emplace_back();
+    mod_id_to_intern_.emplace(interned_mod_ids_.back(), id);
+
+    std::string_view base = basenameView(stripSubmoduleSuffix(module_id));
+    if (!base.empty()) {
+      auto& bucket = mod_basename_to_intern_[std::string(base)];
+      appendUniqueId(bucket, id);
+    }
+  }
+
+  if (!source_file.empty() && interned_source_files_[id] != source_file) {
+    interned_source_files_[id].assign(source_file);
+    std::string norm = normalizePath(source_file);
+    interned_norm_sources_[id] = norm;
+    if (!norm.empty()) {
+      appendUniqueId(source_norm_to_intern_[norm], id);
+      std::string_view sbase = basenameView(norm);
+      if (!sbase.empty()) {
+        appendUniqueId(source_basename_to_intern_[std::string(sbase)], id);
+      }
+    }
+  }
+  return id;
+}
+
 void MetadataStore::registerModule(const ModuleMetadataExtract& extract) {
   std::lock_guard<std::mutex> lock(mu_);
+  registerModuleLocked(extract);
+}
+
+void MetadataStore::registerLazyModule(const std::string& module_id,
+                                       std::string source_file,
+                                       LazyModuleLoader loader) {
+  if (module_id.empty() || !loader) return;
+  std::lock_guard<std::mutex> lock(mu_);
+  if (modules_.contains(module_id)) return;
+  internModuleIdLocked(module_id, source_file);
+  lazy_loaders_[module_id] = std::move(loader);
+}
+
+void MetadataStore::setHydrator(HydratorFn fn) {
+  std::lock_guard<std::mutex> lock(hydrator_mu_);
+  hydrator_ = std::move(fn);
+}
+
+void MetadataStore::setDeferredCounts(size_t extra_modules, size_t extra_symbols) {
+  deferred_modules_.store(extra_modules, std::memory_order_release);
+  deferred_symbols_.store(extra_symbols, std::memory_order_release);
+}
+
+void MetadataStore::addDeferredCounts(int64_t delta_modules, int64_t delta_symbols) {
+  auto adjust = [](std::atomic<size_t>& counter, int64_t delta) {
+    if (delta == 0) return;
+    size_t cur = counter.load(std::memory_order_acquire);
+    while (true) {
+      size_t next = (delta < 0 && static_cast<size_t>(-delta) >= cur)
+                        ? 0
+                        : static_cast<size_t>(static_cast<int64_t>(cur) + delta);
+      if (counter.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+        break;
+      }
+    }
+  };
+  adjust(deferred_modules_, delta_modules);
+  adjust(deferred_symbols_, delta_symbols);
+}
+
+void MetadataStore::hydrate(std::string_view module_or_source) const {
+  if (deferred_modules_.load(std::memory_order_acquire) == 0 &&
+      deferred_symbols_.load(std::memory_order_acquire) == 0) {
+    return;
+  }
+  HydratorFn fn;
+  {
+    std::lock_guard<std::mutex> lock(hydrator_mu_);
+    fn = hydrator_;
+  }
+  if (fn) {
+    fn(module_or_source);
+  }
+}
+
+void MetadataStore::ensureModuleHydrated(std::string_view module_id) const {
+  if (!module_id.empty()) {
+    bool already_present = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      already_present = modules_.contains(module_id);
+    }
+    if (!already_present) {
+      hydrate(module_id);
+    }
+  }
+  LazyModuleLoader loader;
+  std::string key;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = lazy_loaders_.find(module_id);
+    if (it == lazy_loaders_.end()) return;
+    key = it->first;
+    loader = it->second;
+  }
+  auto loaded = loader ? loader() : std::nullopt;
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = lazy_loaders_.find(key);
+  if (it == lazy_loaders_.end()) return;  // Another thread hydrated it concurrently.
+  lazy_loaders_.erase(it);
+  if (loaded.has_value()) {
+    const_cast<MetadataStore*>(this)->registerModuleLocked(*loaded);
+  }
+}
+
+void MetadataStore::hydrateAllLocked() const {
+  if (lazy_loaders_.empty()) return;
+  std::vector<std::pair<std::string, LazyModuleLoader>> pending;
+  pending.reserve(lazy_loaders_.size());
+  for (auto& [k, fn] : lazy_loaders_) pending.emplace_back(k, std::move(fn));
+  lazy_loaders_.clear();
+  for (auto& [k, fn] : pending) {
+    (void)k;
+    if (auto loaded = fn ? fn() : std::nullopt) {
+      const_cast<MetadataStore*>(this)->registerModuleLocked(*loaded);
+    }
+  }
+}
+
+void MetadataStore::registerModuleLocked(const ModuleMetadataExtract& extract) {
   const std::string& mod_id = extract.provenance.module_id;
   if (mod_id.empty()) return;
 
-  // Clean up old reverse-dependency and reverse-inlining entries if replacing an existing module.
+  if (auto lit = lazy_loaders_.find(mod_id); lit != lazy_loaders_.end()) {
+    lazy_loaders_.erase(lit);
+  }
+
+  const uint32_t intern_id = internModuleIdLocked(mod_id, extract.provenance.source_file);
+
+  // Clean up old reverse-dependency and reverse-inlining entries only if replacing an existing module.
   if (auto old_it = modules_.find(mod_id); old_it != modules_.end()) {
     for (const auto& ref : old_it->second.referenced_symbols) {
       if (auto dit = rev_deps_.find(ref); dit != rev_deps_.end()) {
-        eraseFromSorted(dit->second, mod_id);
+        eraseAllId(dit->second, intern_id);
         if (dit->second.empty()) rev_deps_.erase(dit);
       }
     }
     for (const auto& [callee, _] : old_it->second.inlined_sites) {
       if (auto iit = inlined_by_.find(callee); iit != inlined_by_.end()) {
-        eraseFromSorted(iit->second, mod_id);
+        eraseAllId(iit->second, intern_id);
         if (iit->second.empty()) inlined_by_.erase(iit);
       }
     }
+    module_symbols_[intern_id].clear();
   }
 
   ModuleProvenance prov = extract.provenance;
   if (prov.generation == 0) prov.generation = 1;
-  modules_[mod_id] = prov;
+  auto [mod_it, inserted] = modules_.insert_or_assign(mod_id, std::move(prov));
+  (void)inserted;
+  const ModuleProvenance& stored_prov = mod_it->second;
 
-  for (const auto& ref : prov.referenced_symbols) {
+  // O(1) amortized append using compact 4-byte dense module intern IDs (no O(N^2) string shifts!).
+  for (const auto& ref : stored_prov.referenced_symbols) {
     if (!ref.empty()) {
-      insertSortedUnique(rev_deps_[ref], mod_id);
+      auto it = rev_deps_.find(ref);
+      if (it == rev_deps_.end()) {
+        rev_deps_.emplace(ref, std::vector<uint32_t>{intern_id});
+      } else {
+        appendUniqueId(it->second, intern_id);
+      }
     }
   }
-  for (const auto& [callee, _] : prov.inlined_sites) {
+  for (const auto& [callee, _] : stored_prov.inlined_sites) {
     if (!callee.empty()) {
-      insertSortedUnique(inlined_by_[callee], mod_id);
+      auto it = inlined_by_.find(callee);
+      if (it == inlined_by_.end()) {
+        inlined_by_.emplace(callee, std::vector<uint32_t>{intern_id});
+      } else {
+        appendUniqueId(it->second, intern_id);
+      }
     }
   }
+
+  auto& mod_sym_list = module_symbols_[intern_id];
+  mod_sym_list.reserve(extract.symbols.size());
 
   for (SymbolMetadata sym : extract.symbols) {
     if (sym.mangled_name.empty()) continue;
     if (sym.module_id.empty()) sym.module_id = mod_id;
-    if (sym.demangled_name.empty()) {
-      sym.demangled_name = demangleSymbol(sym.mangled_name);
-    }
+    // Keep demangling lazy if caller did not populate demangled_name (avoids hundreds of
+    // thousands of abi::__cxa_demangle calls during large VM startup).
     if (sym.kind == SymbolKind::Unknown) {
       if (sym.mangled_name.starts_with("_ZTV")) {
         sym.kind = SymbolKind::VTable;
@@ -481,7 +652,7 @@ void MetadataStore::registerModule(const ModuleMetadataExtract& extract) {
       }
     }
     sym.is_static_guard = isStaticLocalGuard(sym.mangled_name, sym.is_static_guard);
-    if (sym.generation == 0) sym.generation = prov.generation;
+    if (sym.generation == 0) sym.generation = stored_prov.generation;
 
     auto existing = symbols_.find(sym.mangled_name);
     if (existing != symbols_.end()) {
@@ -496,6 +667,9 @@ void MetadataStore::registerModule(const ModuleMetadataExtract& extract) {
         sym.current_impl_addr = existing->second.current_impl_addr;
         sym.current_tier = existing->second.current_tier;
       }
+      if (sym.demangled_name.empty() && !existing->second.demangled_name.empty()) {
+        sym.demangled_name = existing->second.demangled_name;
+      }
       // If another module already owns a weak/linkonce symbol and this isn't an upgrade
       // of the owning module, keep the existing live owner unless generation advanced.
       if (existing->second.module_id != mod_id &&
@@ -506,29 +680,30 @@ void MetadataStore::registerModule(const ModuleMetadataExtract& extract) {
         continue;
       }
     }
-    symbols_[sym.mangled_name] = std::move(sym);
+    mod_sym_list.push_back(sym.mangled_name);
+    symbols_.insert_or_assign(sym.mangled_name, std::move(sym));
   }
 
   for (TypeSchema ts : extract.types) {
     if (ts.type_name.empty()) continue;
     if (isEphemeralOrTemplateCollisionType(ts.type_name, ts.from_dwarf)) continue;
+    if (ambiguous_types_.contains(ts.type_name)) continue;
     if (ts.layout_hash.empty()) {
       ts.layout_hash = computeTypeLayoutHash(ts);
     }
     auto it = types_.find(ts.type_name);
     if (it == types_.end()) {
-      type_owner_module_[ts.type_name] = mod_id;
+      type_owner_module_.emplace(ts.type_name, intern_id);
       types_.emplace(ts.type_name, std::move(ts));
     } else {
       // If two distinct gen-1 modules already loaded in the same process disagree on the
-      // size/alignment of a bare non-mangled type name (classic Clang `-gsimple-template-names`
-      // template instantiation collision like `blink::Vector` 72B vs 272B or
-      // `blink::StaticSingleton` 16B vs 32B), record it as ambiguous so hotswap validation
-      // never false-rejects unrelated template specializations!
+      // layout of a bare non-mangled type name (e.g. Clang `-gsimple-template-names`
+      // template instantiation collisions), record it as ambiguous so hotswap validation
+      // never false-rejects unrelated template specializations.
       auto owner_it = type_owner_module_.find(ts.type_name);
       const bool different_gen1_module =
-          (prov.generation <= 1) && (owner_it != type_owner_module_.end()) &&
-          (owner_it->second != mod_id);
+          (stored_prov.generation <= 1) && (owner_it != type_owner_module_.end()) &&
+          (owner_it->second != intern_id);
       if (different_gen1_module && !ts.type_name.starts_with("_ZTS")) {
         const bool size_conflict = (it->second.size_bytes != ts.size_bytes);
         const bool align_conflict =
@@ -539,11 +714,11 @@ void MetadataStore::registerModule(const ModuleMetadataExtract& extract) {
              !ts.layout_hash.empty() && it->second.layout_hash != ts.layout_hash);
         if (size_conflict || align_conflict || hash_conflict) {
           ambiguous_types_.insert(ts.type_name);
+          continue;
         }
       }
 
       if (ts.from_dwarf && !it->second.from_dwarf) {
-        // Upgrade anonymous StructType schema with richer DWARF field-level schema.
         it->second = std::move(ts);
       } else if (ts.from_dwarf == it->second.from_dwarf &&
                  ts.fields.size() > it->second.fields.size()) {
@@ -560,12 +735,10 @@ void MetadataStore::updateSymbolBinding(std::string_view mangled_name,
                                         Tier tier,
                                         GenerationId generation) {
   std::lock_guard<std::mutex> lock(mu_);
-  std::string key(mangled_name);
-  auto it = symbols_.find(key);
+  auto it = symbols_.find(mangled_name);
   if (it == symbols_.end()) {
     SymbolMetadata sym;
-    sym.mangled_name = key;
-    sym.demangled_name = demangleSymbol(mangled_name);
+    sym.mangled_name.assign(mangled_name);
     sym.kind = (trampoline_slot != kInvalidSlotId) ? SymbolKind::Function : SymbolKind::Unknown;
     sym.trampoline_slot = trampoline_slot;
     sym.canonical_addr = canonical_addr;
@@ -573,7 +746,7 @@ void MetadataStore::updateSymbolBinding(std::string_view mangled_name,
     sym.current_tier = tier;
     sym.generation = generation > 0 ? generation : 1;
     sym.is_static_guard = isStaticLocalGuard(mangled_name, false);
-    symbols_.emplace(std::move(key), std::move(sym));
+    symbols_.emplace(sym.mangled_name, std::move(sym));
     return;
   }
   if (trampoline_slot != kInvalidSlotId) it->second.trampoline_slot = trampoline_slot;
@@ -583,29 +756,48 @@ void MetadataStore::updateSymbolBinding(std::string_view mangled_name,
   if (generation > 0) it->second.generation = generation;
 }
 
+bool MetadataStore::hasModule(std::string_view module_id) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return modules_.contains(module_id) || lazy_loaders_.contains(module_id);
+}
+
+std::optional<GenerationId> MetadataStore::getModuleGeneration(std::string_view module_id) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (auto it = modules_.find(module_id); it != modules_.end()) {
+    return it->second.generation;
+  }
+  if (lazy_loaders_.contains(module_id)) {
+    return GenerationId{1};
+  }
+  return std::nullopt;
+}
+
 std::optional<SymbolMetadata> MetadataStore::getSymbol(std::string_view mangled_name) const {
   std::lock_guard<std::mutex> lock(mu_);
-  auto it = symbols_.find(std::string(mangled_name));
+  auto it = symbols_.find(mangled_name);
   if (it == symbols_.end()) return std::nullopt;
   return it->second;
 }
 
 std::optional<ModuleProvenance> MetadataStore::getModule(std::string_view module_id) const {
+  ensureModuleHydrated(module_id);
   std::lock_guard<std::mutex> lock(mu_);
-  auto it = modules_.find(std::string(module_id));
+  auto it = modules_.find(module_id);
   if (it == modules_.end()) return std::nullopt;
   return it->second;
 }
 
 std::optional<TypeSchema> MetadataStore::getType(std::string_view type_name) const {
   std::lock_guard<std::mutex> lock(mu_);
-  auto it = types_.find(std::string(type_name));
+  auto it = types_.find(type_name);
   if (it == types_.end()) return std::nullopt;
   return it->second;
 }
 
 std::vector<ModuleProvenance> MetadataStore::listModules() const {
+  hydrate("");
   std::lock_guard<std::mutex> lock(mu_);
+  hydrateAllLocked();
   std::vector<ModuleProvenance> out;
   out.reserve(modules_.size());
   for (const auto& [_, mod] : modules_) out.push_back(mod);
@@ -615,10 +807,17 @@ std::vector<ModuleProvenance> MetadataStore::listModules() const {
 }
 
 std::vector<SymbolMetadata> MetadataStore::listModuleSymbols(std::string_view module_id) const {
+  ensureModuleHydrated(module_id);
   std::lock_guard<std::mutex> lock(mu_);
   std::vector<SymbolMetadata> out;
-  for (const auto& [_, sym] : symbols_) {
-    if (sym.module_id == module_id) out.push_back(sym);
+  auto iit = mod_id_to_intern_.find(module_id);
+  if (iit == mod_id_to_intern_.end()) return out;
+  const auto& sym_names = module_symbols_[iit->second];
+  out.reserve(sym_names.size());
+  for (const auto& name : sym_names) {
+    if (auto sit = symbols_.find(name); sit != symbols_.end() && sit->second.module_id == module_id) {
+      out.push_back(sit->second);
+    }
   }
   std::sort(out.begin(), out.end(),
             [](const auto& a, const auto& b) { return a.mangled_name < b.mangled_name; });
@@ -626,7 +825,9 @@ std::vector<SymbolMetadata> MetadataStore::listModuleSymbols(std::string_view mo
 }
 
 std::vector<SymbolMetadata> MetadataStore::listAllSymbols() const {
+  hydrate("");
   std::lock_guard<std::mutex> lock(mu_);
+  hydrateAllLocked();
   std::vector<SymbolMetadata> out;
   out.reserve(symbols_.size());
   for (const auto& [_, sym] : symbols_) out.push_back(sym);
@@ -642,55 +843,63 @@ std::optional<std::string> MetadataStore::resolveModuleId(
   std::lock_guard<std::mutex> lock(mu_);
 
   if (!hint_module_id.empty()) {
-    std::string hint(hint_module_id);
-    if (modules_.count(hint)) return hint;
-    // Try suffix match (e.g. "foo.o" matching "obj/chrome/foo.o#0" or "/abs/foo.o#0").
-    std::vector<std::string> matches;
-    for (const auto& [id, _] : modules_) {
-      std::string_view id_no_sub = id;
-      if (auto hash = id_no_sub.rfind('#'); hash != std::string_view::npos) {
-        id_no_sub = id_no_sub.substr(0, hash);
-      }
-      if (id == hint || id_no_sub == hint ||
-          (id.size() > hint.size() && id.ends_with(hint) &&
-           id[id.size() - hint.size() - 1] == '/') ||
-          (id_no_sub.size() > hint.size() && id_no_sub.ends_with(hint) &&
-           id_no_sub[id_no_sub.size() - hint.size() - 1] == '/')) {
-        matches.push_back(id);
-      }
+    if (modules_.contains(hint_module_id) || lazy_loaders_.contains(hint_module_id)) {
+      return std::string(hint_module_id);
     }
-    if (matches.size() == 1) return matches.front();
+    // O(bucket) basename-indexed suffix match (e.g. "foo.o" -> "obj/dir/foo.o#0").
+    std::string_view hint_base = basenameView(stripSubmoduleSuffix(hint_module_id));
+    if (auto bit = mod_basename_to_intern_.find(hint_base); bit != mod_basename_to_intern_.end()) {
+      std::vector<uint32_t> matches;
+      for (uint32_t intern_id : bit->second) {
+        const std::string& id = interned_mod_ids_[intern_id];
+        std::string_view id_no_sub = stripSubmoduleSuffix(id);
+        if (id == hint_module_id || id_no_sub == hint_module_id ||
+            (id.size() > hint_module_id.size() && id.ends_with(hint_module_id) &&
+             id[id.size() - hint_module_id.size() - 1] == '/') ||
+            (id_no_sub.size() > hint_module_id.size() && id_no_sub.ends_with(hint_module_id) &&
+             id_no_sub[id_no_sub.size() - hint_module_id.size() - 1] == '/')) {
+          matches.push_back(intern_id);
+        }
+      }
+      if (matches.size() == 1) return interned_mod_ids_[matches.front()];
+    }
   }
 
-  // Match by normalized source_file path.
+  // O(bucket) match by normalized source_file path or basename.
   if (!source_file.empty()) {
     std::string norm_src = normalizePath(source_file);
-    std::string base_src = std::filesystem::path(norm_src).filename().string();
-    std::vector<std::string> exact_matches;
-    std::vector<std::string> suffix_matches;
-    for (const auto& [id, prov] : modules_) {
-      if (prov.source_file.empty()) continue;
-      std::string norm_mod = normalizePath(prov.source_file);
-      if (norm_mod == norm_src) {
-        exact_matches.push_back(id);
-      } else if (!norm_src.empty() && !norm_mod.empty() &&
-                 ((norm_mod.size() > norm_src.size() && norm_mod.ends_with(norm_src) &&
-                   norm_mod[norm_mod.size() - norm_src.size() - 1] == '/') ||
-                  (norm_src.size() > norm_mod.size() && norm_src.ends_with(norm_mod) &&
-                   norm_src[norm_src.size() - norm_mod.size() - 1] == '/'))) {
-        suffix_matches.push_back(id);
-      }
+    if (auto sit = source_norm_to_intern_.find(norm_src);
+        sit != source_norm_to_intern_.end() && sit->second.size() == 1) {
+      return interned_mod_ids_[sit->second.front()];
     }
-    if (exact_matches.size() == 1) return exact_matches.front();
-    if (exact_matches.empty() && suffix_matches.size() == 1) return suffix_matches.front();
-    (void)base_src;
+    std::string_view base_src = basenameView(norm_src);
+    if (auto bit = source_basename_to_intern_.find(base_src);
+        bit != source_basename_to_intern_.end()) {
+      std::vector<uint32_t> suffix_matches;
+      for (uint32_t intern_id : bit->second) {
+        const std::string& norm_mod = interned_norm_sources_[intern_id];
+        if (norm_mod == norm_src) {
+          suffix_matches.clear();
+          suffix_matches.push_back(intern_id);
+          break;
+        }
+        if (!norm_src.empty() && !norm_mod.empty() &&
+            ((norm_mod.size() > norm_src.size() && norm_mod.ends_with(norm_src) &&
+              norm_mod[norm_mod.size() - norm_src.size() - 1] == '/') ||
+             (norm_src.size() > norm_mod.size() && norm_src.ends_with(norm_mod) &&
+              norm_src[norm_src.size() - norm_mod.size() - 1] == '/'))) {
+          suffix_matches.push_back(intern_id);
+        }
+      }
+      if (suffix_matches.size() == 1) return interned_mod_ids_[suffix_matches.front()];
+    }
   }
 
   // Match by maximum overlapping defined symbols (preferring strong External definitions so
   // shared inline/template linkonce_odr symbols never falsely match an unrelated TU).
   if (!candidate_symbols.empty()) {
-    std::unordered_map<std::string, size_t> strong_overlap;
-    std::unordered_map<std::string, size_t> weak_overlap;
+    std::unordered_map<std::string_view, size_t> strong_overlap;
+    std::unordered_map<std::string_view, size_t> weak_overlap;
     for (const auto& cand_sym : candidate_symbols) {
       auto it = symbols_.find(cand_sym.mangled_name);
       if (it != symbols_.end() && !it->second.module_id.empty()) {
@@ -702,7 +911,7 @@ std::optional<std::string> MetadataStore::resolveModuleId(
         }
       }
     }
-    std::string best_mod;
+    std::string_view best_mod;
     size_t best_score = 0;
     for (const auto& [mod, score] : strong_overlap) {
       if (score > best_score) {
@@ -710,15 +919,14 @@ std::optional<std::string> MetadataStore::resolveModuleId(
         best_mod = mod;
       }
     }
-    if (!best_mod.empty()) return best_mod;
-    // Only fall back to weak/ODR overlap when there are no strong matches AND overlap is substantial.
+    if (!best_mod.empty()) return std::string(best_mod);
     for (const auto& [mod, score] : weak_overlap) {
       if (score > best_score && score * 2 >= candidate_symbols.size()) {
         best_score = score;
         best_mod = mod;
       }
     }
-    if (!best_mod.empty()) return best_mod;
+    if (!best_mod.empty()) return std::string(best_mod);
   }
 
   return std::nullopt;
@@ -726,60 +934,88 @@ std::optional<std::string> MetadataStore::resolveModuleId(
 
 void MetadataStore::setModuleGeneration(std::string_view module_id, GenerationId generation) {
   std::lock_guard<std::mutex> lock(mu_);
-  auto it = modules_.find(std::string(module_id));
+  auto it = modules_.find(module_id);
   if (it != modules_.end()) {
     it->second.generation = generation;
   }
 }
 
+void MetadataStore::collectInlinersForKeyLocked(std::string_view key,
+                                                uint32_t exclude_intern,
+                                                std::vector<uint32_t>& out_ids) const {
+  if (key.empty()) return;
+  auto it = inlined_by_.find(key);
+  if (it == inlined_by_.end()) return;
+  for (uint32_t id : it->second) {
+    if (id != exclude_intern) out_ids.push_back(id);
+  }
+}
+
 std::vector<std::string> MetadataStore::findDependentModules(std::string_view symbol_name) const {
   std::lock_guard<std::mutex> lock(mu_);
-  std::vector<std::string> out;
-  if (auto it = rev_deps_.find(std::string(symbol_name)); it != rev_deps_.end()) {
-    out = it->second;
+  std::vector<uint32_t> ids;
+  if (auto it = rev_deps_.find(symbol_name); it != rev_deps_.end()) {
+    ids.insert(ids.end(), it->second.begin(), it->second.end());
   }
-  // Also include modules that inlined this symbol.
-  std::string demangled = demangleSymbol(symbol_name);
-  for (const auto& [callee, mods] : inlined_by_) {
-    if (callee == symbol_name || callee == demangled ||
-        (!symbol_name.empty() && callee.find(symbol_name) != std::string::npos)) {
-      for (const auto& m : mods) insertSortedUnique(out, m);
+  collectInlinersForKeyLocked(symbol_name, UINT32_MAX, ids);
+  if (!symbol_name.empty()) {
+    std::string demangled = demangleSymbol(symbol_name);
+    if (demangled != symbol_name) {
+      collectInlinersForKeyLocked(demangled, UINT32_MAX, ids);
     }
   }
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  std::vector<std::string> out;
+  out.reserve(ids.size());
+  for (uint32_t id : ids) out.push_back(interned_mod_ids_[id]);
+  std::sort(out.begin(), out.end());
   return out;
 }
 
 std::vector<std::string> MetadataStore::findModulesInlining(std::string_view symbol_or_loc) const {
   std::lock_guard<std::mutex> lock(mu_);
-  std::vector<std::string> out;
-  if (symbol_or_loc.empty()) return out;
+  std::vector<uint32_t> ids;
+  if (symbol_or_loc.empty()) return {};
+  collectInlinersForKeyLocked(symbol_or_loc, UINT32_MAX, ids);
   std::string demangled = demangleSymbol(symbol_or_loc);
-  for (const auto& [callee, mods] : inlined_by_) {
-    if (callee == symbol_or_loc || callee == demangled ||
-        callee.find(symbol_or_loc) != std::string::npos ||
-        (!demangled.empty() && demangled != symbol_or_loc &&
-         callee.find(demangled) != std::string::npos)) {
-      for (const auto& m : mods) insertSortedUnique(out, m);
-    }
+  if (demangled != symbol_or_loc) {
+    collectInlinersForKeyLocked(demangled, UINT32_MAX, ids);
   }
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  std::vector<std::string> out;
+  out.reserve(ids.size());
+  for (uint32_t id : ids) out.push_back(interned_mod_ids_[id]);
+  std::sort(out.begin(), out.end());
   return out;
 }
 
 std::vector<CompatibilityDiff> MetadataStore::validateSwapCandidate(
     const std::string& module_id,
     const ModuleMetadataExtract& candidate) const {
+  ensureModuleHydrated(module_id);
   std::lock_guard<std::mutex> lock(mu_);
   std::vector<CompatibilityDiff> diffs;
 
+  // Pre-index __llvmvm_migrate_<sym> hooks once (O(S) instead of O(G * S)).
+  std::unordered_set<std::string_view> migration_hooks;
+  constexpr std::string_view kMigPrefix = "__llvmvm_migrate_";
+  for (const auto& s : candidate.symbols) {
+    if (s.kind == SymbolKind::Function && s.mangled_name.starts_with(kMigPrefix)) {
+      migration_hooks.insert(std::string_view(s.mangled_name).substr(kMigPrefix.size()));
+    }
+  }
+
   // 1. Validate TypeSchema struct/class layouts against live TypeSchemaRegistry.
-  const bool module_already_loaded = modules_.count(module_id) > 0;
+  const bool module_already_loaded = modules_.contains(module_id);
   const bool simple_template_names_detected = ambiguous_types_.size() >= 3;
   for (const auto& cand_type : candidate.types) {
     if (cand_type.type_name.empty()) continue;
     if (isEphemeralOrTemplateCollisionType(cand_type.type_name, cand_type.from_dwarf)) {
       continue;
     }
-    if (ambiguous_types_.count(cand_type.type_name)) {
+    if (ambiguous_types_.contains(cand_type.type_name)) {
       continue;
     }
     if (!cand_type.from_dwarf && !module_already_loaded && simple_template_names_detected &&
@@ -1006,7 +1242,7 @@ std::vector<CompatibilityDiff> MetadataStore::validateSwapCandidate(
         isStaticLocalVar(cand.mangled_name);
 
     if (is_mutable_global && cand.kind != SymbolKind::Function) {
-      const bool has_mig = hasMigrationHook(candidate, cand.mangled_name);
+      const bool has_mig = migration_hooks.contains(cand.mangled_name);
       if (live.is_tls != cand.is_tls) {
         diffs.push_back({CompatibilityDiff::Severity::Breaking, "global_layout",
                          cand.mangled_name,
@@ -1060,45 +1296,75 @@ std::vector<CompatibilityDiff> MetadataStore::validateSwapCandidate(
     }
   }
 
-  // 3. Warn if any previously exported symbol from `module_id` was removed while depended on.
+  const uint32_t self_intern = [&]() -> uint32_t {
+    auto it = mod_id_to_intern_.find(module_id);
+    return it == mod_id_to_intern_.end() ? UINT32_MAX : it->second;
+  }();
+
+  // 3. Warn if any previously exported strong symbol from `module_id` was removed while depended on.
+  //    (Skip LinkOnceODR/WeakODR/Internal helpers since -O0 vs -O2 naturally emits different COMDAT sets.)
   if (auto old_mod = modules_.find(module_id); old_mod != modules_.end()) {
     for (const auto& old_sym : old_mod->second.defined_symbols) {
-      if (cand_sym_names.count(old_sym)) continue;
-      if (auto dep_it = rev_deps_.find(old_sym); dep_it != rev_deps_.end()) {
-        std::vector<std::string> ext_users;
-        for (const auto& user_mod : dep_it->second) {
-          if (user_mod != module_id) ext_users.push_back(user_mod);
+      if (cand_sym_names.contains(old_sym)) continue;
+      if (auto sit = symbols_.find(old_sym); sit != symbols_.end()) {
+        if (sit->second.linkage != LinkageKind::External &&
+            sit->second.linkage != LinkageKind::Common) {
+          continue;
         }
-        if (!ext_users.empty()) {
+      }
+      if (auto dep_it = rev_deps_.find(old_sym); dep_it != rev_deps_.end()) {
+        size_t ext_count = 0;
+        std::string_view first_user;
+        for (uint32_t uid : dep_it->second) {
+          if (uid != self_intern) {
+            if (first_user.empty()) first_user = interned_mod_ids_[uid];
+            ++ext_count;
+          }
+        }
+        if (ext_count > 0) {
           diffs.push_back({CompatibilityDiff::Severity::Warning, "removed_symbol",
                            old_sym,
                            "symbol removed in candidate while referenced by " +
-                               std::to_string(ext_users.size()) + " other module(s) (e.g. " +
-                               ext_users.front() + ")"});
+                               std::to_string(ext_count) + " other module(s) (e.g. " +
+                               std::string(first_user) + ")"});
         }
       }
     }
   }
 
-  // 4. Warn if another loaded module inlined any function modified in this candidate.
+  // 4. O(F) exact hash check for cross-module inlining of modified functions (emits at most
+  //    one aggregated warning per symbol instead of scanning all inlined_by_ entries).
+  std::vector<uint32_t> inliner_ids;
   for (const auto& cand : candidate.symbols) {
     if (cand.kind != SymbolKind::Function) continue;
-    const std::string demangled =
-        cand.demangled_name.empty() ? demangleSymbol(cand.mangled_name) : cand.demangled_name;
-    std::vector<std::string> inliners;
-    for (const auto& [callee, mods] : inlined_by_) {
-      if (callee == cand.mangled_name || callee == demangled ||
-          callee.find(cand.mangled_name) != std::string::npos) {
-        for (const auto& m : mods) {
-          if (m != module_id) insertSortedUnique(inliners, m);
-        }
+    if (cand.linkage == LinkageKind::Internal || cand.linkage == LinkageKind::Private) continue;
+    inliner_ids.clear();
+    collectInlinersForKeyLocked(cand.mangled_name, self_intern, inliner_ids);
+    if (!cand.demangled_name.empty() && cand.demangled_name != cand.mangled_name) {
+      collectInlinersForKeyLocked(cand.demangled_name, self_intern, inliner_ids);
+      std::string_view short_name = extractShortCppName(cand.demangled_name);
+      if (short_name != cand.demangled_name && short_name != cand.mangled_name &&
+          cand.linkage == LinkageKind::External) {
+        collectInlinersForKeyLocked(short_name, self_intern, inliner_ids);
       }
     }
-    for (const auto& other_mod : inliners) {
+    if (inliner_ids.empty()) continue;
+    std::sort(inliner_ids.begin(), inliner_ids.end());
+    inliner_ids.erase(std::unique(inliner_ids.begin(), inliner_ids.end()), inliner_ids.end());
+    if (inliner_ids.size() <= 4) {
+      for (uint32_t uid : inliner_ids) {
+        diffs.push_back({CompatibilityDiff::Severity::Warning, "inlined_callee",
+                         cand.mangled_name,
+                         "function '" + cand.mangled_name + "' was inlined into module '" +
+                             interned_mod_ids_[uid] + "'; swap together for full effect"});
+      }
+    } else {
       diffs.push_back({CompatibilityDiff::Severity::Warning, "inlined_callee",
                        cand.mangled_name,
-                       "function '" + cand.mangled_name + "' was inlined into module '" +
-                           other_mod + "'; swap together for full effect"});
+                       "function '" + cand.mangled_name + "' was inlined into " +
+                           std::to_string(inliner_ids.size()) + " other modules (e.g. '" +
+                           interned_mod_ids_[inliner_ids[0]] + "', '" +
+                           interned_mod_ids_[inliner_ids[1]] + "')"});
     }
   }
 
@@ -1109,9 +1375,17 @@ std::unordered_map<std::string, void*> MetadataStore::collectPreservedGlobals(
     const std::string& module_id,
     const ModuleMetadataExtract& candidate,
     bool allow_state_reset) const {
-  (void)module_id;
+  ensureModuleHydrated(module_id);
   std::lock_guard<std::mutex> lock(mu_);
   std::unordered_map<std::string, void*> preserved;
+
+  std::unordered_set<std::string_view> migration_hooks;
+  constexpr std::string_view kMigPrefix = "__llvmvm_migrate_";
+  for (const auto& s : candidate.symbols) {
+    if (s.kind == SymbolKind::Function && s.mangled_name.starts_with(kMigPrefix)) {
+      migration_hooks.insert(std::string_view(s.mangled_name).substr(kMigPrefix.size()));
+    }
+  }
 
   for (const auto& cand : candidate.symbols) {
     if (cand.mangled_name.empty()) continue;
@@ -1146,7 +1420,7 @@ std::unordered_map<std::string, void*> MetadataStore::collectPreservedGlobals(
 
     // If a migration hook exists, do NOT preserve the old address so new storage is allocated
     // and __llvmvm_migrate_<sym>(old_ptr, new_ptr) copies/migrates the state!
-    if (hasMigrationHook(candidate, cand.mangled_name)) {
+    if (migration_hooks.contains(cand.mangled_name)) {
       continue;
     }
 
@@ -1390,22 +1664,84 @@ Result<ModuleMetadataExtract> MetadataStore::deserializeExtract(std::string_view
 }
 
 std::string MetadataStore::toJsonModules() const {
-  auto mods = listModules();
-  json::Value arr = json::Value::array();
-  for (const auto& m : mods) {
-    arr.asArrayMut().push_back(moduleSummaryToJsonValue(m));
+  hydrate("");
+  std::lock_guard<std::mutex> lock(mu_);
+  // Stream directly to JSON without deep-copying ModuleProvenance symbol/inlined vectors!
+  struct EntryRef {
+    std::string_view id;
+    const ModuleProvenance* prov;
+    uint32_t intern_id;
+  };
+  std::vector<EntryRef> entries;
+  entries.reserve(modules_.size() + lazy_loaders_.size());
+  for (const auto& [id, prov] : modules_) {
+    entries.push_back({id, &prov, UINT32_MAX});
   }
-  return json::dump(arr);
+  for (const auto& [id, _] : lazy_loaders_) {
+    auto iit = mod_id_to_intern_.find(id);
+    entries.push_back({id, nullptr, iit == mod_id_to_intern_.end() ? UINT32_MAX : iit->second});
+  }
+  std::sort(entries.begin(), entries.end(),
+            [](const EntryRef& a, const EntryRef& b) { return a.id < b.id; });
+
+  std::string out;
+  out.reserve(entries.size() * 256 + 16);
+  out.push_back('[');
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (i > 0) out.push_back(',');
+    out.append("{\"module_id\":");
+    json::appendEscapedString(out, entries[i].id);
+    if (const auto* m = entries[i].prov) {
+      out.append(",\"source_file\":");
+      json::appendEscapedString(out, m->source_file);
+      out.append(",\"producer\":");
+      json::appendEscapedString(out, m->producer);
+      out.append(",\"bitcode_sha256\":");
+      json::appendEscapedString(out, m->bitcode_sha256);
+      out.append(",\"compile_command\":");
+      json::appendEscapedString(out, m->compile_command);
+      out.append(",\"generation\":");
+      out.append(std::to_string(m->generation));
+      out.append(",\"defined_symbol_count\":");
+      out.append(std::to_string(m->defined_symbols.size()));
+      out.append(",\"referenced_symbol_count\":");
+      out.append(std::to_string(m->referenced_symbols.size()));
+      out.append(",\"included_header_count\":");
+      out.append(std::to_string(m->included_headers.size()));
+      out.append(",\"inlined_site_count\":");
+      out.append(std::to_string(m->inlined_sites.size()));
+    } else {
+      std::string_view src =
+          (entries[i].intern_id != UINT32_MAX) ? interned_source_files_[entries[i].intern_id] : "";
+      out.append(",\"source_file\":");
+      json::appendEscapedString(out, src);
+      out.append(",\"generation\":1,\"lazy\":true");
+    }
+    out.push_back('}');
+  }
+  out.push_back(']');
+  return out;
 }
 
 std::string MetadataStore::toJsonSymbol(std::string_view mangled_name) const {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (auto it = symbols_.find(mangled_name); it != symbols_.end()) {
+      json::Value obj = symbolToJsonValue(it->second);
+      obj["found"] = true;
+      return json::dump(obj);
+    }
+  }
+  hydrate(mangled_name);
   std::lock_guard<std::mutex> lock(mu_);
-  auto it = symbols_.find(std::string(mangled_name));
+  auto it = symbols_.find(mangled_name);
   if (it == symbols_.end()) {
     // Fallback: match by demangled name if caller passed a human-readable C++ name.
     for (const auto& [_, sym] : symbols_) {
       if (sym.demangled_name == mangled_name) {
-        return json::dump(symbolToJsonValue(sym));
+        json::Value obj = symbolToJsonValue(sym);
+        obj["found"] = true;
+        return json::dump(obj);
       }
     }
     json::Value obj = json::Value::object();
@@ -1419,17 +1755,28 @@ std::string MetadataStore::toJsonSymbol(std::string_view mangled_name) const {
 }
 
 std::string MetadataStore::toJsonModuleDetail(std::string_view module_id) const {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto it = modules_.find(std::string(module_id));
-  if (it == modules_.end()) {
-    // Try suffix match for ergonomics.
-    for (const auto& [id, _] : modules_) {
-      if (id.ends_with(module_id)) {
-        it = modules_.find(id);
-        break;
+  ensureModuleHydrated(module_id);
+  std::string resolved;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (modules_.contains(module_id) || lazy_loaders_.contains(module_id)) {
+      resolved.assign(module_id);
+    } else {
+      std::string_view base = basenameView(stripSubmoduleSuffix(module_id));
+      if (auto bit = mod_basename_to_intern_.find(base); bit != mod_basename_to_intern_.end()) {
+        for (uint32_t iid : bit->second) {
+          if (interned_mod_ids_[iid].ends_with(module_id)) {
+            resolved = interned_mod_ids_[iid];
+            break;
+          }
+        }
       }
     }
   }
+  if (!resolved.empty()) ensureModuleHydrated(resolved);
+
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = resolved.empty() ? modules_.end() : modules_.find(resolved);
   if (it == modules_.end()) {
     json::Value obj = json::Value::object();
     obj["found"] = false;
@@ -1461,9 +1808,12 @@ std::string MetadataStore::toJsonModuleDetail(std::string_view module_id) const 
   obj["inlined_sites"] = std::move(inl);
 
   json::Value syms = json::Value::array();
-  for (const auto& [_, sym] : symbols_) {
-    if (sym.module_id == mod.module_id) {
-      syms.asArrayMut().push_back(symbolToJsonValue(sym));
+  if (auto iit = mod_id_to_intern_.find(mod.module_id); iit != mod_id_to_intern_.end()) {
+    for (const auto& name : module_symbols_[iit->second]) {
+      if (auto sit = symbols_.find(name);
+          sit != symbols_.end() && sit->second.module_id == mod.module_id) {
+        syms.asArrayMut().push_back(symbolToJsonValue(sit->second));
+      }
     }
   }
   obj["symbols"] = std::move(syms);
@@ -1471,10 +1821,10 @@ std::string MetadataStore::toJsonModuleDetail(std::string_view module_id) const 
 }
 
 std::string MetadataStore::toJsonType(std::string_view type_name) const {
+  hydrate("");
   std::lock_guard<std::mutex> lock(mu_);
-  auto it = types_.find(std::string(type_name));
+  auto it = types_.find(type_name);
   if (it == types_.end()) {
-    // Allow substring match when returning all matching types, or report not found.
     json::Value matches = json::Value::array();
     for (const auto& [name, ts] : types_) {
       if (type_name.empty() || name.find(type_name) != std::string::npos) {
@@ -1493,6 +1843,7 @@ std::string MetadataStore::toJsonType(std::string_view type_name) const {
 }
 
 std::string MetadataStore::toJsonDependencies(std::string_view symbol_name) const {
+  hydrate("");
   auto deps = findDependentModules(symbol_name);
   auto inliners = findModulesInlining(symbol_name);
   auto sym = getSymbol(symbol_name);
@@ -1501,7 +1852,8 @@ std::string MetadataStore::toJsonDependencies(std::string_view symbol_name) cons
   obj["symbol"] = std::string(symbol_name);
   if (sym.has_value()) {
     obj["defining_module"] = sym->module_id;
-    obj["demangled_name"] = sym->demangled_name;
+    obj["demangled_name"] =
+        sym->demangled_name.empty() ? demangleSymbol(sym->mangled_name) : sym->demangled_name;
   }
   json::Value dep_arr = json::Value::array();
   for (const auto& d : deps) dep_arr.asArrayMut().emplace_back(d);
@@ -1515,12 +1867,13 @@ std::string MetadataStore::toJsonDependencies(std::string_view symbol_name) cons
 
 size_t MetadataStore::moduleCount() const {
   std::lock_guard<std::mutex> lock(mu_);
-  return modules_.size();
+  return modules_.size() + lazy_loaders_.size() +
+         deferred_modules_.load(std::memory_order_acquire);
 }
 
 size_t MetadataStore::symbolCount() const {
   std::lock_guard<std::mutex> lock(mu_);
-  return symbols_.size();
+  return symbols_.size() + deferred_symbols_.load(std::memory_order_acquire);
 }
 
 }  // namespace llvmvm::hotswap

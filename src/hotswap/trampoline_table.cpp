@@ -60,6 +60,10 @@ TrampolineTable::~TrampolineTable() {
     close(lazy_memfd_);
     lazy_memfd_ = -1;
   }
+  if (fork_sentinel_) {
+    munmap(fork_sentinel_, kPageSize);
+    fork_sentinel_ = nullptr;
+  }
   // Note: stub_base_ and dispatch_slots_ reside inside VMArena's VA range and
   // are unmapped by VMArena::~VMArena().
 }
@@ -116,6 +120,24 @@ Error TrampolineTable::initialize(VMArena* arena) {
   name_to_slot_.clear();
   creator_pid_ = static_cast<int32_t>(getpid());
   lazy_creator_pid_ = creator_pid_;
+
+#if defined(MADV_WIPEONFORK)
+  if (!fork_sentinel_) {
+    void* sentinel = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (sentinel != MAP_FAILED) {
+      if (madvise(sentinel, kPageSize, MADV_WIPEONFORK) == 0) {
+        fork_sentinel_ = static_cast<uint32_t*>(sentinel);
+      } else {
+        munmap(sentinel, kPageSize);
+      }
+    }
+  }
+  if (fork_sentinel_) {
+    fork_sentinel_[0] = 1;
+    fork_sentinel_[1] = 1;
+  }
+#endif
 
   // 1. Dual-map canonical trampolines via memfd:
   //    stub_base_     -> permanent PROT_READ | PROT_EXEC (MAP_SHARED | MAP_FIXED)
@@ -187,8 +209,11 @@ Error TrampolineTable::ensureForkPrivateDualMapLocked() {
   if (tramp_memfd_ < 0 || !stub_rw_alias_) {
     return Error::success();
   }
+  if (fork_sentinel_ && fork_sentinel_[0] == 1) {
+    return Error::success();
+  }
   const int32_t cur_pid = static_cast<int32_t>(getpid());
-  if (cur_pid == creator_pid_) {
+  if (!fork_sentinel_ && cur_pid == creator_pid_) {
     return Error::success();
   }
 
@@ -231,6 +256,7 @@ Error TrampolineTable::ensureForkPrivateDualMapLocked() {
   tramp_memfd_ = new_fd;
   stub_rw_alias_ = static_cast<uint8_t*>(new_rw);
   creator_pid_ = cur_pid;
+  if (fork_sentinel_) fork_sentinel_[0] = 1;
   return Error::success();
 }
 
@@ -238,8 +264,11 @@ Error TrampolineTable::ensureLazyForkPrivateDualMapLocked() {
   if (lazy_memfd_ < 0 || !lazy_rw_alias_ || !lazy_rx_base_) {
     return Error::success();
   }
+  if (fork_sentinel_ && fork_sentinel_[1] == 1) {
+    return Error::success();
+  }
   const int32_t cur_pid = static_cast<int32_t>(getpid());
-  if (cur_pid == lazy_creator_pid_) {
+  if (!fork_sentinel_ && cur_pid == lazy_creator_pid_) {
     return Error::success();
   }
 
@@ -280,6 +309,7 @@ Error TrampolineTable::ensureLazyForkPrivateDualMapLocked() {
   lazy_memfd_ = new_fd;
   lazy_rw_alias_ = static_cast<uint8_t*>(new_rw);
   lazy_creator_pid_ = cur_pid;
+  if (fork_sentinel_) fork_sentinel_[1] = 1;
   return Error::success();
 }
 

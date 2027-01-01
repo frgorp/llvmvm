@@ -70,10 +70,10 @@ bool sendAll(int fd, std::string_view data, int timeout_ms) {
   return true;
 }
 
-bool readLineWithTimeout(int fd, std::string& out, int timeout_ms, size_t max_bytes = 16ULL << 20) {
+bool readLineWithTimeout(int fd, std::string& out, int timeout_ms, size_t max_bytes = 64ULL << 20) {
   out.clear();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-  char buf[4096];
+  char buf[16384];
   while (out.size() < max_bytes) {
     auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                          deadline - std::chrono::steady_clock::now())
@@ -94,14 +94,14 @@ bool readLineWithTimeout(int fd, std::string& out, int timeout_ms, size_t max_by
     if (n == 0) {
       return !out.empty();
     }
-    for (ssize_t i = 0; i < n; ++i) {
-      if (buf[i] == '\n') {
-        return true;
-      }
-      if (buf[i] != '\r') {
-        out.push_back(buf[i]);
-      }
+    const size_t un = static_cast<size_t>(n);
+    if (const void* nl = std::memchr(buf, '\n', un)) {
+      const size_t chunk_len = static_cast<size_t>(static_cast<const char*>(nl) - buf);
+      out.append(buf, chunk_len);
+      if (!out.empty() && out.back() == '\r') out.pop_back();
+      return true;
     }
+    out.append(buf, un);
   }
   return false;
 }
@@ -139,6 +139,24 @@ json::Value swapResultToJson(const SwapResult& res) {
     diags.asArrayMut().push_back(std::move(dj));
   }
   obj["diagnostics"] = std::move(diags);
+
+  auto round2 = [](double v) { return std::round(v * 100.0) / 100.0; };
+  json::Value tm = json::Value::object();
+  tm["inspect_ms"] = round2(res.timings.inspect_ms);
+  tm["validate_ms"] = round2(res.timings.validate_ms);
+  tm["compile_ms"] = round2(res.timings.compile_ms);
+  tm["commit_ms"] = round2(res.timings.commit_ms);
+  tm["total_ms"] = round2(res.timings.total_ms);
+  if (res.timings.load_ms > 0.0 || res.timings.codegen_ms > 0.0 ||
+      res.timings.jitlink_ms > 0.0 || res.timings.meta_ms > 0.0) {
+    tm["load_ms"] = round2(res.timings.load_ms);
+    tm["meta_ms"] = round2(res.timings.meta_ms);
+    tm["passes_ms"] = round2(res.timings.passes_ms);
+    tm["codegen_ms"] = round2(res.timings.codegen_ms);
+    tm["jitlink_ms"] = round2(res.timings.jitlink_ms);
+    tm["lookup_ms"] = round2(res.timings.lookup_ms);
+  }
+  obj["timings_ms"] = std::move(tm);
   return obj;
 }
 
@@ -608,11 +626,16 @@ std::string ControlServer::handleJsonRpcRequest(std::string_view line) {
       return makeJsonRpcResult(id, summary);
     }
 
-    auto sub = json::parse(raw_json);
-    if (!sub.ok()) {
-      return makeJsonRpcError(id, -32603, "internal JSON error: " + sub.error().message);
-    }
-    return makeJsonRpcResult(id, sub.value());
+    // Splice pre-serialized JSON directly without round-tripping through json::parse()
+    // (critical at scale where `inspect --modules` produces multi-megabyte JSON).
+    std::string out;
+    out.reserve(raw_json.size() + 48);
+    out.append("{\"jsonrpc\":\"2.0\",\"id\":");
+    out.append(json::dump(id));
+    out.append(",\"result\":");
+    out.append(raw_json);
+    out.push_back('}');
+    return out;
   }
 
   // --- swap ---
@@ -664,6 +687,12 @@ std::string ControlServer::handleJsonRpcRequest(std::string_view line) {
     }
     if (const auto* v = params.get("force_breaking"); v && v->isBool()) {
       opts.force_breaking = v->asBool();
+    }
+    if (const auto* v = params.get("parallel_compile"); v && v->isBool()) {
+      opts.parallel_compile = v->asBool();
+    }
+    if (const auto* v = params.get("codegen_opt_level"); v && v->isNumber()) {
+      opts.codegen_opt_level = static_cast<uint8_t>(v->asUint());
     }
     if (const auto* v = params.get("tier"); v && v->isNumber()) {
       int64_t t = v->asInt();

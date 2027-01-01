@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -107,6 +109,31 @@ class MetadataStore {
   // Registers or updates a module's extracted metadata (thread-safe).
   void registerModule(const ModuleMetadataExtract& extract);
 
+  // Registers a lazily hydrated module (e.g. for fast warm startup): metadata is
+  // loaded on first inspection/swap referencing `module_id`.
+  using LazyModuleLoader = std::function<std::optional<ModuleMetadataExtract>()>;
+  void registerLazyModule(const std::string& module_id,
+                          std::string source_file,
+                          LazyModuleLoader loader);
+
+  // External bulk/targeted hydrator hook (wired by LLVMVM -> JITEngine for lazy .meta
+  // hydration). `module_or_source == ""` requests hydrating all deferred modules; non-empty
+  // requests hydrating only the matching module ID, source file, or symbol owner.
+  // Never invoked from hot-path getSymbol()/updateSymbolBinding()/registerModule()/ps.
+  using HydratorFn = std::function<void(std::string_view module_or_source)>;
+  void setHydrator(HydratorFn fn);
+
+  // Tracks deferred (not-yet-hydrated) module & symbol counts so moduleCount()/symbolCount()
+  // and `llvmvm-ctl ps` remain O(1) and accurate without triggering hydration.
+  void setDeferredCounts(size_t extra_modules, size_t extra_symbols);
+  void addDeferredCounts(int64_t delta_modules, int64_t delta_symbols);
+
+  // Triggers hydration for `module_or_source` ("" = all) without holding mu_.
+  void hydrate(std::string_view module_or_source) const;
+
+  // Triggers hydration of `module_id` if it was registered lazily (no-op otherwise).
+  void ensureModuleHydrated(std::string_view module_id) const;
+
   // Updates runtime addresses/tiers after JIT linking or hotswap commit.
   void updateSymbolBinding(std::string_view mangled_name,
                            SlotId trampoline_slot,
@@ -115,6 +142,8 @@ class MetadataStore {
                            Tier tier,
                            GenerationId generation);
 
+  bool hasModule(std::string_view module_id) const;
+  std::optional<GenerationId> getModuleGeneration(std::string_view module_id) const;
   std::optional<SymbolMetadata> getSymbol(std::string_view mangled_name) const;
   std::optional<ModuleProvenance> getModule(std::string_view module_id) const;
   std::optional<TypeSchema> getType(std::string_view type_name) const;
@@ -172,19 +201,61 @@ class MetadataStore {
   void unlockAfterFork() { mu_.unlock(); }
 
  private:
+  struct TransparentHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+  };
+  struct TransparentEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+      return a == b;
+    }
+  };
+
+  template <typename V>
+  using StringMap = std::unordered_map<std::string, V, TransparentHash, TransparentEq>;
+  using StringSet = std::unordered_set<std::string, TransparentHash, TransparentEq>;
+
+  uint32_t internModuleIdLocked(std::string_view module_id, std::string_view source_file);
+  void registerModuleLocked(const ModuleMetadataExtract& extract);
+  void hydrateAllLocked() const;
+  void collectInlinersForKeyLocked(std::string_view key,
+                                   uint32_t exclude_intern,
+                                   std::vector<uint32_t>& out_ids) const;
+
   mutable std::mutex mu_;
-  std::unordered_map<std::string, ModuleProvenance> modules_;
-  std::unordered_map<std::string, SymbolMetadata> symbols_;
-  std::unordered_map<std::string, TypeSchema> types_;
+  mutable StringMap<ModuleProvenance> modules_;
+  mutable StringMap<SymbolMetadata> symbols_;
+  mutable StringMap<TypeSchema> types_;
   // Tracks which module first registered each TypeSchema and which bare type names
-  // collided across distinct gen-1 modules (e.g. Clang `-gsimple-template-names` templates
-  // like `blink::Vector`, `std::__Cr::unique_ptr`, `blink::StaticSingleton`).
-  std::unordered_map<std::string, std::string> type_owner_module_;
-  std::unordered_set<std::string> ambiguous_types_;
-  // Reverse dependency graph: symbol_name -> sorted unique module_ids referencing it
-  std::unordered_map<std::string, std::vector<std::string>> rev_deps_;
-  // Reverse inlining index: inlined callee/location -> module_ids that inlined it
-  std::unordered_map<std::string, std::vector<std::string>> inlined_by_;
+  // collided across distinct gen-1 modules (e.g. Clang `-gsimple-template-names` templates).
+  mutable StringMap<uint32_t> type_owner_module_;
+  mutable StringSet ambiguous_types_;
+
+  // Dense module-ID interning to eliminate per-edge std::string heap overhead & O(N^2) shifts.
+  mutable std::vector<std::string> interned_mod_ids_;
+  mutable std::vector<std::string> interned_source_files_;
+  mutable std::vector<std::string> interned_norm_sources_;
+  mutable std::vector<std::vector<std::string>> module_symbols_;
+  mutable StringMap<uint32_t> mod_id_to_intern_;
+  mutable StringMap<std::vector<uint32_t>> mod_basename_to_intern_;
+  mutable StringMap<std::vector<uint32_t>> source_norm_to_intern_;
+  mutable StringMap<std::vector<uint32_t>> source_basename_to_intern_;
+
+  // Compact reverse dependency & inlining graphs keyed by symbol/callee -> dense intern IDs.
+  mutable StringMap<std::vector<uint32_t>> rev_deps_;
+  mutable StringMap<std::vector<uint32_t>> inlined_by_;
+
+  // Optional lazy module loaders (disjoint from `modules_`).
+  mutable StringMap<LazyModuleLoader> lazy_loaders_;
+
+  // External hydrator callback & atomic deferred counts (never invoked on hot boot path).
+  mutable std::mutex hydrator_mu_;
+  HydratorFn hydrator_;
+  std::atomic<size_t> deferred_modules_{0};
+  std::atomic<size_t> deferred_symbols_{0};
 };
 
 }  // namespace llvmvm::hotswap

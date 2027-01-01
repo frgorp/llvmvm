@@ -109,6 +109,9 @@ class TrampolineTable {
   size_t lazy_backing_size_ = 0;
   size_t committed_lazy_bytes_ = 0;
   int32_t lazy_creator_pid_ = 0;
+  // Single anonymous MADV_WIPEONFORK page (index 0 = tramp, index 1 = lazy). The kernel
+  // atomically zeroes it across both fork() and raw clone(), avoiding per-stub getpid().
+  uint32_t* fork_sentinel_ = nullptr;
   std::atomic<void*> lazy_resolver_entry_{nullptr};
 
   mutable std::mutex mu_;

@@ -14,6 +14,24 @@
 
 namespace llvmvm::jit {
 
+namespace detail {
+struct TransparentStrHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view sv) const noexcept {
+    return std::hash<std::string_view>{}(sv);
+  }
+};
+struct TransparentStrEq {
+  using is_transparent = void;
+  bool operator()(std::string_view a, std::string_view b) const noexcept {
+    return a == b;
+  }
+};
+template <typename V>
+using TransparentStrMap =
+    std::unordered_map<std::string, V, TransparentStrHash, TransparentStrEq>;
+}  // namespace detail
+
 // Manages explicit dlopen(..., RTLD_LOCAL) handles for the guest program's declared
 // shared libraries (-l<lib> / explicit .so paths) without leaking host `libLLVM-23.so`
 // dependencies (zlib, zstd, libxml2) into guest symbol resolution.
@@ -49,6 +67,7 @@ class ExternalLibraryPool {
   std::vector<std::string> loaded_names_;
   mutable bool system_libs_loaded_ = false;
   mutable std::vector<void*> system_handles_;
+  mutable detail::TransparentStrMap<void*> resolved_cache_;
 };
 
 // Provides all Linux/glibc/Chromium runtime interposition & ABI shims:
@@ -117,8 +136,9 @@ class RuntimeShims {
   std::string real_self_exe_;
 
   mutable std::mutex mu_;
-  std::unordered_map<std::string, void*> builtin_shims_;
-  std::unordered_map<std::string, std::pair<void*, void*>> custom_sections_;
+  detail::TransparentStrMap<void*> builtin_shims_;
+  size_t max_builtin_shim_len_ = 0;
+  detail::TransparentStrMap<std::pair<void*, void*>> custom_sections_;
 
   struct AtExitEntry {
     void (*fn)(void*);

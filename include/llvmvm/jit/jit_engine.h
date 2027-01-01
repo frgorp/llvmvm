@@ -30,6 +30,27 @@ struct JITStats {
   uint64_t cache_hits = 0;
   uint64_t cache_misses = 0;
   uint64_t symbols_resolved = 0;
+  uint64_t deferred_meta_modules = 0;
+  uint64_t deferred_meta_symbols = 0;
+};
+
+struct SwapCompileTimings {
+  double read_ms = 0.0;
+  double load_ms = 0.0;
+  double meta_ms = 0.0;
+  double passes_ms = 0.0;
+  double codegen_ms = 0.0;
+  double normalize_ms = 0.0;
+  double jitlink_ms = 0.0;
+  double lookup_ms = 0.0;
+  double total_ms = 0.0;
+};
+
+struct SwapCompileRequest {
+  hotswap::SwapModuleInput input;
+  GenerationId new_generation = 2;
+  std::unordered_map<std::string, void*> preserved_globals;
+  int8_t codegen_opt_level = -1;  // -1 = default FastISel (0), or LLVMVM_SWAP_OPT env override
 };
 
 // Tier 1 Lazy ORC JIT + JITLink x86_64 ELF execution engine:
@@ -75,10 +96,31 @@ class JITEngine {
 
   // Compiles a single replacement bitcode file for live hotswap (generation >= 2)
   // into a fresh orc::ResourceTracker with preserved globals bound to existing live addresses.
+  // Defaults to FastISel (codegen_opt_level = 0) for minimal swap latency; pass >= 0 to
+  // override or set LLVMVM_SWAP_OPT in the environment.
   Result<hotswap::CompiledSwapArtifact> compileModuleForSwap(
       const hotswap::SwapModuleInput& input,
       GenerationId new_generation,
-      const std::unordered_map<std::string, void*>& preserved_globals);
+      const std::unordered_map<std::string, void*>& preserved_globals,
+      int8_t codegen_opt_level = -1,
+      SwapCompileTimings* timings_out = nullptr);
+
+  // Compiles multiple replacement bitcode modules in parallel (parse + metadata + IR passes
+  // + X86 FastISel CodeGen + ELF normalization run concurrently across worker threads), then
+  // links each module into guest_jd_ and waits for every winning symbol to reach Ready.
+  std::vector<Result<hotswap::CompiledSwapArtifact>> compileModulesForSwapBatch(
+      const std::vector<SwapCompileRequest>& requests,
+      std::vector<SwapCompileTimings>* timings_out = nullptr);
+
+  // Lazy `.meta` hydration (keeps warm startup free of full MetadataStore deserialization):
+  // When enabled, cached gen-1 modules load only trampoline bindings & ctors at boot and
+  // defer full `.meta` registration + live symbol binding replay until hydrated on demand.
+  void setLazyMetadataHydration(bool enabled);
+  void setDeferredMetadataCountCallback(
+      std::function<void(size_t extra_modules, size_t extra_symbols)> cb);
+  void hydrateModuleMetadata(std::string_view module_or_source);
+  void hydrateAllMetadata();
+  std::pair<size_t, size_t> deferredMetadataCounts() const;
 
   // Reclaims an orc::ResourceTracker handle once EpochReclaimer proves quiescence.
   void reclaimResource(hotswap::GenerationResourceHandle handle);

@@ -139,6 +139,24 @@ Error LLVMVM::initialize() {
       cfg_, arena_.get(), manifest_.get(), trampolines_.get(),
       metadata_.get(), cache_.get(), shims_.get());
 
+  // Enable lazy `.meta` hydration so warm Chrome startup skips eager MetadataStore
+  // deserialization/registration (hydrating only requested modules on swap/inspect).
+  jit_->setLazyMetadataHydration(true);
+  jit_->setDeferredMetadataCountCallback(
+      [this](size_t extra_modules, size_t extra_symbols) {
+        if (metadata_) {
+          metadata_->setDeferredCounts(extra_modules, extra_symbols);
+        }
+      });
+  metadata_->setHydrator([this](std::string_view module_or_source) {
+    if (!jit_) return;
+    if (module_or_source.empty()) {
+      jit_->hydrateAllMetadata();
+    } else {
+      jit_->hydrateModuleMetadata(module_or_source);
+    }
+  });
+
   jit_->setTier0ClosureProvider(
       [this](std::string_view canonical_name, const std::string& module_id) -> void* {
         const bool want_tier0 =
@@ -595,48 +613,42 @@ void LLVMVM::shutdown() {
 std::string LLVMVM::resolveModuleIdForSwap(
     const hotswap::SwapModuleInput& input,
     const hotswap::ModuleMetadataExtract& extract) const {
-  if (!input.module_id.empty()) return input.module_id;
-
-  // 1. Match by source file path or basename against currently loaded modules.
-  const auto existing_mods = metadata_->listModules();
-  if (!extract.provenance.source_file.empty()) {
-    const auto cand_fname = std::filesystem::path(extract.provenance.source_file).filename();
-    for (const auto& m : existing_mods) {
-      if (m.source_file == extract.provenance.source_file) return m.module_id;
+  if (!input.module_id.empty()) {
+    if (jit_) jit_->hydrateModuleMetadata(input.module_id);
+    if (auto resolved = metadata_->resolveModuleId(input.module_id, "", {})) {
+      return *resolved;
     }
-    for (const auto& m : existing_mods) {
-      if (!m.source_file.empty() &&
-          std::filesystem::path(m.source_file).filename() == cand_fname) {
-        return m.module_id;
+    return input.module_id;
+  }
+
+  // 1. Targeted hydration + O(1) match by source file path (avoids listModules() full scan).
+  if (!extract.provenance.source_file.empty()) {
+    if (jit_) {
+      jit_->hydrateModuleMetadata(extract.provenance.source_file);
+      const auto fname = std::filesystem::path(extract.provenance.source_file).filename().string();
+      if (!fname.empty() && fname != extract.provenance.source_file) {
+        jit_->hydrateModuleMetadata(fname);
       }
+    }
+    if (auto resolved = metadata_->resolveModuleId(
+            "", extract.provenance.source_file, {})) {
+      return *resolved;
     }
   }
 
-  // 2. Match by canonical file path in manifest.
+  // 2. Match by canonical file path in manifest (and hydrate just that module).
   if (auto mod_id = manifest_->findModuleByFilePath(input.bitcode_path, input.sub_module_index)) {
     if (auto desc = manifest_->getModule(*mod_id)) {
+      if (jit_) jit_->hydrateModuleMetadata(desc->canonical_id);
       return desc->canonical_id;
     }
   }
 
-  // 3. Match by maximum overlap of defined non-local function symbols.
-  std::unordered_map<std::string, size_t> votes;
-  for (const auto& sym : extract.symbols) {
-    if (sym.kind == SymbolKind::Function && !sym.is_address_taken_local) {
-      if (auto live = metadata_->getSymbol(sym.mangled_name)) {
-        votes[live->module_id]++;
-      }
-    }
+  // 3. Match by symbol overlap against already-loaded modules (do NOT trigger hydrate("")!).
+  if (auto resolved = metadata_->resolveModuleId(
+          "", extract.provenance.source_file, extract.symbols)) {
+    return *resolved;
   }
-  std::string best_mod;
-  size_t best_votes = 0;
-  for (const auto& [mid, count] : votes) {
-    if (count > best_votes) {
-      best_votes = count;
-      best_mod = mid;
-    }
-  }
-  if (!best_mod.empty()) return best_mod;
 
   return input.bitcode_path + "#" + std::to_string(input.sub_module_index);
 }
@@ -662,9 +674,51 @@ Result<hotswap::ModuleMetadataExtract> LLVMVM::inspectCandidateBitcode(
   // Auto-resolve module_id to match the currently loaded module if caller omitted it.
   std::string resolved_id = resolveModuleIdForSwap(input, extract);
   if (resolved_id != tentative_id) {
-    extract = ir::extractModuleMetadata(*target.module, resolved_id, target.bitcode_sha256);
+    extract.provenance.module_id = resolved_id;
+    for (auto& sym : extract.symbols) {
+      sym.module_id = resolved_id;
+    }
   }
   return extract;
+}
+
+Result<std::vector<hotswap::ModuleMetadataExtract>> LLVMVM::inspectAllCandidateSubModules(
+    const hotswap::SwapModuleInput& input) {
+  llvm::LLVMContext ctx;
+  auto loaded_res = ir::BitcodeLoader::loadModulesFromFile(input.bitcode_path, ctx);
+  if (!loaded_res.ok()) return loaded_res.error();
+  auto& mods = loaded_res.value();
+
+  std::vector<hotswap::ModuleMetadataExtract> out;
+  out.reserve(mods.size());
+  for (size_t i = 0; i < mods.size(); ++i) {
+    auto& target = mods[i];
+    hotswap::SwapModuleInput sub_in = input;
+    sub_in.sub_module_index = static_cast<uint32_t>(i);
+    if (i > 0 && !input.module_id.empty()) {
+      auto hash_pos = input.module_id.rfind('#');
+      if (hash_pos != std::string::npos) {
+        sub_in.module_id = input.module_id.substr(0, hash_pos + 1) + std::to_string(i);
+      } else {
+        sub_in.module_id.clear();
+      }
+    }
+
+    std::string tentative_id = !sub_in.module_id.empty()
+                                   ? sub_in.module_id
+                                   : (input.bitcode_path + "#" + std::to_string(i));
+    auto extract = ir::extractModuleMetadata(*target.module, tentative_id, target.bitcode_sha256);
+
+    std::string resolved_id = resolveModuleIdForSwap(sub_in, extract);
+    if (resolved_id != tentative_id) {
+      extract.provenance.module_id = resolved_id;
+      for (auto& sym : extract.symbols) {
+        sym.module_id = resolved_id;
+      }
+    }
+    out.push_back(std::move(extract));
+  }
+  return out;
 }
 
 Result<hotswap::CompiledSwapArtifact> LLVMVM::compileSwapCandidate(
@@ -676,11 +730,21 @@ Result<hotswap::CompiledSwapArtifact> LLVMVM::compileSwapCandidate(
       cfg_.tier_policy == TierPolicy::Tier0Only ? Tier::Tier0Interp : Tier::Tier1Jit);
 
   if (effective_tier == Tier::Tier1Jit) {
-    auto res = jit_->compileModuleForSwap(input, new_generation, preserved_globals);
+    jit::SwapCompileTimings jtimings;
+    auto res = jit_->compileModuleForSwap(
+        input, new_generation, preserved_globals, /*codegen_opt_level=*/-1, &jtimings);
     if (res.ok()) {
+      auto& art = res.value();
+      art.timings.load_ms = jtimings.read_ms + jtimings.load_ms;
+      art.timings.meta_ms = jtimings.meta_ms;
+      art.timings.passes_ms = jtimings.passes_ms;
+      art.timings.codegen_ms = jtimings.codegen_ms;
+      art.timings.jitlink_ms = jtimings.normalize_ms + jtimings.jitlink_ms;
+      art.timings.lookup_ms = jtimings.lookup_ms;
+      art.timings.compile_ms = jtimings.total_ms;
       std::lock_guard<std::mutex> lk(vm_mu_);
-      module_id_to_file_path_[res.value().module_id] = input.bitcode_path;
-      module_id_to_sub_index_[res.value().module_id] = input.sub_module_index;
+      module_id_to_file_path_[art.module_id] = input.bitcode_path;
+      module_id_to_sub_index_[art.module_id] = input.sub_module_index;
     }
     return res;
   }

@@ -74,6 +74,13 @@ struct Value {
     return def;
   }
 
+  double asDouble(double def = 0.0) const {
+    if (auto* p = std::get_if<double>(&data)) return *p;
+    if (auto* p = std::get_if<int64_t>(&data)) return static_cast<double>(*p);
+    if (auto* p = std::get_if<uint64_t>(&data)) return static_cast<double>(*p);
+    return def;
+  }
+
   const std::string& asString() const {
     static const std::string kEmpty;
     if (auto* p = std::get_if<std::string>(&data)) return *p;

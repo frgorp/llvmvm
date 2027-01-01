@@ -58,16 +58,19 @@ function(llvmvm_add_py_test test_name script_rel_path label_list timeout_sec)
 endfunction()
 
 # M1 Integration Gates
-llvmvm_add_py_test(m1_multilang_tiers  integration/m1_multilang_tiers.py  "integration;m1" 120)
-llvmvm_add_py_test(m1_interp_stress    integration/m1_interp_stress.py    "integration;m1" 120)
-llvmvm_add_py_test(m1_index_chromium   integration/m1_index_chromium.py   "integration;m1" 120)
-llvmvm_add_py_test(m1_object_cache     integration/m1_object_cache.py     "integration;m1" 120)
-llvmvm_add_py_test(m1_lazy_stubs_stress integration/m1_lazy_stubs_stress.py "integration;m1" 120)
+llvmvm_add_py_test(m1_multilang_tiers       integration/m1_multilang_tiers.py       "integration;m1" 120)
+llvmvm_add_py_test(m1_interp_stress         integration/m1_interp_stress.py         "integration;m1" 120)
+llvmvm_add_py_test(m1_index_chromium        integration/m1_index_chromium.py        "integration;m1" 120)
+llvmvm_add_py_test(m1_object_cache          integration/m1_object_cache.py          "integration;m1" 120)
+llvmvm_add_py_test(m1_objcache_invalidation integration/m1_objcache_invalidation.py "integration;m1" 120)
+llvmvm_add_py_test(m1_lazy_stubs_stress     integration/m1_lazy_stubs_stress.py     "integration;m1" 120)
 
 # M2 Integration Gates
 llvmvm_add_py_test(m2_mt_hotswap_stress integration/m2_mt_hotswap_stress.py "integration;m2" 120)
 llvmvm_add_py_test(m2_abi_rejection     integration/m2_abi_rejection.py     "integration;m2" 120)
 llvmvm_add_py_test(m2_atomic_multi_tier integration/m2_atomic_multi_tier.py "integration;m2" 120)
+llvmvm_add_py_test(m2_o0_into_o2_swap   integration/m2_o0_into_o2_swap.py   "integration;m2" 120)
+llvmvm_add_py_test(m2_compile_and_swap  integration/m2_compile_and_swap.py  "integration;m2" 120)
 
 # M3 Integration Gates
 llvmvm_add_py_test(m3_exceptions                 integration/m3_exceptions.py                 "integration;m3" 120)
@@ -77,5 +80,6 @@ llvmvm_add_py_test(m3_zlib_isolation             integration/m3_zlib_isolation.p
 llvmvm_add_py_test(m3_multiprocess_fork_launcher integration/m3_multiprocess_fork_launcher.py "integration;m3" 120)
 
 # M4 Chromium End-to-End Gates
-llvmvm_add_py_test(m4_base_unittests           chrome/m4_base_unittests.py           "chrome;m4" 360)
+llvmvm_add_py_test(m4_base_unittests            chrome/m4_base_unittests.py            "chrome;m4" 360)
 llvmvm_add_py_test(m4_chrome_render_and_hotswap chrome/m4_chrome_render_and_hotswap.py "chrome;m4" 360)
+llvmvm_add_py_test(m4_vertical_tabs_swap_bench  chrome/m4_vertical_tabs_swap_bench.py  "chrome;m4" 360)

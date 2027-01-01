@@ -112,7 +112,25 @@ struct SwapModuleInput {
 struct SwapOptions {
   bool allow_state_reset = false;
   bool force_breaking = false;
+  bool parallel_compile = true;     // Inspect & compile multi-module batches concurrently
   std::optional<Tier> target_tier;  // Force swapped functions to Tier 0 or Tier 1
+  std::optional<uint8_t> codegen_opt_level;  // Optional override (0=FastISel, 1=Less, 2=Default)
+};
+
+// Per-phase millisecond timings for hotswap profiling & JSON-RPC diagnostics.
+struct SwapTimings {
+  double inspect_ms = 0.0;
+  double validate_ms = 0.0;
+  double compile_ms = 0.0;
+  double commit_ms = 0.0;
+  double total_ms = 0.0;
+  // Optional fine-grained backend breakdown (populated by ISwapBackend / JITEngine).
+  double load_ms = 0.0;
+  double meta_ms = 0.0;
+  double passes_ms = 0.0;
+  double codegen_ms = 0.0;
+  double jitlink_ms = 0.0;
+  double lookup_ms = 0.0;
 };
 
 struct CompiledSwapArtifact {
@@ -128,6 +146,7 @@ struct CompiledSwapArtifact {
   std::vector<CodeRange> code_ranges;
   size_t approx_bytes = 0;
   GenerationResourceHandle resource_handle = kInvalidResourceHandle;
+  SwapTimings timings;
 };
 
 // Dependency-inversion interface implemented by `LLVMVM` (wiring JITEngine + IRInterpreter)
@@ -139,6 +158,12 @@ class ISwapBackend {
   // Parses new bitcode and extracts ModuleMetadataExtract for validation before compilation.
   virtual Result<ModuleMetadataExtract> inspectCandidateBitcode(
       const SwapModuleInput& input) = 0;
+
+  // Optional single-pass inspection returning all sub-modules in `input.bitcode_path`
+  // (avoids re-parsing split-LTO .o files multiple times). Default probes 0..7 via
+  // inspectCandidateBitcode().
+  virtual Result<std::vector<ModuleMetadataExtract>> inspectAllCandidateSubModules(
+      const SwapModuleInput& input);
 
   // Compiles (or registers in Tier 0) the new generation using preserved_globals so live
   // mutable globals/statics/vtables stay in place and RO constants are freshly versioned.
@@ -163,6 +188,7 @@ struct SwapResult {
   std::vector<std::string> swapped_symbols;
   std::vector<CompatibilityDiff> diagnostics;
   std::string error_message;
+  SwapTimings timings;
 };
 
 class HotswapManager {

@@ -6,7 +6,7 @@
 
 Large C++ codebases like Chromium normally bottleneck agentic iteration on slow link, restart, and state-reconstruction cycles. `llvmvm` turns that into a tight, machine-friendly feedback loop:
 
-- **Sub-second/2s live iteration**: Replaces a 15–60s link + restart + re-navigate cycle with a ~1–2s `edit .cc -> compile-and-swap -> CDP eval/screenshot` loop while keeping live browser and DOM state intact.
+- **Sub-2s live iteration**: Replaces a 15–60s link + restart + re-navigate cycle with a ~1.8s single-TU (`~2.1–2.5s` 3-TU parallel) `edit .cc -> compile-and-swap -> CDP eval/screenshot` loop—powered by auto-preamble PCH caching, parallel compilation, O0 FastISel swap codegen (~60–140 ms live swaps), and lazy `.meta` hydration—while keeping live browser and DOM state intact.
 - **Safe guardrails for speculative edits**: Structured JSON ABI, struct-layout, global, and vtable rejection diffs plus O(1) `llvmvm-ctl rollback` catch incompatible edits before they corrupt or crash the running process.
 - **Built-in agent observability**: Per-process Unix JSON-RPC runtime introspection (`llvmvm-ctl inspect`) and live Tier 0 IR tracing (`llvmvm-ctl tier`) plug directly into automated headless `--no-sandbox` + CDP agent harnesses.
 
@@ -137,8 +137,15 @@ If `llvmvm` is copied or installed next to a matching `<binary_name>.llvmvm.mani
 # Swap a precompiled bitcode/object file into matching live processes
 ./build/src/tools/llvmvm-ctl swap --role all updated.o
 
-# Recompile a single TU using its Ninja flags and broadcast an atomic swap
-./build/src/tools/llvmvm-ctl compile-and-swap --role renderer --out-dir "$CHROMIUM_OUT_DIR" path/to/file.cc
+# Recompile one or more TUs in parallel using Ninja flags (fast no-plugin -g0 + auto-preamble PCH)
+# and broadcast a single atomic multi-module swap
+./build/src/tools/llvmvm-ctl compile-and-swap --role renderer --out-dir "$CHROMIUM_OUT_DIR" path/to/file1.cc path/to/file2.cc
+
+# Or delegate compilation of modified objects to Ninja / a custom build command (never links chrome)
+./build/src/tools/llvmvm-ctl compile-and-swap --ninja --role renderer --out-dir "$CHROMIUM_OUT_DIR" path/to/file.cc
+./build/src/tools/llvmvm-ctl compile-and-swap --build-cmd "ninja -C {out_dir} {targets}" --pid <pid> --out-dir "$CHROMIUM_OUT_DIR" path/to/file.cc
+
+# Useful compile-and-swap overrides: --opt=0..3, --keep-debug, --keep-plugins, --keep-split-lto, --no-pch, --pch-dir <dir>, -j <N>, --timeout <ms>
 
 # Roll back atomically or toggle execution tier live
 ./build/src/tools/llvmvm-ctl rollback --role all <module_id>
@@ -185,7 +192,17 @@ See `scripts/demo_chrome_hotswap.sh` for a live Chromium C++ hotswap and rollbac
 
 ## Testing
 
-Verified across 18/18 unit and integration tests (M1–M3), 19/19 Chromium `base_unittests` tests across 7 subsystems (callbacks, BoringSSL `SHT_CREL` asm, Rust `serde_json_lenient`/`cxx`, `ProtectedMemory`, ICU/`libc++`, and `ThreadLocal` incl. `fork()` death test), and full-Zygote multi-process Chromium 147 rendering with live Blink C++23 hotswap and O(1) rollback:
+Verified across 21/21 unit and integration tests (including on-disk `ObjectCache` invalidation for `.o` and thin-archive members, `-O0` into `-O2` hotswaps, and parallel multi-file `compile-and-swap` with auto-preamble PCH, `--build-cmd`, and `--ninja`), 19/19 Chromium `base_unittests` tests across 7 subsystems (callbacks, BoringSSL `SHT_CREL` asm, Rust `serde_json_lenient`/`cxx`, `ProtectedMemory`, ICU/`libc++`, and `ThreadLocal` incl. `fork()` death test), and full-Zygote multi-process Chromium 147 rendering with live Blink C++23 hotswap and O(1) rollback:
+
+### Measured Chromium Hotswap & Boot Numbers
+
+On live windowed Chromium 147 (`--enable-features=VerticalTabs`, ~15,500 loaded bitcode modules across 11 processes):
+
+- **Warm `chrome-vm` boot**: **18.0 s** (down from ~58–81 s via lazy `.meta` hydration, zero-copy ELF normalization, dense string/slot lookups, and `MADV_WIPEONFORK` fork detection; `mreg = 0.0 ms`, `hyd = 0`).
+- **Live swap only (O0 FastISel, per-TU)**: **60–110 ms** (down from 14–31 s); **atomic 3-TU batch**: **112.5 ms** (down from 68.7 s).
+- **End-to-end `compile-and-swap` (warm auto-preamble PCH)**: **1.84 s** for 1 Views TU (`layout_impl.cc`), **2.10–2.50 s** for 3 Views TUs in parallel (cold PCH: ~19–21 s; `--ninja` cache hit: ~9.3 s).
+- **O(1) rollback**: **14–20 ms**.
+- **On-disk `.o` changes**: `ObjectCache` automatically checks `st_mtim` against the manifest mtime (re-hashing and recompiling stale `.o`/thin-archive members without re-running `llvmvm-index`).
 
 ```bash
 # Fast unit + integration suites (M1-M3, incl. lazy stubs, MT hotswap, ABI rejection, EH, TLS, fork)

@@ -114,8 +114,12 @@
   - In Tier 1, `ManifestDefGenerator::tryToGenerate()` publishes `StubAddr(slot)` backed by a 16-byte lazy stub (`endbr64; push imm32(slot); jmp [rip+disp32]`) for bitcode `SymbolKind::Function` and executable C++ `C1`/`D1` `GlobalAlias` symbols—without compiling the owning module when referenced by vtables or callers.
   - On first call, `__llvmvm_lazy_resolve_asm` preserves all x86_64 SysV integer/SSE registers, invokes `llvmvm_lazy_resolve(slot_id)`, compiles/loads the module (hitting the disk cache when warm), waits until the requested `$llvmvm_v1` body reaches `SymbolState::Ready` (never batch-upgrading sibling slots in the same split-LTO `LinkGraph` whose vtables may still be in fixups), atomically upgrades **only** that slot via `casTarget(slot, lazy_stub, body_addr)`, and tail-jumps with zero stack frame.
   - Eagerly added gen-1 modules also arm newly allocated `TrampolineTable` slots with lazy stubs before exposing `StubAddr`, ensuring no slot is ever `nullptr`.
-- **Fast Backend Pipeline & Parallel Batching**: Runs only lightweight IR prep (`LowerLTOIntrinsicsPass`, `TLSModelPass`, `HotswapRewritePass`) followed by X86 CodeGen (skipping redundant `-O2` opt passes on pre-optimized ThinLTO bitcode). Synchronous fast path serves warm cache hits with zero thread spawns; cold batches compile across temporary worker threads joined before return (keeping Zygote single-threaded).
-- **Content-Addressed Persistent Disk Object Cache (`ObjectCache`)**: Stores `<cache>/<key[0..1]>/<key>.o` and companion `.meta` (`ModuleMetadataExtract` sidecar) keyed by `SHA256(bitcode_sha256 | sub_module_index | target_cpu | codegen_opt | kObjectCacheAbiSalt)`. Atomic temp-write + `rename()` allows lock-free sharing across all Chrome processes.
+- **Fast Backend Pipeline, Lazy `.meta` Hydration & Parallel Batching**:
+  - Runs only lightweight IR prep (`LowerLTOIntrinsicsPass`, `TLSModelPass`, `HotswapRewritePass`) followed by X86 CodeGen (skipping redundant `-O2` opt passes on pre-optimized ThinLTO bitcode). Synchronous fast path serves warm cache hits with zero thread spawns; cold batches compile across temporary worker threads joined before return (keeping Zygote single-threaded).
+  - **Lazy `.meta` Hydration (`setLazyMetadataHydration`)**: At boot, `ObjectCache::lookupFast()` uses a zero-alloc `LVMETA01` skip-reader to pull only trampoline bindings and ctors while deferring full `MetadataStore` deserialization/registration and live binding replay until a swap or inspect targets that module (`setHydrator` / `setDeferredCounts`; hot-path `getSymbol()` and `ps` never hydrate).
+  - **Fast Swap Compilation (`compileModulesForSwapBatch`)**: Defaults swap backend CodeGen to `CodeGenOptLevel::None` (FastISel, overridable via `LLVMVM_SWAP_OPT`), disambiguates duplicate gen-2 `linkonce_odr` body symbols with `$g<seq>`, and parallelizes parse/metadata/passes/codegen/normalization across multi-module swaps.
+  - **Zero-Copy ELF Normalization**: `BitcodeLoader::normalizeElfBuffer()` skips copying clean ELF buffers and uses a `DenseMap<StringRef, uint64_t>` over `shstrtab`.
+- **Content-Addressed Persistent Disk Object Cache (`ObjectCache`)**: Stores `<cache>/<key[0..1]>/<key>.o` and companion `.meta` (`ModuleMetadataExtract` sidecar) keyed by `SHA256(bitcode_sha256 | sub_module_index | target_cpu | codegen_opt | kObjectCacheAbiSalt)`. Atomic temp-write + `rename()` allows lock-free sharing across all Chrome processes. An O(1) `st_mtim` check against `manifest_mtime_ns_` automatically re-hashes and recompiles modified on-disk `.o`, `.a`, or thin-archive members without re-running `llvmvm-index`.
 
 #### Tiering Modes
 - `--tier=0`: Execute all IR in Tier 0 `IRInterpreter` (native `.S`/`.so` via `libffi`).
@@ -128,7 +132,7 @@
 
 ### 3.1 Canonical Stable Indirection (`TrampolineTable`)
 - Every external function, executable C++ alias, and address-taken local (`static`) function (`<module_id>::<local_name>`) receives an immutable 16-byte RX stub (`endbr64; jmp qword ptr [rip + disp32]; int3 x 6`) paired with an 8-byte aligned RW `std::atomic<void*>` dispatch slot.
-- Stubs and lazy stubs live in separate dual-mapped `memfd_create` (`RX` + `RW` alias) pools so allocating new stubs never calls `mprotect` on live executable pages and safely clones private mappings across `fork()`.
+- Stubs and lazy stubs live in separate dual-mapped `memfd_create` (`RX` + `RW` alias) pools so allocating new stubs never calls `mprotect` on live executable pages, using a 4 KiB `MADV_WIPEONFORK` sentinel page (with `getpid()` fallback) to lazily clone private mappings across `fork()`/`clone()` with zero hot-path syscalls.
 - Compiled bodies use versioned symbols (`<canonical>$llvmvm_v<N>`), while all calls, vtables, callbacks, and `dlsym` lookups permanently bind to `StubAddr(slot)`.
 
 ### 3.2 Retained Metadata Schema (`MetadataStore`)
@@ -151,7 +155,7 @@
 
 ### 3.5 Live Hotswap Control Plane (`ControlServer` & `llvmvm-ctl`)
 - Per-process Unix JSON-RPC 2.0 socket (`$XDG_RUNTIME_DIR/llvmvm/<session>/proc-<pid>.sock`) + atomic `proc-<pid>.json` descriptor with auto-detected role (`browser`, `renderer`, `gpu`, `utility`, `zygote`, `standalone`).
-- `llvmvm-ctl` commands: `ps`, `inspect`, `swap`, `compile-and-swap` (recompiles a single TU using its Ninja flags—preserving Clang C++20 PCM flags—to a temp `.o` and broadcasts an atomic swap), `rollback`, `tier`, and `inotify`-based `watch`.
+- `llvmvm-ctl` commands: `ps`, `inspect`, `swap`, `compile-and-swap` (accepts multiple `.cc` files compiled in parallel into one atomic multi-module swap, strips AST plugins with `-g0 -fno-split-lto-unit -fno-whole-program-vtables -w`, caches auto-preamble PCHs with `-fpch-instantiate-templates` and depfile/PCM mtime validation under `~/.cache/llvmvm/pch/`, and supports `--ninja` / `--build-cmd` external object-only builds plus `timings_ms` reporting), `rollback`, `tier`, and `inotify`-based `watch`.
 
 ---
 

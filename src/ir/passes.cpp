@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringExtras.h>
@@ -100,10 +101,14 @@ bool isUsedBySpecialLlvmGlobalOnly(const llvm::Use& U) {
   return saw_global;
 }
 
+using TypeFpMemo = llvm::DenseMap<const llvm::Type*, std::string>;
+using DITypeFpMemo = llvm::DenseMap<const llvm::DIType*, std::string>;
+
 std::string computeTypeFingerprint(
     const llvm::Type* Ty,
     const llvm::DataLayout& DL,
-    llvm::SmallPtrSetImpl<const llvm::Type*>& active) {
+    llvm::SmallPtrSetImpl<const llvm::Type*>& active,
+    TypeFpMemo& memo) {
   if (!Ty) return "null";
   if (Ty->isVoidTy()) return "void";
   if (Ty->isPointerTy()) {
@@ -119,15 +124,22 @@ std::string computeTypeFingerprint(
   if (Ty->isDoubleTy()) return "double";
   if (Ty->isX86_FP80Ty()) return "x86_fp80";
   if (Ty->isFP128Ty()) return "fp128";
+  if (auto it = memo.find(Ty); it != memo.end()) {
+    return it->second;
+  }
   if (const auto* AT = llvm::dyn_cast<llvm::ArrayType>(Ty)) {
-    return "[" + std::to_string(AT->getNumElements()) + "x" +
-           computeTypeFingerprint(AT->getElementType(), DL, active) + "]";
+    std::string out = "[" + std::to_string(AT->getNumElements()) + "x" +
+                      computeTypeFingerprint(AT->getElementType(), DL, active, memo) + "]";
+    if (active.empty()) memo.try_emplace(Ty, out);
+    return out;
   }
   if (const auto* VT = llvm::dyn_cast<llvm::VectorType>(Ty)) {
     auto ec = VT->getElementCount();
-    return "<" + std::string(ec.isScalable() ? "vscale x " : "") +
-           std::to_string(ec.getKnownMinValue()) + "x" +
-           computeTypeFingerprint(VT->getElementType(), DL, active) + ">";
+    std::string out = "<" + std::string(ec.isScalable() ? "vscale x " : "") +
+                      std::to_string(ec.getKnownMinValue()) + "x" +
+                      computeTypeFingerprint(VT->getElementType(), DL, active, memo) + ">";
+    if (active.empty()) memo.try_emplace(Ty, out);
+    return out;
   }
   if (const auto* ST = llvm::dyn_cast<llvm::StructType>(Ty)) {
     if (ST->isOpaque()) {
@@ -141,7 +153,7 @@ std::string computeTypeFingerprint(
     std::string out = ST->isPacked() ? "<{" : "{";
     for (unsigned i = 0; i < ST->getNumElements(); ++i) {
       if (i > 0) out.push_back(',');
-      out.append(computeTypeFingerprint(ST->getElementType(i), DL, active));
+      out.append(computeTypeFingerprint(ST->getElementType(i), DL, active, memo));
     }
     out.append(ST->isPacked() ? "}>" : "}");
     if (ST->isSized()) {
@@ -149,20 +161,22 @@ std::string computeTypeFingerprint(
       out.append(std::to_string(DL.getTypeAllocSize(const_cast<llvm::StructType*>(ST))));
     }
     active.erase(ST);
+    if (active.empty()) memo.try_emplace(Ty, out);
     return out;
   }
   if (const auto* FT = llvm::dyn_cast<llvm::FunctionType>(Ty)) {
     std::string out = "fn(";
     for (unsigned i = 0; i < FT->getNumParams(); ++i) {
       if (i > 0) out.push_back(',');
-      out.append(computeTypeFingerprint(FT->getParamType(i), DL, active));
+      out.append(computeTypeFingerprint(FT->getParamType(i), DL, active, memo));
     }
     if (FT->isVarArg()) {
       if (FT->getNumParams() > 0) out.push_back(',');
       out.append("...");
     }
     out.append(")->");
-    out.append(computeTypeFingerprint(FT->getReturnType(), DL, active));
+    out.append(computeTypeFingerprint(FT->getReturnType(), DL, active, memo));
+    if (active.empty()) memo.try_emplace(Ty, out);
     return out;
   }
   std::string s;
@@ -172,29 +186,29 @@ std::string computeTypeFingerprint(
 }
 
 hotswap::FunctionSignature extractFunctionSignature(
-    const llvm::Function& F, const llvm::DataLayout& DL) {
+    const llvm::Function& F, const llvm::DataLayout& DL, TypeFpMemo& memo) {
   hotswap::FunctionSignature sig;
   sig.calling_conv = static_cast<uint32_t>(F.getCallingConv());
   sig.is_vararg = F.isVarArg();
 
   llvm::SmallPtrSet<const llvm::Type*, 8> active;
-  sig.return_type_fp = computeTypeFingerprint(F.getReturnType(), DL, active);
+  sig.return_type_fp = computeTypeFingerprint(F.getReturnType(), DL, active, memo);
 
   const llvm::FunctionType* FT = F.getFunctionType();
   sig.param_fps.reserve(FT->getNumParams());
   for (unsigned i = 0; i < FT->getNumParams(); ++i) {
     active.clear();
-    std::string fp = computeTypeFingerprint(FT->getParamType(i), DL, active);
+    std::string fp = computeTypeFingerprint(FT->getParamType(i), DL, active, memo);
     if (llvm::Type* sret_ty = F.getParamStructRetType(i)) {
       active.clear();
       fp.append("[sret:");
-      fp.append(computeTypeFingerprint(sret_ty, DL, active));
+      fp.append(computeTypeFingerprint(sret_ty, DL, active, memo));
       fp.push_back(']');
     }
     if (llvm::Type* byval_ty = F.getParamByValType(i)) {
       active.clear();
       fp.append("[byval:");
-      fp.append(computeTypeFingerprint(byval_ty, DL, active));
+      fp.append(computeTypeFingerprint(byval_ty, DL, active, memo));
       if (auto align = F.getParamAlign(i)) {
         fp.append(",align=");
         fp.append(std::to_string(align->value()));
@@ -219,8 +233,12 @@ std::string formatDIFilePath(const llvm::DIFile* F) {
 
 std::string computeDITypeFingerprint(
     const llvm::DIType* T,
-    llvm::SmallPtrSetImpl<const llvm::Metadata*>& active) {
+    llvm::SmallPtrSetImpl<const llvm::Metadata*>& active,
+    DITypeFpMemo& memo) {
   if (!T) return "void";
+  if (auto it = memo.find(T); it != memo.end()) {
+    return it->second;
+  }
   if (!active.insert(T).second) {
     return "rec:" + T->getName().str();
   }
@@ -238,10 +256,10 @@ std::string computeDITypeFingerprint(
                tag == llvm::dwarf::DW_TAG_const_type ||
                tag == llvm::dwarf::DW_TAG_volatile_type ||
                tag == llvm::dwarf::DW_TAG_restrict_type) {
-      out = computeDITypeFingerprint(DT->getBaseType(), active);
+      out = computeDITypeFingerprint(DT->getBaseType(), active, memo);
     } else {
       out = "derived(" + std::to_string(tag) + "):" +
-            computeDITypeFingerprint(DT->getBaseType(), active) + ":" +
+            computeDITypeFingerprint(DT->getBaseType(), active, memo) + ":" +
             std::to_string(DT->getSizeInBits());
     }
   } else if (const auto* CT = llvm::dyn_cast<llvm::DICompositeType>(T)) {
@@ -254,18 +272,30 @@ std::string computeDITypeFingerprint(
     out = "di:" + T->getName().str() + ":" + std::to_string(T->getSizeInBits());
   }
   active.erase(T);
+  if (active.empty()) memo.try_emplace(T, out);
   return out;
 }
 
 std::string computeTypeSchemaLayoutHash(const hotswap::TypeSchema& schema) {
-  std::ostringstream oss;
-  oss << schema.type_name << "|sz=" << schema.size_bytes
-      << "|al=" << schema.alignment << "|dw=" << (schema.from_dwarf ? 1 : 0);
+  std::string buf;
+  buf.reserve(schema.type_name.size() + 32 + schema.fields.size() * 48);
+  buf.append(schema.type_name);
+  buf.append("|sz=");
+  buf.append(std::to_string(schema.size_bytes));
+  buf.append("|al=");
+  buf.append(std::to_string(schema.alignment));
+  buf.append(schema.from_dwarf ? "|dw=1" : "|dw=0");
   for (const auto& f : schema.fields) {
-    oss << "|" << f.name << "@" << f.offset_bits << ":" << f.size_bits << ":"
-        << f.type_fingerprint;
+    buf.push_back('|');
+    buf.append(f.name);
+    buf.push_back('@');
+    buf.append(std::to_string(f.offset_bits));
+    buf.push_back(':');
+    buf.append(std::to_string(f.size_bits));
+    buf.push_back(':');
+    buf.append(f.type_fingerprint);
   }
-  return sha256OfString(oss.str());
+  return sha256OfString(buf);
 }
 
 std::string describeVTableEntry(const llvm::Constant* C,
@@ -499,9 +529,13 @@ hotswap::ModuleMetadataExtract extractModuleMetadata(
   ext.provenance.bitcode_sha256 = bitcode_sha256;
   ext.provenance.generation = 1;
 
-  // Walk DWARF debug info if present.
+  // Walk DWARF debug info if present (skip entirely for `-g0` modules).
   llvm::DebugInfoFinder dif;
-  dif.processModule(M);
+  if (!M.debug_compile_units().empty()) {
+    dif.processModule(M);
+  }
+  TypeFpMemo type_memo;
+  DITypeFpMemo di_type_memo;
 
   for (const llvm::DICompileUnit* CU : dif.compile_units()) {
     if (ext.provenance.producer.empty() && !CU->getProducer().empty()) {
@@ -608,9 +642,9 @@ hotswap::ModuleMetadataExtract extractModuleMetadata(
     sym.linkage = toLinkageKind(F.getLinkage());
     sym.generation = 1;
     sym.is_address_taken_local = F.hasLocalLinkage();
-    sym.fn_sig = extractFunctionSignature(F, DL);
+    sym.fn_sig = extractFunctionSignature(F, DL, type_memo);
     llvm::SmallPtrSet<const llvm::Type*, 8> active;
-    sym.type_fingerprint = computeTypeFingerprint(F.getFunctionType(), DL, active);
+    sym.type_fingerprint = computeTypeFingerprint(F.getFunctionType(), DL, active, type_memo);
 
     if (const llvm::DISubprogram* SP = F.getSubprogram()) {
       sym.source_file = formatDIFilePath(SP->getFile());
@@ -641,17 +675,17 @@ hotswap::ModuleMetadataExtract extractModuleMetadata(
 
     if (target_f && !target_f->isDeclaration()) {
       sym.kind = SymbolKind::Function;
-      sym.fn_sig = extractFunctionSignature(*target_f, DL);
+      sym.fn_sig = extractFunctionSignature(*target_f, DL, type_memo);
       llvm::SmallPtrSet<const llvm::Type*, 8> active;
       sym.type_fingerprint =
-          computeTypeFingerprint(target_f->getFunctionType(), DL, active);
+          computeTypeFingerprint(target_f->getFunctionType(), DL, active, type_memo);
       std::string target_canon = canonicalNameForFunction(*target_f, module_id);
       ext.trampoline_bindings.emplace_back(
           alias_name, makeVersionedBodyName(target_canon, 1));
     } else {
       sym.kind = SymbolKind::Alias;
       llvm::SmallPtrSet<const llvm::Type*, 8> active;
-      sym.type_fingerprint = computeTypeFingerprint(GA.getValueType(), DL, active);
+      sym.type_fingerprint = computeTypeFingerprint(GA.getValueType(), DL, active, type_memo);
     }
 
     defined_set.insert(alias_name);
@@ -708,7 +742,7 @@ hotswap::ModuleMetadataExtract extractModuleMetadata(
           DL.getValueOrABITypeAlignment(GV.getAlign(), val_ty).value());
     }
     llvm::SmallPtrSet<const llvm::Type*, 8> active;
-    sym.type_fingerprint = computeTypeFingerprint(val_ty, DL, active);
+    sym.type_fingerprint = computeTypeFingerprint(val_ty, DL, active, type_memo);
 
     defined_set.insert(gname);
     ext.symbols.push_back(std::move(sym));
@@ -761,7 +795,7 @@ hotswap::ModuleMetadataExtract extractModuleMetadata(
       field.size_bits = member->getSizeInBits();
       llvm::SmallPtrSet<const llvm::Metadata*, 8> di_active;
       field.type_fingerprint =
-          computeDITypeFingerprint(member->getBaseType(), di_active);
+          computeDITypeFingerprint(member->getBaseType(), di_active, di_type_memo);
       schema.fields.push_back(std::move(field));
     }
 
@@ -797,7 +831,7 @@ hotswap::ModuleMetadataExtract extractModuleMetadata(
       field.offset_bits = SL->getElementOffsetInBits(i);
       field.size_bits = elem_ty->isSized() ? DL.getTypeSizeInBits(elem_ty) : 0;
       llvm::SmallPtrSet<const llvm::Type*, 8> active;
-      field.type_fingerprint = computeTypeFingerprint(elem_ty, DL, active);
+      field.type_fingerprint = computeTypeFingerprint(elem_ty, DL, active, type_memo);
       schema.fields.push_back(std::move(field));
     }
 

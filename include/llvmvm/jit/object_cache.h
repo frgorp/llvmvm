@@ -5,6 +5,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "llvmvm/core/types.h"
 #include "llvmvm/hotswap/metadata_store.h"
@@ -18,6 +20,15 @@ namespace llvmvm::jit {
 struct CachedObjectBundle {
   std::unique_ptr<llvm::MemoryBuffer> object_buffer;  // Compiled relocatable ELF .o
   hotswap::ModuleMetadataExtract metadata;            // Companion `.meta` sidecar
+};
+
+struct CachedBindingsBundle {
+  std::unique_ptr<llvm::MemoryBuffer> object_buffer;  // Compiled relocatable ELF .o
+  std::string module_id;
+  std::string source_file;
+  uint32_t symbol_count = 0;
+  std::vector<std::pair<std::string, std::string>> trampoline_bindings;
+  std::vector<std::pair<uint32_t, std::string>> ctors;
 };
 
 // Lock-free, content-addressed persistent disk object cache safely shared across all
@@ -46,6 +57,15 @@ class ObjectCache {
 
   // Returns CachedObjectBundle if both `<key>.o` and `<key>.meta` exist and parse cleanly.
   std::optional<CachedObjectBundle> lookup(std::string_view cache_key) const;
+
+  // Fast warm-boot lookup: reads `<key>.o` and scans `<key>.meta` skipping provenance/
+  // symbols/types via length-prefix jumps (zero allocations) to extract only module_id,
+  // source_file, symbol_count, trampoline_bindings, and ctors.
+  std::optional<CachedBindingsBundle> lookupFast(std::string_view cache_key) const;
+
+  // Deserializes only the full `<key>.meta` sidecar (used for on-demand lazy hydration).
+  std::optional<hotswap::ModuleMetadataExtract> lookupMetadataOnly(
+      std::string_view cache_key) const;
 
   // Atomically writes `<key>.meta` then `<key>.o` using PID+tid temp files + rename().
   Error store(std::string_view cache_key,

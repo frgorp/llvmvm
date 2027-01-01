@@ -465,6 +465,7 @@ Error ExternalLibraryPool::loadLibrary(std::string_view lib_spec) {
     if (void* h = tryOpen(cand)) {
       if (std::find(handles_.begin(), handles_.end(), h) == handles_.end()) {
         handles_.push_back(h);
+        resolved_cache_.clear();
       }
       loaded_names_.push_back(spec);
       return Error::success();
@@ -479,22 +480,41 @@ Error ExternalLibraryPool::loadLibrary(std::string_view lib_spec) {
 
 void* ExternalLibraryPool::resolveSymbol(std::string_view name) const {
   if (name.empty()) return nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto cit = resolved_cache_.find(name);
+    if (cit != resolved_cache_.end()) return cit->second;
+  }
+
   std::string sym;
   std::string ver;
   splitSymver(name, sym, ver);
 
   std::lock_guard<std::mutex> lock(mu_);
+  if (auto cit = resolved_cache_.find(name); cit != resolved_cache_.end()) {
+    return cit->second;
+  }
   ensureSystemLibsLoaded();
 
   // Search explicitly declared guest external libraries first (RTLD_LOCAL),
   // then standard glibc/system runtime libraries — NEVER host RTLD_DEFAULT!
+  void* found = nullptr;
   for (void* h : handles_) {
-    if (void* addr = resolveInHandle(h, sym, ver)) return addr;
+    if (void* addr = resolveInHandle(h, sym, ver)) {
+      found = addr;
+      break;
+    }
   }
-  for (void* h : system_handles_) {
-    if (void* addr = resolveInHandle(h, sym, ver)) return addr;
+  if (!found) {
+    for (void* h : system_handles_) {
+      if (void* addr = resolveInHandle(h, sym, ver)) {
+        found = addr;
+        break;
+      }
+    }
   }
-  return nullptr;
+  resolved_cache_.emplace(std::string(name), found);
+  return found;
 }
 
 void* ExternalLibraryPool::resolveNextSystemSymbol(std::string_view name) const {
@@ -823,21 +843,30 @@ Error RuntimeShims::initialize(const VMConfig& cfg, GuestLookupFn guest_lookup) 
       builtin_shims_["execve"] =
           reinterpret_cast<void*>(&ShimsTrampoline::execveFn);
     }
+    max_builtin_shim_len_ = 0;
+    for (const auto& [k, _] : builtin_shims_) {
+      if (k.size() > max_builtin_shim_len_) max_builtin_shim_len_ = k.size();
+    }
   }
 
   return Error::success();
 }
 
 std::optional<void*> RuntimeShims::lookupRuntimeShim(std::string_view name) const {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto it = builtin_shims_.find(std::string(name));
-  if (it != builtin_shims_.end()) return it->second;
+  // builtin_shims_ is immutable after initialize(); skip lock & hash entirely for long
+  // mangled C++ names that exceed the longest built-in shim identifier.
+  if (name.size() <= max_builtin_shim_len_) {
+    auto it = builtin_shims_.find(name);
+    if (it != builtin_shims_.end()) return it->second;
+  }
 
   if (name.starts_with("__start_")) {
-    auto sit = custom_sections_.find(std::string(name.substr(8)));
+    std::lock_guard<std::mutex> lock(mu_);
+    auto sit = custom_sections_.find(name.substr(8));
     if (sit != custom_sections_.end()) return sit->second.first;
   } else if (name.starts_with("__stop_")) {
-    auto sit = custom_sections_.find(std::string(name.substr(7)));
+    std::lock_guard<std::mutex> lock(mu_);
+    auto sit = custom_sections_.find(name.substr(7));
     if (sit != custom_sections_.end()) return sit->second.second;
   }
   return std::nullopt;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 #include <sstream>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <thread>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -513,6 +515,33 @@ size_t EpochReclaimer::retiredBytes() const {
 // HotswapManager
 // ===========================================================================
 
+Result<std::vector<ModuleMetadataExtract>> ISwapBackend::inspectAllCandidateSubModules(
+    const SwapModuleInput& input) {
+  std::vector<ModuleMetadataExtract> out;
+  auto first = inspectCandidateBitcode(input);
+  if (!first.ok()) return first.error();
+  out.push_back(std::move(first.value()));
+
+  if (!input.pin_sub_module && input.sub_module_index == 0) {
+    for (uint32_t sub_idx = 1; sub_idx < 8; ++sub_idx) {
+      SwapModuleInput probe;
+      probe.bitcode_path = input.bitcode_path;
+      probe.sub_module_index = sub_idx;
+      probe.pin_sub_module = true;
+      auto sub = inspectCandidateBitcode(probe);
+      if (!sub.ok()) {
+        if (sub.error().code == ErrorCode::InvalidArgument ||
+            sub.error().code == ErrorCode::NotFound) {
+          break;
+        }
+        return sub.error();
+      }
+      out.push_back(std::move(sub.value()));
+    }
+  }
+  return out;
+}
+
 HotswapManager::HotswapManager(TrampolineTable* trampolines,
                                MetadataStore* metadata,
                                EpochReclaimer* reclaimer,
@@ -524,6 +553,12 @@ HotswapManager::HotswapManager(TrampolineTable* trampolines,
 
 SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& inputs,
                                        const SwapOptions& opts) {
+  using Clock = std::chrono::steady_clock;
+  auto elapsedMs = [](Clock::time_point start) -> double {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  };
+  const auto t_total = Clock::now();
+
   SwapResult result;
   if (inputs.empty()) {
     result.error_message = "no modules provided to swap";
@@ -535,6 +570,27 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
   }
 
   std::lock_guard<std::mutex> lock(swap_mu_);
+
+  for (const auto& in : inputs) {
+    if (in.bitcode_path.empty()) {
+      result.error_message = "empty bitcode_path in SwapModuleInput";
+      return result;
+    }
+  }
+
+  // Targeted per-TU hydration BEFORE resolving/inspecting so lazy .meta stores only load
+  // the exact modules being swapped (never hydrating the entire process!).
+  // Always hydrate `#1` alongside `#0` even when `pin_sub_module` is set: a candidate
+  // recompiled with `-fno-split-lto-unit` merges `_ZTV*` vtables into `#0`, so live `#1`
+  // must be hydrated to validate and preserve their addresses.
+  for (const auto& in : inputs) {
+    if (!in.module_id.empty()) {
+      metadata_->hydrate(in.module_id);
+      if (in.module_id.ends_with("#0")) {
+        metadata_->hydrate(in.module_id.substr(0, in.module_id.size() - 2) + "#1");
+      }
+    }
+  }
 
   struct StagedModule {
     SwapModuleInput resolved_input;
@@ -562,14 +618,15 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
     sm.auto_expanded = auto_expanded;
 
     // Resolve canonical module_id against live MetadataStore.
-    // CRITICAL: When the caller explicitly pinned `in.module_id` (`--module <id>`),
-    // ONLY match by exact/unique-suffix module ID — NEVER fuzzy-match an unrelated TU
-    // via symbol overlap (e.g. when broadcasting to idle Chrome renderers that haven't
-    // loaded the target module yet!).
+    // When the caller explicitly pinned `in.module_id` (`--module <id>`), ONLY match by
+    // exact/unique-suffix module ID — never fuzzy-match an unrelated TU via symbol overlap.
     std::optional<std::string> matched;
     if (!in.module_id.empty()) {
       matched = metadata_->resolveModuleId(in.module_id, "", {});
     } else {
+      if (!sm.candidate_meta.provenance.source_file.empty()) {
+        metadata_->hydrate(sm.candidate_meta.provenance.source_file);
+      }
       matched = metadata_->resolveModuleId(
           sm.candidate_meta.provenance.module_id,
           sm.candidate_meta.provenance.source_file,
@@ -586,10 +643,17 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
           in.bitcode_path + "#" + std::to_string(in.sub_module_index);
     }
     sm.candidate_meta.provenance.module_id = sm.resolved_input.module_id;
+    metadata_->ensureModuleHydrated(sm.resolved_input.module_id);
+    if (!auto_expanded && sm.resolved_input.module_id.ends_with("#0")) {
+      std::string sibling = sm.resolved_input.module_id.substr(
+                                0, sm.resolved_input.module_id.size() - 2) +
+                            "#1";
+      metadata_->ensureModuleHydrated(sibling);
+    }
 
-    if (auto existing_mod = metadata_->getModule(sm.resolved_input.module_id)) {
-      sm.old_generation = existing_mod->generation;
-      sm.new_generation = std::max<GenerationId>(2, existing_mod->generation + 1);
+    if (auto existing_gen = metadata_->getModuleGeneration(sm.resolved_input.module_id)) {
+      sm.old_generation = *existing_gen;
+      sm.new_generation = std::max<GenerationId>(2, *existing_gen + 1);
     } else {
       sm.old_generation = 0;
       sm.new_generation = 2;
@@ -600,66 +664,89 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
     return resolved_id;
   };
 
-  // Phase 1: Parse & inspect candidate bitcode for ALL modules in transaction.
-  // For Chromium `-fsplit-lto-unit` .o files (which concatenate ThinLTO code in #0 and
-  // Regular LTO vtables `_ZTV*` in #1), automatically expand sub-modules 1..K-1 into
-  // the same atomic transaction unless the caller explicitly pinned `--sub-module`.
-  for (const auto& in : inputs) {
-    if (in.bitcode_path.empty()) {
-      result.error_message = "empty bitcode_path in SwapModuleInput";
-      return result;
-    }
-    auto inspect_res = backend_->inspectCandidateBitcode(in);
-    if (!inspect_res.ok()) {
-      result.error_message = "failed to inspect '" + in.bitcode_path + "': " +
-                             inspect_res.error().message;
-      return result;
-    }
-
-    const std::string primary_mod_id =
-        resolveAndStage(in, std::move(inspect_res.value()), /*auto_expanded=*/false);
-
-    if (!in.pin_sub_module && in.sub_module_index == 0) {
-      for (uint32_t sub_idx = 1; sub_idx < 8; ++sub_idx) {
-        SwapModuleInput probe;
-        probe.bitcode_path = in.bitcode_path;
-        probe.sub_module_index = sub_idx;
-        probe.pin_sub_module = true;
-
-        // Derive sibling module_id hint (e.g. "mod_v1.o#0" -> "mod_v1.o#1") if already registered.
-        if (primary_mod_id.ends_with("#0")) {
-          std::string sibling =
-              primary_mod_id.substr(0, primary_mod_id.size() - 2) + "#" +
-              std::to_string(sub_idx);
-          if (metadata_->getModule(sibling).has_value()) {
-            probe.module_id = std::move(sibling);
-          }
-        }
-
-        auto sub_res = backend_->inspectCandidateBitcode(probe);
-        if (!sub_res.ok()) {
-          if (sub_res.error().code == ErrorCode::InvalidArgument ||
-              sub_res.error().code == ErrorCode::NotFound) {
-            break;  // Reached end of concatenated bitcode modules in this file.
-          }
-          result.error_message = "failed to inspect split-LTO sub-module #" +
-                                 std::to_string(sub_idx) + " of '" + in.bitcode_path +
-                                 "': " + sub_res.error().message;
-          return result;
-        }
-        resolveAndStage(probe, std::move(sub_res.value()), /*auto_expanded=*/true);
+  // Phase 1: Parse & inspect candidate bitcode for ALL modules (in parallel when N > 1).
+  // For `-fsplit-lto-unit` .o files (ThinLTO code in #0 + Regular LTO vtables in #1),
+  // inspectAllCandidateSubModules() extracts all sub-modules in a single parse pass unless
+  // the caller explicitly pinned `--sub-module`.
+  const auto t_inspect = Clock::now();
+  std::vector<std::optional<Result<std::vector<ModuleMetadataExtract>>>> inspect_results(
+      inputs.size());
+  auto inspectOne = [&](size_t idx) {
+    const auto& in = inputs[idx];
+    if (in.pin_sub_module || in.sub_module_index != 0) {
+      auto single = backend_->inspectCandidateBitcode(in);
+      if (!single.ok()) {
+        inspect_results[idx].emplace(single.error());
+      } else {
+        std::vector<ModuleMetadataExtract> vec;
+        vec.push_back(std::move(single.value()));
+        inspect_results[idx].emplace(std::move(vec));
       }
+    } else {
+      inspect_results[idx].emplace(backend_->inspectAllCandidateSubModules(in));
     }
+  };
+
+  if (inputs.size() > 1) {
+    const size_t nthreads = std::min<size_t>(
+        inputs.size(), std::max<size_t>(1, std::thread::hardware_concurrency()));
+    std::atomic<size_t> next_idx{0};
+    std::vector<std::thread> workers;
+    workers.reserve(nthreads);
+    for (size_t t = 0; t < nthreads; ++t) {
+      workers.emplace_back([&]() {
+        while (true) {
+          size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= inputs.size()) break;
+          inspectOne(idx);
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
+  } else {
+    inspectOne(0);
   }
 
-  // Phase 2: Validate ALL candidates (including auto-expanded split-LTO #1 vtable modules!)
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    auto& res = *inspect_results[i];
+    if (!res.ok() || res.value().empty()) {
+      result.timings.inspect_ms = elapsedMs(t_inspect);
+      result.timings.total_ms = elapsedMs(t_total);
+      result.error_message = "failed to inspect '" + inputs[i].bitcode_path + "': " +
+                             (res.ok() ? "no modules found" : res.error().message);
+      return result;
+    }
+    auto& sub_mods = res.value();
+    const std::string primary_mod_id =
+        resolveAndStage(inputs[i], std::move(sub_mods[0]), /*auto_expanded=*/false);
+
+    for (size_t s = 1; s < sub_mods.size(); ++s) {
+      SwapModuleInput sub_in;
+      sub_in.bitcode_path = inputs[i].bitcode_path;
+      sub_in.sub_module_index = static_cast<uint32_t>(s);
+      sub_in.pin_sub_module = true;
+      if (primary_mod_id.ends_with("#0")) {
+        std::string sibling =
+            primary_mod_id.substr(0, primary_mod_id.size() - 2) + "#" + std::to_string(s);
+        metadata_->hydrate(sibling);
+        if (metadata_->hasModule(sibling)) {
+          sub_in.module_id = std::move(sibling);
+        }
+      }
+      resolveAndStage(sub_in, std::move(sub_mods[s]), /*auto_expanded=*/true);
+    }
+  }
+  result.timings.inspect_ms = elapsedMs(t_inspect);
+
+  // Phase 2: Validate ALL candidates (including auto-expanded split-LTO #1 vtable modules)
   // against live MetadataStore before mutating any state.
+  const auto t_validate = Clock::now();
   bool has_breaking = false;
   std::string first_breaking_detail;
   for (auto& sm : staged) {
     auto diffs = metadata_->validateSwapCandidate(sm.resolved_input.module_id, sm.candidate_meta);
     for (auto& d : diffs) {
-      // Downgrade cross-module inlining warning if the inlining module is ALSO in this batch!
+      // Downgrade cross-module inlining warning if the inlining module is ALSO in this batch.
       if (d.category == "inlined_callee" && d.severity == CompatibilityDiff::Severity::Warning) {
         for (const auto& batch_mod : batch_module_ids) {
           if (batch_mod != sm.resolved_input.module_id &&
@@ -688,15 +775,19 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
       result.diagnostics.push_back(std::move(d));
     }
   }
+  result.timings.validate_ms = elapsedMs(t_validate);
 
   if (has_breaking && !opts.force_breaking) {
+    result.timings.total_ms = elapsedMs(t_total);
     result.ok = false;
     result.error_message = "swap rejected due to ABI/layout incompatibility: " +
                            first_breaking_detail;
     return result;
   }
 
-  // Phase 3: Collect preserved globals & compile ALL modules in the transaction.
+  // Phase 3: Collect preserved globals & compile ALL modules in the transaction
+  // (concurrently across worker threads when swapping multiple Tier 1 modules).
+  const auto t_compile = Clock::now();
   auto cleanupCompiled = [&]() {
     for (const auto& sm : staged) {
       if (sm.compiled && sm.artifact.resource_handle != kInvalidResourceHandle) {
@@ -705,13 +796,16 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
     }
   };
 
-  for (auto& sm : staged) {
+  std::vector<size_t> to_compile;
+  to_compile.reserve(staged.size());
+  for (size_t i = 0; i < staged.size(); ++i) {
+    auto& sm = staged[i];
     sm.preserved_globals = metadata_->collectPreservedGlobals(
         sm.resolved_input.module_id, sm.candidate_meta, opts.allow_state_reset);
 
     // For auto-expanded split-LTO companion sub-modules (typically #1 holding only `_ZTV*`
     // vtables / `_ZTI*` RTTI), skip redundant JIT recompilation if there are no functions,
-    // no ctors, and every defined global is already preserved in place!
+    // no ctors, and every defined mutable global is already preserved in place.
     if (sm.auto_expanded) {
       bool has_functions = false;
       bool has_unpreserved_symbol = false;
@@ -736,16 +830,54 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
         continue;
       }
     }
+    to_compile.push_back(i);
+  }
 
-    auto comp_res = backend_->compileSwapCandidate(
-        sm.resolved_input, sm.new_generation, sm.preserved_globals, opts.target_tier);
+  std::vector<std::optional<Result<CompiledSwapArtifact>>> compile_results(to_compile.size());
+  auto compileOne = [&](size_t pos) {
+    const auto& sm = staged[to_compile[pos]];
+    compile_results[pos].emplace(backend_->compileSwapCandidate(
+        sm.resolved_input, sm.new_generation, sm.preserved_globals, opts.target_tier));
+  };
+
+  const bool run_parallel =
+      to_compile.size() > 1 && opts.parallel_compile &&
+      (!opts.target_tier.has_value() || *opts.target_tier != Tier::Tier0Interp);
+  if (run_parallel) {
+    const size_t nthreads = std::min<size_t>(
+        to_compile.size(), std::max<size_t>(1, std::thread::hardware_concurrency()));
+    std::atomic<size_t> next_pos{0};
+    std::vector<std::thread> workers;
+    workers.reserve(nthreads);
+    for (size_t t = 0; t < nthreads; ++t) {
+      workers.emplace_back([&]() {
+        while (true) {
+          size_t pos = next_pos.fetch_add(1, std::memory_order_relaxed);
+          if (pos >= to_compile.size()) break;
+          compileOne(pos);
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
+  } else {
+    for (size_t pos = 0; pos < to_compile.size(); ++pos) {
+      compileOne(pos);
+      if (!compile_results[pos]->ok()) break;
+    }
+  }
+
+  std::string compile_err_msg;
+  for (size_t pos = 0; pos < to_compile.size(); ++pos) {
+    if (!compile_results[pos].has_value()) continue;
+    auto& sm = staged[to_compile[pos]];
+    auto& comp_res = *compile_results[pos];
     if (!comp_res.ok()) {
-      cleanupCompiled();
-      result.ok = false;
-      result.error_message = "failed to compile swap candidate '" +
-                             sm.resolved_input.bitcode_path + "': " +
-                             comp_res.error().message;
-      return result;
+      if (compile_err_msg.empty()) {
+        compile_err_msg = "failed to compile swap candidate '" +
+                          sm.resolved_input.bitcode_path + "': " +
+                          comp_res.error().message;
+      }
+      continue;
     }
     sm.artifact = std::move(comp_res.value());
     if (sm.artifact.module_id.empty()) {
@@ -760,7 +892,26 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
     sm.artifact.metadata.provenance.module_id = sm.resolved_input.module_id;
     sm.artifact.metadata.provenance.generation = sm.new_generation;
     sm.compiled = true;
+
+    // Accumulate fine-grained backend timings (if populated by JITEngine).
+    result.timings.load_ms += sm.artifact.timings.load_ms;
+    result.timings.meta_ms += sm.artifact.timings.meta_ms;
+    result.timings.passes_ms += sm.artifact.timings.passes_ms;
+    result.timings.codegen_ms += sm.artifact.timings.codegen_ms;
+    result.timings.jitlink_ms += sm.artifact.timings.jitlink_ms;
+    result.timings.lookup_ms += sm.artifact.timings.lookup_ms;
   }
+  result.timings.compile_ms = elapsedMs(t_compile);
+
+  if (!compile_err_msg.empty()) {
+    cleanupCompiled();
+    result.timings.total_ms = elapsedMs(t_total);
+    result.ok = false;
+    result.error_message = std::move(compile_err_msg);
+    return result;
+  }
+
+  const auto t_commit = Clock::now();
 
   // Phase 4: Prepare slots, migration hooks, new constructors, and outgoing rollback snapshots.
   struct PendingSlotCommit {
@@ -947,6 +1098,8 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
     reclaimer_->retire(std::move(out));
   }
 
+  result.timings.commit_ms = elapsedMs(t_commit);
+  result.timings.total_ms = elapsedMs(t_total);
   result.ok = true;
   result.new_epoch = new_epoch;
   return result;
@@ -954,6 +1107,8 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
 
 SwapResult HotswapManager::rollbackModule(const std::string& module_id,
                                           GenerationId target_generation) {
+  using Clock = std::chrono::steady_clock;
+  const auto t_start = Clock::now();
   SwapResult result;
   if (!trampolines_ || !metadata_ || !reclaimer_) {
     result.error_message = "HotswapManager missing required subsystem pointer";
@@ -979,8 +1134,8 @@ SwapResult HotswapManager::rollbackModule(const std::string& module_id,
   // Snapshot currently live generation so we retire it cleanly (and allow rolling forward again!).
   RetiredGeneration outgoing;
   outgoing.module_id = resolved_id;
-  if (auto mod_opt = metadata_->getModule(resolved_id)) {
-    outgoing.generation = mod_opt->generation;
+  if (auto gen_opt = metadata_->getModuleGeneration(resolved_id)) {
+    outgoing.generation = *gen_opt;
   }
   if (auto rit = active_resources_.find(resolved_id); rit != active_resources_.end()) {
     outgoing.resource_handle = rit->second;
@@ -1026,6 +1181,9 @@ SwapResult HotswapManager::rollbackModule(const std::string& module_id,
     reclaimer_->retire(std::move(outgoing));
   }
 
+  const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+  result.timings.commit_ms = ms;
+  result.timings.total_ms = ms;
   result.ok = true;
   result.new_epoch = new_epoch;
   result.swapped_modules.push_back(resolved_id);
@@ -1057,9 +1215,14 @@ Result<size_t> HotswapManager::setTierForPattern(const std::string& symbol_regex
 
   for (const auto& sym : metadata_->listAllSymbols()) {
     if (sym.kind != SymbolKind::Function) continue;
-    const bool matched = std::regex_search(sym.mangled_name, pattern) ||
-                         (!sym.demangled_name.empty() &&
-                          std::regex_search(sym.demangled_name, pattern));
+    bool matched = std::regex_search(sym.mangled_name, pattern);
+    if (!matched) {
+      if (!sym.demangled_name.empty()) {
+        matched = std::regex_search(sym.demangled_name, pattern);
+      } else if (sym.mangled_name.starts_with("_Z")) {
+        matched = std::regex_search(demangleSymbol(sym.mangled_name), pattern);
+      }
+    }
     if (!matched) continue;
 
     auto slot_opt = (sym.trampoline_slot != kInvalidSlotId)

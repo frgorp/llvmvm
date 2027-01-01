@@ -52,6 +52,9 @@ class LLVMVM : public hotswap::ISwapBackend {
   Result<hotswap::ModuleMetadataExtract> inspectCandidateBitcode(
       const hotswap::SwapModuleInput& input) override;
 
+  Result<std::vector<hotswap::ModuleMetadataExtract>> inspectAllCandidateSubModules(
+      const hotswap::SwapModuleInput& input) override;
+
   Result<hotswap::CompiledSwapArtifact> compileSwapCandidate(
       const hotswap::SwapModuleInput& input,
       GenerationId new_generation,

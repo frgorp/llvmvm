@@ -72,6 +72,11 @@ class BitcodeLoader {
   // buffer with standard SHT_RELA sections ready for JITLink. Otherwise returns a copy/view.
   static Result<std::unique_ptr<llvm::MemoryBuffer>> normalizeNativeElfObject(
       llvm::MemoryBufferRef raw_elf);
+
+  // Zero-copy owning variant of normalizeNativeElfObject(): returns `raw_elf` unchanged
+  // without copying when no SHT_CREL sections or duplicate-section permission mismatches exist.
+  static Result<std::unique_ptr<llvm::MemoryBuffer>> normalizeElfBuffer(
+      std::unique_ptr<llvm::MemoryBuffer> raw_elf);
 };
 
 }  // namespace llvmvm::ir

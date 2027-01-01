@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/BinaryFormat/ELF.h>
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -459,8 +461,13 @@ Result<std::unique_ptr<llvm::MemoryBuffer>> BitcodeLoader::readArchiveMemberByte
                          archive_path + "'");
 }
 
-Result<std::unique_ptr<llvm::MemoryBuffer>>
-BitcodeLoader::normalizeNativeElfObject(llvm::MemoryBufferRef raw_elf) {
+namespace {
+
+// Returns Error::success() with a null buffer if `raw_elf` is already normalized
+// (no SHT_CREL sections and no mismatched SHF_ALLOC|SHF_WRITE|SHF_EXECINSTR flags
+// across duplicate section names), allowing owning callers to avoid copying.
+Result<std::unique_ptr<llvm::MemoryBuffer>> normalizeElfIfNeeded(
+    llvm::MemoryBufferRef raw_elf) {
   llvm::StringRef raw_bytes = raw_elf.getBuffer();
   if (!isElfMagic(raw_bytes)) {
     return Error::make(ErrorCode::ParseError,
@@ -484,51 +491,64 @@ BitcodeLoader::normalizeNativeElfObject(llvm::MemoryBufferRef raw_elf) {
   const auto& sections = *sections_or_err;
 
   // Check if any SHT_CREL sections exist or if duplicate section names have
-  // mismatched (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR) permissions (e.g. Chromium's
-  // `base/memory/protected_memory.h` emits `module asm ".section protected_memory,\"a\""`
-  // alongside writable globals in `protected_memory`, which ld.lld OR-merges but
-  // LLVM 23 JITLink rejects!).
+  // mismatched (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR) permissions (e.g.
+  // `protected_memory` emitted with both `"a"` and `"aw"` flags).
+  // Uses DenseMap<StringRef, uint64_t> pointing directly into the ELF shstrtab
+  // to avoid per-section std::string heap allocations.
   constexpr uint64_t kProtFlagMask =
       llvm::ELF::SHF_ALLOC | llvm::ELF::SHF_WRITE | llvm::ELF::SHF_EXECINSTR;
   bool has_crel = false;
-  std::unordered_map<std::string, uint64_t> section_flag_union;
-  std::vector<std::string> section_names(sections.size());
+  bool has_perm_mismatch = false;
+
+  llvm::StringRef shstrtab;
+  if (auto str_or_err = elf.getSectionStringTable(sections)) {
+    shstrtab = *str_or_err;
+  } else {
+    llvm::consumeError(str_or_err.takeError());
+  }
+
+  llvm::DenseMap<llvm::StringRef, uint64_t> section_flag_union;
+  section_flag_union.reserve(sections.size() / 2 + 16);
+  llvm::SmallVector<llvm::StringRef, 0> section_names;
+  section_names.resize(sections.size());
+
   for (size_t i = 0; i < sections.size(); ++i) {
     const auto& sec = sections[i];
     if (sec.sh_type == llvm::ELF::SHT_CREL) {
       has_crel = true;
+      continue;
     }
-    if (sec.sh_type == llvm::ELF::SHT_NULL ||
+    if ((sec.sh_flags & llvm::ELF::SHF_ALLOC) == 0 ||
+        sec.sh_type == llvm::ELF::SHT_NULL ||
         sec.sh_type == llvm::ELF::SHT_RELA ||
         sec.sh_type == llvm::ELF::SHT_REL ||
-        sec.sh_type == llvm::ELF::SHT_CREL ||
         sec.sh_type == llvm::ELF::SHT_SYMTAB ||
         sec.sh_type == llvm::ELF::SHT_STRTAB ||
         sec.sh_type == llvm::ELF::SHT_GROUP) {
       continue;
     }
-    auto name_or_err = elf.getSectionName(sec);
-    if (!name_or_err) {
+    llvm::StringRef sname;
+    if (!shstrtab.empty() && sec.sh_name < shstrtab.size()) {
+      const char* p = shstrtab.data() + sec.sh_name;
+      sname = llvm::StringRef(p, ::strnlen(p, shstrtab.size() - sec.sh_name));
+    } else if (auto name_or_err = elf.getSectionName(sec)) {
+      sname = *name_or_err;
+    } else {
       llvm::consumeError(name_or_err.takeError());
       continue;
     }
-    section_names[i] = name_or_err->str();
-    section_flag_union[section_names[i]] |= (sec.sh_flags & kProtFlagMask);
-  }
-
-  bool has_perm_mismatch = false;
-  for (size_t i = 0; i < sections.size(); ++i) {
-    if (section_names[i].empty()) continue;
-    uint64_t uflags = section_flag_union[section_names[i]];
-    if ((sections[i].sh_flags & kProtFlagMask) != uflags) {
+    if (sname.empty()) continue;
+    section_names[i] = sname;
+    const uint64_t pflags = sec.sh_flags & kProtFlagMask;
+    auto [it, inserted] = section_flag_union.try_emplace(sname, pflags);
+    if (!inserted && it->second != pflags) {
+      it->second |= pflags;
       has_perm_mismatch = true;
-      break;
     }
   }
 
   if (!has_crel && !has_perm_mismatch) {
-    return llvm::MemoryBuffer::getMemBufferCopy(raw_bytes,
-                                                raw_elf.getBufferIdentifier());
+    return std::unique_ptr<llvm::MemoryBuffer>(nullptr);
   }
 
   using Elf_Ehdr = llvm::object::ELF64LE::Ehdr;
@@ -712,6 +732,29 @@ BitcodeLoader::normalizeNativeElfObject(llvm::MemoryBufferRef raw_elf) {
 
   return llvm::MemoryBuffer::getMemBufferCopy(
       llvm::StringRef(out.data(), out.size()), raw_elf.getBufferIdentifier());
+}
+
+}  // namespace
+
+Result<std::unique_ptr<llvm::MemoryBuffer>>
+BitcodeLoader::normalizeNativeElfObject(llvm::MemoryBufferRef raw_elf) {
+  auto res = normalizeElfIfNeeded(raw_elf);
+  if (!res.ok()) return res;
+  if (res.value()) return res;
+  return llvm::MemoryBuffer::getMemBufferCopy(raw_elf.getBuffer(),
+                                              raw_elf.getBufferIdentifier());
+}
+
+Result<std::unique_ptr<llvm::MemoryBuffer>>
+BitcodeLoader::normalizeElfBuffer(std::unique_ptr<llvm::MemoryBuffer> raw_elf) {
+  if (!raw_elf) {
+    return Error::make(ErrorCode::InvalidArgument,
+                       "normalizeElfBuffer: null buffer");
+  }
+  auto res = normalizeElfIfNeeded(raw_elf->getMemBufferRef());
+  if (!res.ok()) return res;
+  if (res.value()) return res;
+  return raw_elf;
 }
 
 }  // namespace llvmvm::ir

@@ -3,14 +3,18 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -24,8 +28,12 @@
 #include <utility>
 #include <vector>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/ADT/StringMap.h>
+#include <llvm/ADT/StringSet.h>
 #include <llvm/ExecutionEngine/JITLink/JITLink.h>
 #include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
 #include <llvm/ExecutionEngine/JITLink/x86_64.h>
@@ -171,6 +179,113 @@ llvm::CodeGenOptLevel toCodeGenOptLevel(uint8_t lvl) {
     case 2: return llvm::CodeGenOptLevel::Default;
     default: return llvm::CodeGenOptLevel::Aggressive;
   }
+}
+
+uint8_t resolveSwapOptLevel(int8_t req) {
+  if (req >= 0 && req <= 3) return static_cast<uint8_t>(req);
+  if (const char* env = std::getenv("LLVMVM_SWAP_OPT")) {
+    if (env[0] >= '0' && env[0] <= '3' && env[1] == '\0') {
+      return static_cast<uint8_t>(env[0] - '0');
+    }
+  }
+  return 0;  // Default to FastISel (CodeGenOptLevel::None) for minimal swap latency.
+}
+
+using SteadyClock = std::chrono::steady_clock;
+
+uint64_t elapsedNs(SteadyClock::time_point start) {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now() - start)
+          .count());
+}
+
+double elapsedMs(SteadyClock::time_point start) {
+  return std::chrono::duration<double, std::milli>(SteadyClock::now() - start).count();
+}
+
+struct ScopedProfileNs {
+  std::atomic<uint64_t>* counter = nullptr;
+  SteadyClock::time_point start{};
+  ScopedProfileNs(bool enabled, std::atomic<uint64_t>& c) {
+    if (enabled) {
+      counter = &c;
+      start = SteadyClock::now();
+    }
+  }
+  ~ScopedProfileNs() {
+    if (counter) {
+      counter->fetch_add(elapsedNs(start), std::memory_order_relaxed);
+    }
+  }
+  ScopedProfileNs(const ScopedProfileNs&) = delete;
+  ScopedProfileNs& operator=(const ScopedProfileNs&) = delete;
+};
+
+int64_t getFileMtimeNs(const std::string& path) {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) return -1;
+  return static_cast<int64_t>(st.st_mtim.tv_sec) * 1'000'000'000LL +
+         static_cast<int64_t>(st.st_mtim.tv_nsec);
+}
+
+std::string_view stripLeadingDotSlashes(std::string_view sv) {
+  while (true) {
+    if (sv.starts_with("./")) {
+      sv.remove_prefix(2);
+    } else if (sv.starts_with("../")) {
+      sv.remove_prefix(3);
+    } else {
+      break;
+    }
+  }
+  return sv;
+}
+
+std::string_view stripSubModuleSuffix(std::string_view sv) {
+  size_t hash = sv.rfind('#');
+  if (hash == std::string_view::npos || hash + 1 >= sv.size()) return sv;
+  for (size_t i = hash + 1; i < sv.size(); ++i) {
+    if (sv[i] < '0' || sv[i] > '9') return sv;
+  }
+  return sv.substr(0, hash);
+}
+
+bool pathEndsWithComponent(std::string_view haystack, std::string_view needle) {
+  if (needle.empty() || haystack.size() < needle.size()) return false;
+  if (haystack == needle) return true;
+  const size_t pos = haystack.size() - needle.size();
+  if (haystack.substr(pos) != needle) return false;
+  const char prev = haystack[pos - 1];
+  return prev == '/' || prev == '(';
+}
+
+bool matchesDeferredHint(std::string_view mod_id,
+                         std::string_view source_file,
+                         std::string_view hint,
+                         std::string_view hint_norm,
+                         bool hint_has_hash,
+                         std::string_view manifest_sym_mod_id) {
+  if (!manifest_sym_mod_id.empty() && mod_id == manifest_sym_mod_id) return true;
+  if (mod_id == hint) return true;
+  if (hint_has_hash) {
+    if (pathEndsWithComponent(mod_id, hint_norm)) return true;
+  } else {
+    std::string_view mod_base = stripSubModuleSuffix(mod_id);
+    if (pathEndsWithComponent(mod_base, hint_norm)) return true;
+    // Handle archive member canonical IDs like `libfoo.a(dir/bar.o)#0`.
+    if (mod_base.ends_with(")") && mod_base.find('(') != std::string_view::npos) {
+      std::string_view unwrapped = mod_base.substr(0, mod_base.size() - 1);
+      if (pathEndsWithComponent(unwrapped, hint_norm)) return true;
+    }
+  }
+  if (!source_file.empty()) {
+    std::string_view src_norm = stripLeadingDotSlashes(source_file);
+    if (pathEndsWithComponent(src_norm, hint_norm) ||
+        pathEndsWithComponent(hint_norm, src_norm)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool isStandardElfSection(llvm::StringRef name) {
@@ -670,6 +785,11 @@ struct CompiledBitcodeObject {
   hotswap::ModuleMetadataExtract metadata;
   ir::RewriteResult rewrite;
   bool from_cache = false;
+  bool already_normalized = false;
+  bool metadata_deferred = false;
+  std::string cache_key;
+  std::string source_file;
+  uint32_t symbol_count = 0;
 };
 
 Result<std::unique_ptr<llvm::MemoryBuffer>> emitObjectFromModule(
@@ -728,6 +848,73 @@ Result<std::unique_ptr<llvm::MemoryBuffer>> emitObjectFromModule(
 // JITEngine::Impl
 // ============================================================================
 struct JITEngine::Impl {
+  struct ProfileCounters {
+    std::atomic<uint64_t> cache_stat_ns{0};
+    std::atomic<uint64_t> cache_lookup_ns{0};
+    std::atomic<uint64_t> compile_cold_ns{0};
+    std::atomic<uint64_t> normalize_ns{0};
+    std::atomic<uint64_t> linkgraph_ns{0};
+    std::atomic<uint64_t> meta_reg_ns{0};
+    std::atomic<uint64_t> claim_wait_ns{0};
+    std::atomic<uint64_t> claim_work_ns{0};
+    std::atomic<uint64_t> obj_add_ns{0};
+    std::atomic<uint64_t> resolve_lazy_ns{0};
+    std::atomic<uint64_t> lookup_orc_ns{0};
+    std::atomic<uint64_t> trygen_ns{0};
+    std::atomic<uint64_t> notify_emitted_ns{0};
+    std::atomic<uint64_t> meta_bind_ns{0};
+    std::atomic<uint64_t> hydrate_ns{0};
+    std::atomic<uint64_t> hydrate_count{0};
+    std::atomic<uint64_t> swap_total_ns{0};
+    std::atomic<uint64_t> stale_rehash_count{0};
+  };
+
+  struct DeferredBinding {
+    std::string name;
+    SlotId slot = kInvalidSlotId;
+    void* stub_addr = nullptr;
+    void* target_addr = nullptr;
+    Tier tier = Tier::Tier1Jit;
+  };
+
+  struct DeferredMetaInfo {
+    std::string source_file;
+    std::string cache_key;
+    uint32_t symbol_count = 0;
+    std::optional<hotswap::ModuleMetadataExtract> inline_extract;
+  };
+
+  struct PendingDeferredMeta {
+    std::string canonical_mod_id;
+    std::string source_file;
+    std::string cache_key;
+    uint32_t symbol_count = 0;
+    std::optional<hotswap::ModuleMetadataExtract> inline_extract;
+    std::vector<DeferredBinding> bindings;
+    bool hydrating = false;
+  };
+
+  struct PreparedSwapObject {
+    std::string mod_id;
+    GenerationId new_generation = 2;
+    hotswap::ModuleMetadataExtract metadata;
+    ir::RewriteResult rewrite;
+    std::unique_ptr<llvm::MemoryBuffer> object_buffer;
+  };
+
+  struct GraphLinkContext;
+
+  struct LinkedSwapHandle {
+    std::string mod_id;
+    GenerationId new_generation = 2;
+    hotswap::ModuleMetadataExtract metadata;
+    ir::RewriteResult rewrite;
+    std::shared_ptr<GraphLinkContext> graph_ctx;
+    std::unordered_map<std::string, std::string> body_remap;
+    llvm::orc::SymbolLookupSet probe_set;
+    hotswap::GenerationResourceHandle handle = hotswap::kInvalidResourceHandle;
+  };
+
   struct GraphLinkContext {
     std::unique_ptr<llvm::MemoryBuffer> backing_buffer;
     std::string graph_name;
@@ -1032,6 +1219,8 @@ struct JITEngine::Impl {
 
     llvm::Error notifyEmitted(
         llvm::orc::MaterializationResponsibility& MR) override {
+      ScopedProfileNs prof_total(owner_->profile_enabled_,
+                                 owner_->prof_.notify_emitted_ns);
       std::shared_ptr<GraphLinkContext> ctx;
       std::vector<GraphLinkContext::PendingMetaGlobal> meta_globals;
       struct MetaFnRecord {
@@ -1080,30 +1269,59 @@ struct JITEngine::Impl {
       if (ctx) {
         // Fallback only if lazy stubs were unavailable (slot == nullptr); never bypass
         // lazy_stub before SymbolState::Ready!
-        for (const auto& mf : meta_fns) {
+        for (auto& mf : meta_fns) {
           void* cur = owner_->trampolines_->getTarget(mf.slot);
           if (cur == nullptr) {
             owner_->trampolines_->casTarget(mf.slot, nullptr, mf.target_addr);
           }
-          if (owner_->metadata_) {
-            void* live_target = owner_->trampolines_->getTarget(mf.slot);
-            if (!live_target || owner_->trampolines_->isLazyStub(live_target)) {
-              live_target = mf.target_addr;
-            }
-            owner_->metadata_->updateSymbolBinding(
-                mf.canon_name, mf.slot, mf.stub_addr, live_target, mf.tier, 1);
+          void* live_target = owner_->trampolines_->getTarget(mf.slot);
+          if (live_target && !owner_->trampolines_->isLazyStub(live_target)) {
+            mf.target_addr = live_target;
           }
         }
-        if (owner_->metadata_) {
-          for (const auto& g : meta_globals) {
-            owner_->metadata_->updateSymbolBinding(
-                g.name, kInvalidSlotId, g.addr, g.addr, g.tier, 1);
-            // For EmulatedTLS control blocks `__emutls_v.<orig>`, also bind `<orig>`
-            // so MetadataStore::collectPreservedGlobals preserves thread_locals by
-            // their source symbol name!
-            if (g.name.starts_with("__emutls_v.")) {
+
+        if (owner_->metadata_ && (!meta_fns.empty() || !meta_globals.empty())) {
+          ScopedProfileNs prof_bind(owner_->profile_enabled_,
+                                    owner_->prof_.meta_bind_ns);
+          bool stashed = false;
+          if (ctx->generation == 1 && !ctx->capture_for_swap &&
+              !ctx->is_native_elf &&
+              owner_->deferred_meta_modules_.load(std::memory_order_acquire) > 0) {
+            std::lock_guard<std::mutex> dlock(owner_->deferred_meta_mu_);
+            auto dit = owner_->deferred_meta_.find(ctx->module_id);
+            if (dit != owner_->deferred_meta_.end()) {
+              auto& bindings = dit->second.bindings;
+              bindings.reserve(bindings.size() + meta_fns.size() + meta_globals.size());
+              for (const auto& mf : meta_fns) {
+                bindings.push_back(
+                    {mf.canon_name, mf.slot, mf.stub_addr, mf.target_addr, mf.tier});
+              }
+              for (const auto& g : meta_globals) {
+                bindings.push_back(
+                    {g.name, kInvalidSlotId, g.addr, g.addr, g.tier});
+                if (g.name.starts_with("__emutls_v.")) {
+                  bindings.push_back(
+                      {g.name.substr(11), kInvalidSlotId, g.addr, g.addr, g.tier});
+                }
+              }
+              stashed = true;
+            }
+          }
+          if (!stashed) {
+            for (const auto& mf : meta_fns) {
               owner_->metadata_->updateSymbolBinding(
-                  g.name.substr(11), kInvalidSlotId, g.addr, g.addr, g.tier, 1);
+                  mf.canon_name, mf.slot, mf.stub_addr, mf.target_addr, mf.tier, 1);
+            }
+            for (const auto& g : meta_globals) {
+              owner_->metadata_->updateSymbolBinding(
+                  g.name, kInvalidSlotId, g.addr, g.addr, g.tier, 1);
+              // For EmulatedTLS control blocks `__emutls_v.<orig>`, also bind `<orig>`
+              // so MetadataStore::collectPreservedGlobals preserves thread_locals by
+              // their source symbol name!
+              if (g.name.starts_with("__emutls_v.")) {
+                owner_->metadata_->updateSymbolBinding(
+                    g.name.substr(11), kInvalidSlotId, g.addr, g.addr, g.tier, 1);
+              }
             }
           }
         }
@@ -1151,14 +1369,13 @@ struct JITEngine::Impl {
         llvm::orc::JITDylib& JD,
         llvm::orc::JITDylibLookupFlags /*JDLookupFlags*/,
         const llvm::orc::SymbolLookupSet& LookupSet) override {
+      ScopedProfileNs prof_tg(owner_->profile_enabled_, owner_->prof_.trygen_ns);
       struct PendingLazy {
         llvm::orc::SymbolStringPtr sym;
-        std::string name;
         ModuleId module_id;
       };
       struct PendingAbs {
         llvm::orc::SymbolStringPtr sym;
-        std::string name;
         void* addr;
       };
 
@@ -1175,7 +1392,7 @@ struct JITEngine::Impl {
         // 1. Built-in RuntimeShims (emutls, dlsym/RTLD_NEXT, __cxa_atexit, __dso_handle, etc.)
         if (owner_->shims_) {
           if (auto shim_addr = owner_->shims_->lookupRuntimeShim(name)) {
-            pending_abs.push_back({sym_name_ptr, std::string(name), *shim_addr});
+            pending_abs.push_back({sym_name_ptr, *shim_addr});
             continue;
           }
         }
@@ -1185,7 +1402,7 @@ struct JITEngine::Impl {
           std::string_view orig = name.substr(11);
           if (name.starts_with("__emutls_v.")) {
             if (void* ctrl = RuntimeShims::lookupSharedNativeTlsEmuControl(orig)) {
-              pending_abs.push_back({sym_name_ptr, std::string(name), ctrl});
+              pending_abs.push_back({sym_name_ptr, ctrl});
               continue;
             }
           }
@@ -1229,11 +1446,8 @@ struct JITEngine::Impl {
                   owner_->cfg_.tier_policy == TierPolicy::Tier1Only &&
                   owner_->cfg_.interpret_filter_regex.empty();
               if (allow_lazy_fn_stub) {
-                auto desc_opt = owner_->manifest_->getModule(res->module_id);
-                if (desc_opt &&
-                    desc_opt->kind != index::ManifestModuleKind::NativeElf) {
-                  pending_lazy.push_back(
-                      {sym_name_ptr, std::string(name), res->module_id});
+                if (!owner_->isModuleNativeElf(res->module_id)) {
+                  pending_lazy.push_back({sym_name_ptr, res->module_id});
                   continue;
                 }
               }
@@ -1285,7 +1499,7 @@ struct JITEngine::Impl {
         //    NEVER host libLLVM-23.so!)
         if (owner_->shims_) {
           if (void* ext_addr = owner_->shims_->externalLibs().resolveSymbol(name)) {
-            pending_abs.push_back({sym_name_ptr, std::string(name), ext_addr});
+            pending_abs.push_back({sym_name_ptr, ext_addr});
             continue;
           }
         }
@@ -1323,10 +1537,10 @@ struct JITEngine::Impl {
           auto start_sym = owner_->es_->intern(start_str);
           auto stop_sym = owner_->es_->intern(stop_str);
           if (lookupSetHas(start_sym)) {
-            pending_abs.push_back({start_sym, std::move(start_str), bounds->first});
+            pending_abs.push_back({start_sym, bounds->first});
           }
           if (lookupSetHas(stop_sym)) {
-            pending_abs.push_back({stop_sym, std::move(stop_str), bounds->second});
+            pending_abs.push_back({stop_sym, bounds->second});
           }
         }
       }
@@ -1336,28 +1550,30 @@ struct JITEngine::Impl {
       // so concurrent addPreparedLinkGraph() / tryToGenerate() calls can never collide!
       if (!pending_lazy.empty() || !pending_abs.empty()) {
         llvm::orc::SymbolMap abs_syms;
-        std::vector<std::string> newly_claimed;
-        std::vector<std::string> newly_lazy;
+        std::vector<llvm::orc::SymbolStringPtr> newly_claimed;
+        std::vector<llvm::orc::SymbolStringPtr> newly_lazy;
 
         std::lock_guard<std::mutex> lock(owner_->sym_claim_mu_);
         for (const auto& pl : pending_lazy) {
-          if (owner_->claimed_symbols_.count(pl.name)) continue;
-          void* stub_addr =
-              owner_->createOrGetLazyFunctionStubLocked(pl.name, pl.module_id);
+          llvm::StringRef sref(*pl.sym);
+          if (owner_->claimed_symbols_.count(sref)) continue;
+          void* stub_addr = owner_->createOrGetLazyFunctionStubLocked(
+              std::string_view(sref.data(), sref.size()), pl.module_id);
           if (!stub_addr) continue;
-          owner_->claimed_symbols_.insert(pl.name);
-          owner_->lazy_stubbed_canonicals_.insert(pl.name);
-          newly_claimed.push_back(pl.name);
-          newly_lazy.push_back(pl.name);
+          owner_->claimed_symbols_.insert(sref);
+          owner_->lazy_stubbed_canonicals_.insert(sref);
+          newly_claimed.push_back(pl.sym);
+          newly_lazy.push_back(pl.sym);
           abs_syms[pl.sym] = llvm::orc::ExecutorSymbolDef(
               llvm::orc::ExecutorAddr::fromPtr(stub_addr),
               llvm::JITSymbolFlags::Exported);
         }
 
         for (const auto& pa : pending_abs) {
-          if (owner_->claimed_symbols_.count(pa.name)) continue;
-          owner_->claimed_symbols_.insert(pa.name);
-          newly_claimed.push_back(pa.name);
+          llvm::StringRef sref(*pa.sym);
+          if (owner_->claimed_symbols_.count(sref)) continue;
+          owner_->claimed_symbols_.insert(sref);
+          newly_claimed.push_back(pa.sym);
           abs_syms[pa.sym] = llvm::orc::ExecutorSymbolDef(
               llvm::orc::ExecutorAddr::fromPtr(pa.addr),
               llvm::JITSymbolFlags::Exported);
@@ -1367,10 +1583,10 @@ struct JITEngine::Impl {
           if (auto err = JD.define(
                   llvm::orc::absoluteSymbols(std::move(abs_syms)))) {
             for (const auto& s : newly_claimed) {
-              owner_->claimed_symbols_.erase(s);
+              owner_->claimed_symbols_.erase(*s);
             }
             for (const auto& s : newly_lazy) {
-              owner_->lazy_stubbed_canonicals_.erase(s);
+              owner_->lazy_stubbed_canonicals_.erase(*s);
             }
             return err;
           }
@@ -1401,9 +1617,31 @@ struct JITEngine::Impl {
     return it != mod_states_.end() && it->second.state == ModLoadState::Loaded;
   }
 
+  bool isModuleNativeElf(ModuleId mid) const {
+    if (mod_kind_cache_ && mid < mod_kind_cache_size_) {
+      uint8_t v = mod_kind_cache_[mid].load(std::memory_order_relaxed);
+      if (v != 0) return v == 2;
+      if (manifest_ && manifest_->isOpen()) {
+        auto desc_opt = manifest_->getModule(mid);
+        if (desc_opt) {
+          uint8_t kind =
+              (desc_opt->kind == index::ManifestModuleKind::NativeElf) ? 2 : 1;
+          mod_kind_cache_[mid].store(kind, std::memory_order_relaxed);
+          return kind == 2;
+        }
+      }
+      return true;
+    }
+    if (manifest_ && manifest_->isOpen()) {
+      auto desc_opt = manifest_->getModule(mid);
+      return !desc_opt || desc_opt->kind == index::ManifestModuleKind::NativeElf;
+    }
+    return true;
+  }
+
   bool isSymbolClaimed(std::string_view name) const {
     std::lock_guard<std::mutex> lock(sym_claim_mu_);
-    return claimed_symbols_.count(std::string(name)) > 0;
+    return claimed_symbols_.count(llvm::StringRef(name.data(), name.size())) > 0;
   }
 
   llvm::Expected<llvm::orc::ExecutorSymbolDef> lookupAll(
@@ -1431,16 +1669,281 @@ struct JITEngine::Impl {
     return std::move(*buf_or_ec);
   }
 
-  // Fast synchronous warm-cache check using manifest content_sha256_hex (zero thread churn!).
-  std::optional<CompiledBitcodeObject> tryLoadCachedBitcodeFast(
-      const index::ModuleDescriptor& desc) {
-    if (!cache_ || !cache_->isEnabled()) return std::nullopt;
-    const std::string& bc_sha = desc.content_sha256_hex;
-    if (bc_sha.empty() || bc_sha.find_first_not_of('0') == std::string::npos) {
+  void dumpProfile(const char* tag) const {
+    if (!profile_enabled_) return;
+    auto ms = [](const std::atomic<uint64_t>& v) {
+      return static_cast<double>(v.load(std::memory_order_relaxed)) / 1e6;
+    };
+    std::fprintf(
+        stderr,
+        "[llvmvm:prof pid=%d %s] bc=%llu nat=%llu hit=%llu miss=%llu stale=%llu "
+        "def_mod=%zu hyd=%llu | stat=%.1fms lookup=%.1fms cold=%.1fms norm=%.1fms "
+        "lg=%.1fms mreg=%.1fms cwait=%.1fms cwork=%.1fms add=%.1fms lazy=%.1fms "
+        "orc=%.1fms trygen=%.1fms emit=%.1fms mbind=%.1fms hyd=%.1fms swap=%.1fms\n",
+        static_cast<int>(::getpid()), tag,
+        static_cast<unsigned long long>(bitcode_modules_loaded_.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(native_elf_modules_loaded_.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(cache_hits_.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(cache_misses_.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(prof_.stale_rehash_count.load(std::memory_order_relaxed)),
+        deferred_meta_modules_.load(std::memory_order_relaxed),
+        static_cast<unsigned long long>(prof_.hydrate_count.load(std::memory_order_relaxed)),
+        ms(prof_.cache_stat_ns), ms(prof_.cache_lookup_ns), ms(prof_.compile_cold_ns),
+        ms(prof_.normalize_ns), ms(prof_.linkgraph_ns), ms(prof_.meta_reg_ns),
+        ms(prof_.claim_wait_ns), ms(prof_.claim_work_ns), ms(prof_.obj_add_ns),
+        ms(prof_.resolve_lazy_ns), ms(prof_.lookup_orc_ns), ms(prof_.trygen_ns),
+        ms(prof_.notify_emitted_ns),
+        ms(prof_.meta_bind_ns), ms(prof_.hydrate_ns), ms(prof_.swap_total_ns));
+  }
+
+  void maybeDumpProfile(uint64_t loaded_bc) const {
+    if (!profile_enabled_) return;
+    if (loaded_bc == 1000 || loaded_bc == 2000 || loaded_bc == 5000 ||
+        loaded_bc == 10000 || loaded_bc == 15000 || loaded_bc == 20000) {
+      dumpProfile("milestone");
+    }
+  }
+
+  void notifyDeferredCounts() {
+    std::lock_guard<std::mutex> cblock(deferred_cb_mu_);
+    if (deferred_count_cb_) {
+      deferred_count_cb_(deferred_meta_modules_.load(std::memory_order_acquire),
+                         deferred_meta_symbols_.load(std::memory_order_acquire));
+    }
+  }
+
+  void replayAndFinishHydration(const std::string& mod_id,
+                                std::optional<hotswap::ModuleMetadataExtract> ext_opt) {
+    if (metadata_ && ext_opt) {
+      metadata_->registerModule(*ext_opt);
+    }
+    // Drain and replay any bindings stashed before or during deserialization/registration
+    // while keeping the entry marked `hydrating = true`, guaranteeing registerModule()
+    // strictly happens-before every updateSymbolBinding() call!
+    while (true) {
+      std::vector<DeferredBinding> batch;
+      bool done = false;
+      {
+        std::lock_guard<std::mutex> lock(deferred_meta_mu_);
+        auto it = deferred_meta_.find(mod_id);
+        if (it == deferred_meta_.end()) return;
+        if (!it->second.bindings.empty()) {
+          batch = std::move(it->second.bindings);
+          it->second.bindings.clear();
+        } else {
+          const uint32_t sym_count = it->second.symbol_count;
+          deferred_meta_.erase(it);
+          deferred_meta_modules_.fetch_sub(1, std::memory_order_acq_rel);
+          deferred_meta_symbols_.fetch_sub(sym_count, std::memory_order_acq_rel);
+          deferred_meta_cv_.notify_all();
+          done = true;
+        }
+      }
+      if (done) {
+        prof_.hydrate_count.fetch_add(1, std::memory_order_relaxed);
+        notifyDeferredCounts();
+        return;
+      }
+      if (metadata_) {
+        for (const auto& b : batch) {
+          metadata_->updateSymbolBinding(
+              b.name, b.slot, b.stub_addr, b.target_addr, b.tier, 1);
+        }
+      }
+    }
+  }
+
+  void hydrateMatchedKeys(const std::vector<std::string>& candidate_keys) {
+    if (candidate_keys.empty() || !metadata_) return;
+    ScopedProfileNs prof_hyd(profile_enabled_, prof_.hydrate_ns);
+
+    struct HydrationJob {
+      std::string mod_id;
+      std::string cache_key;
+      std::optional<hotswap::ModuleMetadataExtract> extract;
+    };
+
+    while (true) {
+      std::vector<HydrationJob> jobs;
+      bool saw_in_progress = false;
+      {
+        std::unique_lock<std::mutex> lock(deferred_meta_mu_);
+        for (const auto& key : candidate_keys) {
+          auto it = deferred_meta_.find(key);
+          if (it == deferred_meta_.end()) continue;
+          if (it->second.hydrating) {
+            saw_in_progress = true;
+            continue;
+          }
+          it->second.hydrating = true;
+          HydrationJob job;
+          job.mod_id = key;
+          job.cache_key = it->second.cache_key;
+          if (it->second.inline_extract) {
+            job.extract = std::move(it->second.inline_extract);
+            it->second.inline_extract.reset();
+          }
+          jobs.push_back(std::move(job));
+        }
+        if (jobs.empty()) {
+          if (!saw_in_progress) return;
+          deferred_meta_cv_.wait(lock);
+          continue;
+        }
+      }
+
+      // Deserialize `.meta` sidecars in parallel when hydrating a batch (respecting
+      // single-threaded mode for Zygote safety, and joining all threads before returning).
+      std::vector<size_t> disk_indices;
+      for (size_t i = 0; i < jobs.size(); ++i) {
+        if (!jobs[i].extract && !jobs[i].cache_key.empty() && cache_) {
+          disk_indices.push_back(i);
+        }
+      }
+      if (!disk_indices.empty()) {
+        uint32_t num_threads = cfg_.compile_threads;
+        if (num_threads == 0) {
+          unsigned hw = std::thread::hardware_concurrency();
+          num_threads = std::min<uint32_t>(16, hw ? hw : 4);
+        }
+        num_threads = std::min<uint32_t>(
+            num_threads, static_cast<uint32_t>(disk_indices.size()));
+        if (num_threads > 1 && disk_indices.size() >= 4) {
+          std::atomic<size_t> next{0};
+          std::vector<std::thread> threads;
+          threads.reserve(num_threads);
+          for (uint32_t t = 0; t < num_threads; ++t) {
+            threads.emplace_back([&]() {
+              while (true) {
+                size_t k = next.fetch_add(1, std::memory_order_relaxed);
+                if (k >= disk_indices.size()) break;
+                auto& job = jobs[disk_indices[k]];
+                job.extract = cache_->lookupMetadataOnly(job.cache_key);
+              }
+            });
+          }
+          for (auto& th : threads) th.join();
+        } else {
+          for (size_t idx : disk_indices) {
+            jobs[idx].extract = cache_->lookupMetadataOnly(jobs[idx].cache_key);
+          }
+        }
+      }
+
+      for (auto& job : jobs) {
+        replayAndFinishHydration(job.mod_id, std::move(job.extract));
+      }
+      if (!saw_in_progress) return;
+    }
+  }
+
+  void hydrateAllMetadata() {
+    if (deferred_meta_modules_.load(std::memory_order_acquire) == 0 || !metadata_) {
+      return;
+    }
+    while (true) {
+      std::vector<std::string> all_keys;
+      {
+        std::lock_guard<std::mutex> lock(deferred_meta_mu_);
+        if (deferred_meta_.empty()) return;
+        all_keys.reserve(deferred_meta_.size());
+        for (const auto& [k, _] : deferred_meta_) {
+          all_keys.push_back(k);
+        }
+      }
+      hydrateMatchedKeys(all_keys);
+    }
+  }
+
+  void hydrateModuleMetadata(std::string_view module_or_source) {
+    if (deferred_meta_modules_.load(std::memory_order_acquire) == 0 || !metadata_) {
+      return;
+    }
+    if (module_or_source.empty()) {
+      hydrateAllMetadata();
+      return;
+    }
+
+    std::string manifest_sym_mod_id;
+    if (manifest_ && manifest_->isOpen()) {
+      if (auto sres = manifest_->lookupSymbol(module_or_source)) {
+        if (auto desc = manifest_->getModule(sres->module_id)) {
+          manifest_sym_mod_id = desc->canonical_id;
+        }
+      }
+    }
+
+    const std::string_view hint_norm = stripLeadingDotSlashes(module_or_source);
+    const bool hint_has_hash = (module_or_source.find('#') != std::string_view::npos);
+    std::vector<std::string> matched;
+    {
+      std::lock_guard<std::mutex> lock(deferred_meta_mu_);
+      if (deferred_meta_.empty()) return;
+      // O(1) fast path when caller supplies an exact canonical module ID.
+      std::string exact_key(module_or_source);
+      if (deferred_meta_.count(exact_key)) {
+        matched.push_back(std::move(exact_key));
+      }
+      if (!manifest_sym_mod_id.empty() && manifest_sym_mod_id != module_or_source &&
+          deferred_meta_.count(manifest_sym_mod_id)) {
+        matched.push_back(manifest_sym_mod_id);
+      }
+      if (matched.empty()) {
+        for (const auto& [k, entry] : deferred_meta_) {
+          if (matchesDeferredHint(k, entry.source_file, module_or_source, hint_norm,
+                                  hint_has_hash, manifest_sym_mod_id)) {
+            matched.push_back(k);
+          }
+        }
+      }
+    }
+    if (!matched.empty()) {
+      hydrateMatchedKeys(matched);
+    }
+  }
+
+  // Checks that the on-disk `.o` / `.a` / thin-archive member predates the manifest
+  // (using `<` so even modifications within the same coarse filesystem timer tick force
+  // a fresh read & SHA-256 verification instead of serving a stale cached `.o`).
+  bool isManifestShaFresh(const index::ModuleDescriptor& desc) const {
+    if (manifest_mtime_ns_ <= 0) return true;
+    ScopedProfileNs prof_stat(profile_enabled_, prof_.cache_stat_ns);
+    std::string target_path = resolveModulePath(desc);
+    if ((desc.flags & index::kModFlagIsArchiveMember) &&
+        (desc.flags & index::kModFlagIsThinArchive)) {
+      std::filesystem::path mp(desc.member_name);
+      if (!mp.is_absolute()) {
+        mp = std::filesystem::path(target_path).parent_path() / mp;
+      }
+      target_path = mp.string();
+    }
+    const int64_t file_mtime_ns = getFileMtimeNs(target_path);
+    if (file_mtime_ns < 0) return true;
+    if (file_mtime_ns < manifest_mtime_ns_) return true;
+    prof_.stale_rehash_count.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+
+  std::optional<CompiledBitcodeObject> tryLookupCache(
+      const std::string& cache_key) {
+    if (!cache_ || !cache_->isEnabled() || cache_key.empty()) return std::nullopt;
+    ScopedProfileNs prof_lookup(profile_enabled_, prof_.cache_lookup_ns);
+    if (lazy_meta_enabled_) {
+      if (auto hit = cache_->lookupFast(cache_key)) {
+        cache_hits_.fetch_add(1, std::memory_order_relaxed);
+        CompiledBitcodeObject out;
+        out.object_buffer = std::move(hit->object_buffer);
+        out.rewrite.trampoline_bindings = std::move(hit->trampoline_bindings);
+        out.rewrite.ctors = std::move(hit->ctors);
+        out.from_cache = true;
+        out.metadata_deferred = true;
+        out.cache_key = cache_key;
+        out.source_file = std::move(hit->source_file);
+        out.symbol_count = hit->symbol_count;
+        return out;
+      }
       return std::nullopt;
     }
-    std::string cache_key = ObjectCache::computeKey(
-        bc_sha, desc.sub_module_index, target_cpu_, cfg_.codegen_opt_level);
     if (auto hit = cache_->lookup(cache_key)) {
       cache_hits_.fetch_add(1, std::memory_order_relaxed);
       CompiledBitcodeObject out;
@@ -1454,26 +1957,34 @@ struct JITEngine::Impl {
     return std::nullopt;
   }
 
+  // Fast synchronous warm-cache check using manifest content_sha256_hex (zero thread churn!).
+  std::optional<CompiledBitcodeObject> tryLoadCachedBitcodeFast(
+      const index::ModuleDescriptor& desc) {
+    if (!cache_ || !cache_->isEnabled()) return std::nullopt;
+    const std::string& bc_sha = desc.content_sha256_hex;
+    if (bc_sha.empty() || bc_sha.find_first_not_of('0') == std::string::npos) {
+      return std::nullopt;
+    }
+    if (!isManifestShaFresh(desc)) return std::nullopt;
+    std::string cache_key = ObjectCache::computeKey(
+        bc_sha, desc.sub_module_index, target_cpu_, cfg_.codegen_opt_level);
+    return tryLookupCache(cache_key);
+  }
+
   // Thread-safe compilation of a single bitcode ModuleDescriptor (checks ObjectCache first,
   // compiles with private LLVMContext + TargetMachine on miss, stores into ObjectCache).
   Result<CompiledBitcodeObject> compileOrLoadCachedBitcode(
       const index::ModuleDescriptor& desc) {
-    // 1. Fast warm-cache path if manifest recorded content_sha256_hex.
+    // 1. Fast warm-cache path if manifest recorded a fresh content_sha256_hex.
     std::string bc_sha = desc.content_sha256_hex;
     std::string cache_key;
     if (cache_ && cache_->isEnabled() && !bc_sha.empty() &&
-        bc_sha.find_first_not_of('0') != std::string::npos) {
+        bc_sha.find_first_not_of('0') != std::string::npos &&
+        isManifestShaFresh(desc)) {
       cache_key = ObjectCache::computeKey(
           bc_sha, desc.sub_module_index, target_cpu_, cfg_.codegen_opt_level);
-      if (auto hit = cache_->lookup(cache_key)) {
-        cache_hits_.fetch_add(1, std::memory_order_relaxed);
-        CompiledBitcodeObject out;
-        out.object_buffer = std::move(hit->object_buffer);
-        out.metadata = std::move(hit->metadata);
-        out.rewrite.trampoline_bindings = out.metadata.trampoline_bindings;
-        out.rewrite.ctors = out.metadata.ctors;
-        out.from_cache = true;
-        return out;
+      if (auto hit = tryLookupCache(cache_key)) {
+        return std::move(*hit);
       }
     }
 
@@ -1482,7 +1993,7 @@ struct JITEngine::Impl {
     if (!raw_res.ok()) return raw_res.error();
     auto raw_buf = std::move(raw_res.value());
 
-    // Compute real SHA256 if manifest didn't have one (or had placeholder zeros).
+    // Compute real SHA256 if manifest didn't have one, had placeholder zeros, or was stale.
     if (cache_key.empty()) {
       auto digest = llvm::SHA256::hash(llvm::ArrayRef<uint8_t>(
           reinterpret_cast<const uint8_t*>(raw_buf->getBufferStart()),
@@ -1491,20 +2002,14 @@ struct JITEngine::Impl {
       if (cache_ && cache_->isEnabled()) {
         cache_key = ObjectCache::computeKey(
             bc_sha, desc.sub_module_index, target_cpu_, cfg_.codegen_opt_level);
-        if (auto hit = cache_->lookup(cache_key)) {
-          cache_hits_.fetch_add(1, std::memory_order_relaxed);
-          CompiledBitcodeObject out;
-          out.object_buffer = std::move(hit->object_buffer);
-          out.metadata = std::move(hit->metadata);
-          out.rewrite.trampoline_bindings = out.metadata.trampoline_bindings;
-          out.rewrite.ctors = out.metadata.ctors;
-          out.from_cache = true;
-          return out;
+        if (auto hit = tryLookupCache(cache_key)) {
+          return std::move(*hit);
         }
       }
     }
 
     cache_misses_.fetch_add(1, std::memory_order_relaxed);
+    ScopedProfileNs prof_cold(profile_enabled_, prof_.compile_cold_ns);
 
     // 3. Parse bitcode into a private LLVMContext.
     llvm::LLVMContext ctx;
@@ -1531,31 +2036,44 @@ struct JITEngine::Impl {
     meta.trampoline_bindings = rewrite_res.value().trampoline_bindings;
     meta.ctors = rewrite_res.value().ctors;
 
-    // 6. Emit address-independent PIC ELF .o using private TargetMachine.
+    // 6. Emit address-independent PIC ELF .o using private TargetMachine, then normalize
+    //    before caching so subsequent warm loads are already normalized.
     auto obj_res = emitObjectFromModule(M, target_triple_, target_cpu_,
                                         cfg_.codegen_opt_level,
                                         /*use_emulated_tls=*/true);
     if (!obj_res.ok()) return obj_res.error();
 
+    auto norm_res = ir::BitcodeLoader::normalizeElfBuffer(std::move(obj_res.value()));
+    if (!norm_res.ok()) return norm_res.error();
+    auto norm_buf = std::move(norm_res.value());
+
     // 7. Store into persistent lock-free ObjectCache (.meta + .o).
+    bool stored_in_cache = false;
     if (cache_ && cache_->isEnabled() && !cache_key.empty()) {
-      (void)cache_->store(cache_key, obj_res.value()->getBufferStart(),
-                          obj_res.value()->getBufferSize(), meta);
+      auto serr = cache_->store(cache_key, norm_buf->getBufferStart(),
+                                norm_buf->getBufferSize(), meta);
+      stored_in_cache = !serr;
     }
 
     CompiledBitcodeObject out;
-    out.object_buffer = std::move(obj_res.value());
-    out.metadata = std::move(meta);
+    out.object_buffer = std::move(norm_buf);
     out.rewrite = std::move(rewrite_res.value());
     out.from_cache = false;
+    out.already_normalized = true;
+    if (lazy_meta_enabled_ && stored_in_cache) {
+      out.metadata_deferred = true;
+      out.cache_key = std::move(cache_key);
+      out.source_file = std::move(meta.provenance.source_file);
+      out.symbol_count = static_cast<uint32_t>(meta.symbols.size());
+    } else {
+      out.metadata = std::move(meta);
+    }
     return out;
   }
 
   // Deduplicates weak/losing symbols in a LinkGraph against manifest & already-defined symbols,
   // injects canonical TrampolineTable absolute symbols so looking up `Canon` triggers emission
   // of `G` and auto-wires `Canon$llvmvm_v1` in PostFixupPasses, and submits to ObjectLinkingLayer.
-  // Normalize ELF object (unifies duplicate SHF_ALLOC section permissions like Chromium's
-  // `protected_memory` R-- vs RW-, and converts SHT_CREL -> SHT_RELA if present).
   Error addPreparedLinkGraph(
       ModuleId module_id,
       const std::string& canonical_mod_id,
@@ -1563,44 +2081,77 @@ struct JITEngine::Impl {
       bool is_native_elf,
       const std::vector<std::pair<std::string, std::string>>& trampoline_bindings,
       const hotswap::ModuleMetadataExtract* metadata_opt,
-      llvm::orc::ResourceTrackerSP rt) {
-    auto norm_res =
-        ir::BitcodeLoader::normalizeNativeElfObject(obj_buf->getMemBufferRef());
-    if (!norm_res.ok()) return norm_res.error();
-    obj_buf = std::move(norm_res.value());
+      llvm::orc::ResourceTrackerSP rt,
+      bool already_normalized = false,
+      DeferredMetaInfo* deferred_opt = nullptr) {
+    if (!already_normalized) {
+      ScopedProfileNs prof_norm(profile_enabled_, prof_.normalize_ns);
+      auto norm_res = ir::BitcodeLoader::normalizeElfBuffer(std::move(obj_buf));
+      if (!norm_res.ok()) return norm_res.error();
+      obj_buf = std::move(norm_res.value());
+    }
 
     // Parse LinkGraph from ELF .o buffer.
     const std::string graph_name =
         canonical_mod_id + "#g1#" +
         std::to_string(graph_seq_.fetch_add(1, std::memory_order_relaxed));
     auto buf_ref = llvm::MemoryBufferRef(obj_buf->getBuffer(), graph_name);
-    auto graph_or_err = llvm::jitlink::createLinkGraphFromObject(
-        buf_ref, es_->getSymbolStringPool());
-    if (!graph_or_err) {
-      return Error::make(ErrorCode::LinkError,
-                         "createLinkGraphFromObject failed for '" +
-                             canonical_mod_id + "': " +
-                             llvmErrToString(graph_or_err.takeError()));
+    std::unique_ptr<llvm::jitlink::LinkGraph> G;
+    {
+      ScopedProfileNs prof_lg(profile_enabled_, prof_.linkgraph_ns);
+      auto graph_or_err = llvm::jitlink::createLinkGraphFromObject(
+          buf_ref, es_->getSymbolStringPool());
+      if (!graph_or_err) {
+        return Error::make(ErrorCode::LinkError,
+                           "createLinkGraphFromObject failed for '" +
+                               canonical_mod_id + "': " +
+                               llvmErrToString(graph_or_err.takeError()));
+      }
+      G = std::move(*graph_or_err);
     }
-    std::unique_ptr<llvm::jitlink::LinkGraph> G = std::move(*graph_or_err);
 
     // Map body_name -> list of canonical names (multiple when C++ C1/D1 or C aliases
-    // share the same versioned body!).
-    std::unordered_map<std::string, std::vector<std::string>> body_to_canons;
+    // share the same versioned body!). Uses StringRef views into `trampoline_bindings`
+    // and SmallVector<..., 1> to avoid per-symbol heap allocations.
+    llvm::DenseMap<llvm::StringRef, llvm::SmallVector<llvm::StringRef, 1>> body_to_canons;
+    body_to_canons.reserve(trampoline_bindings.size() + 8);
     for (const auto& [canon, body] : trampoline_bindings) {
+      if (body.empty()) continue;
       body_to_canons[body].push_back(canon);
     }
 
-    // Index existing external symbols in G by name for O(1) lookup.
-    std::unordered_map<std::string_view, llvm::jitlink::Symbol*> ext_by_name;
+    // Index existing external symbols in G by StringRef for O(1) flat lookup.
+    llvm::DenseMap<llvm::StringRef, llvm::jitlink::Symbol*> ext_by_name;
+    ext_by_name.reserve(64);
     for (auto* Sym : G->external_symbols()) {
       if (Sym->hasName() && !(*Sym->getName()).empty()) {
         ext_by_name[*Sym->getName()] = Sym;
       }
     }
 
-    // Register module metadata in MetadataStore before acquiring sym_claim_mu_.
-    if (metadata_ && metadata_opt) {
+    // Register (or defer) module metadata before acquiring sym_claim_mu_.
+    if (metadata_ && deferred_opt) {
+      bool counts_changed = false;
+      {
+        std::lock_guard<std::mutex> dlock(deferred_meta_mu_);
+        auto it = deferred_meta_.find(canonical_mod_id);
+        if (it == deferred_meta_.end()) {
+          PendingDeferredMeta pending;
+          pending.canonical_mod_id = canonical_mod_id;
+          pending.source_file = std::move(deferred_opt->source_file);
+          pending.cache_key = std::move(deferred_opt->cache_key);
+          pending.symbol_count = deferred_opt->symbol_count;
+          pending.inline_extract = std::move(deferred_opt->inline_extract);
+          deferred_meta_modules_.fetch_add(1, std::memory_order_acq_rel);
+          deferred_meta_symbols_.fetch_add(pending.symbol_count,
+                                           std::memory_order_acq_rel);
+          deferred_meta_.emplace(canonical_mod_id, std::move(pending));
+          counts_changed = true;
+        }
+      }
+      if (counts_changed) notifyDeferredCounts();
+    } else if (metadata_ && metadata_opt) {
+      ScopedProfileNs prof_mreg(profile_enabled_, prof_.meta_reg_ns);
       metadata_->registerModule(*metadata_opt);
     }
 
@@ -1684,9 +2235,17 @@ struct JITEngine::Impl {
     // ManifestDefGenerator::tryToGenerate() and addPreparedLinkGraph() calls can NEVER
     // race with DuplicateDefinition!
     {
+      SteadyClock::time_point wait_t0{};
+      if (profile_enabled_) wait_t0 = SteadyClock::now();
       std::lock_guard<std::mutex> lock(sym_claim_mu_);
-      std::unordered_set<std::string> won_bodies;
-      std::vector<std::string> newly_claimed;
+      if (profile_enabled_) {
+        prof_.claim_wait_ns.fetch_add(elapsedNs(wait_t0), std::memory_order_relaxed);
+      }
+      ScopedProfileNs prof_cwork(profile_enabled_, prof_.claim_work_ns);
+      llvm::DenseSet<llvm::StringRef> won_bodies;
+      won_bodies.reserve(trampoline_bindings.size() + 8);
+      std::vector<llvm::orc::SymbolStringPtr> newly_claimed;
+      newly_claimed.reserve(defined_snapshot.size() + trampoline_bindings.size());
 
       // 1. Deduplicate defined symbols (handling COMDAT / linkonce_odr / weak collisions)
       //    and promote Scope::Hidden -> Scope::Default on all winning cross-TU symbols
@@ -1696,7 +2255,8 @@ struct JITEngine::Impl {
             Sym->getScope() == llvm::jitlink::Scope::Local) {
           continue;
         }
-        std::string sname((*Sym->getName()).data(), (*Sym->getName()).size());
+        const llvm::orc::SymbolStringPtr& sptr = Sym->getName();
+        const llvm::StringRef sname(*sptr);
 
         // Check if this is a versioned function body (`<canon>$llvmvm_v1`).
         auto b_it = body_to_canons.find(sname);
@@ -1708,8 +2268,9 @@ struct JITEngine::Impl {
               Sym->getLinkage() == llvm::jitlink::Linkage::Weak) {
             bool owns_any = false;
             bool found_any = false;
-            for (const auto& canon : canons) {
-              if (auto mres = manifest_->lookupSymbol(canon)) {
+            for (const llvm::StringRef canon : canons) {
+              if (auto mres = manifest_->lookupSymbol(
+                      std::string_view(canon.data(), canon.size()))) {
                 found_any = true;
                 if (mres->module_id == module_id) {
                   owns_any = true;
@@ -1722,7 +2283,7 @@ struct JITEngine::Impl {
           // Check if the primary canonical (or all canonicals) was already claimed
           // without a lazy stub (e.g. a RuntimeShim like malloc/localtime or an earlier winner).
           bool all_canons_nonlazy_claimed = !canons.empty();
-          for (const auto& canon : canons) {
+          for (const llvm::StringRef canon : canons) {
             const bool has_lazy_stub = lazy_stubbed_canonicals_.count(canon) > 0;
             if (has_lazy_stub || !claimed_symbols_.count(canon)) {
               all_canons_nonlazy_claimed = false;
@@ -1736,7 +2297,7 @@ struct JITEngine::Impl {
             continue;
           }
           claimed_symbols_.insert(sname);
-          newly_claimed.push_back(sname);
+          newly_claimed.push_back(sptr);
           won_bodies.insert(sname);
           if (Sym->getScope() == llvm::jitlink::Scope::Hidden) {
             Sym->setScope(llvm::jitlink::Scope::Default);
@@ -1758,16 +2319,18 @@ struct JITEngine::Impl {
         // HotswapRewritePass): rename the defined symbol to `foo$llvmvm_v1` so it never
         // collides with guest_jd_'s `foo -> StubAddr`, and upgrade the lazy slot in PostFixup!
         if (lazy_stubbed_canonicals_.count(sname)) {
-          std::string body = makeVersionedBodyName(sname, 1);
+          std::string orig_name(sname.data(), sname.size());
+          std::string body = makeVersionedBodyName(orig_name, 1);
           if (!claimed_symbols_.count(body)) {
-            Sym->setName(G->intern(body));
+            auto bptr = G->intern(body);
+            Sym->setName(bptr);
             Sym->setScope(llvm::jitlink::Scope::Default);
             Sym->setLive(true);
             claimed_symbols_.insert(body);
-            newly_claimed.push_back(body);
-            won_bodies.insert(body);
-            canon_to_body_sym_[sname] = body;
-            active_bindings.emplace_back(sname, body);
+            newly_claimed.push_back(bptr);
+            won_bodies.insert(*bptr);
+            canon_to_body_sym_[orig_name] = body;
+            active_bindings.emplace_back(std::move(orig_name), std::move(body));
             continue;
           }
           Sym->setScope(llvm::jitlink::Scope::Local);
@@ -1778,7 +2341,7 @@ struct JITEngine::Impl {
         bool loses_to_manifest = false;
         if (manifest_ && manifest_->isOpen() && module_id != kInvalidModuleId &&
             Sym->getLinkage() == llvm::jitlink::Linkage::Weak) {
-          std::string_view mquery = sname;
+          std::string_view mquery(sname.data(), sname.size());
           if (mquery.starts_with("__emutls_v.") || mquery.starts_with("__emutls_t.")) {
             mquery = mquery.substr(11);
           }
@@ -1790,14 +2353,14 @@ struct JITEngine::Impl {
           // Redirect all references inside G to the already-winning external symbol!
           if (!ext_by_name.count(sname)) {
             G->makeExternal(*Sym);
-            ext_by_name[*Sym->getName()] = Sym;
+            ext_by_name[sname] = Sym;
           } else {
             Sym->setScope(llvm::jitlink::Scope::Local);
           }
           continue;
         }
         claimed_symbols_.insert(sname);
-        newly_claimed.push_back(sname);
+        newly_claimed.push_back(sptr);
         if (Sym->getScope() == llvm::jitlink::Scope::Hidden) {
           Sym->setScope(llvm::jitlink::Scope::Default);
         }
@@ -1805,11 +2368,12 @@ struct JITEngine::Impl {
 
       // 2. Bind canonical trampoline stubs ONLY for bodies THIS graph won!
       for (const auto& [canon, body] : trampoline_bindings) {
+        if (body.empty() || canon.empty()) continue;
         if (!won_bodies.count(body)) {
           // Cross-TU alias support (e.g. TU 1 won C2$llvmvm_v1, TU 2 defines alias C1 -> C2):
           // record canon -> body so any lazy stub for C1 resolves to TU 1's winning body!
           if (claimed_symbols_.count(body)) {
-            canon_to_body_sym_.emplace(canon, body);
+            canon_to_body_sym_.try_emplace(canon, body);
           }
           continue;
         }
@@ -1846,13 +2410,14 @@ struct JITEngine::Impl {
         if (!stub_addr) {
           auto slot_res = trampolines_->getOrCreateSlot(canon, nullptr);
           if (!slot_res.ok()) {
-            for (const auto& s : newly_claimed) claimed_symbols_.erase(s);
+            for (const auto& s : newly_claimed) claimed_symbols_.erase(*s);
             return slot_res.error();
           }
           stub_addr = trampolines_->getStubAddr(slot_res.value());
         }
-        claimed_symbols_.insert(canon);
-        newly_claimed.push_back(canon);
+        auto cptr = G->intern(canon);
+        claimed_symbols_.insert(*cptr);
+        newly_claimed.push_back(cptr);
         active_bindings.emplace_back(canon, body);
 
         auto eit = ext_by_name.find(canon);
@@ -1866,7 +2431,7 @@ struct JITEngine::Impl {
           sym->setLive(true);
           ext_by_name.erase(eit);
         } else {
-          G->addAbsoluteSymbol(G->intern(canon),
+          G->addAbsoluteSymbol(cptr,
                                llvm::orc::ExecutorAddr::fromPtr(stub_addr), 0,
                                llvm::jitlink::Linkage::Strong,
                                llvm::jitlink::Scope::Default, /*IsLive=*/true);
@@ -1887,16 +2452,21 @@ struct JITEngine::Impl {
         pending_graph_ctxs_[graph_name] = ctx;
       }
 
-      if (auto err = obj_layer_->add(std::move(rt), std::move(G))) {
+      llvm::Error add_res = llvm::Error::success();
+      {
+        ScopedProfileNs prof_add(profile_enabled_, prof_.obj_add_ns);
+        add_res = obj_layer_->add(std::move(rt), std::move(G));
+      }
+      if (add_res) {
         {
           std::lock_guard<std::mutex> plock(plugin_mu_);
           pending_graph_ctxs_.erase(graph_name);
         }
-        for (const auto& s : newly_claimed) claimed_symbols_.erase(s);
+        for (const auto& s : newly_claimed) claimed_symbols_.erase(*s);
         return Error::make(ErrorCode::LinkError,
                            "ObjectLinkingLayer::add failed for '" +
                                canonical_mod_id + "': " +
-                               llvmErrToString(std::move(err)));
+                               llvmErrToString(std::move(add_res)));
       }
     }
 
@@ -1919,14 +2489,17 @@ struct JITEngine::Impl {
 
     {
       std::lock_guard<std::mutex> lock(lazy_mu_);
+      if (slot >= lazy_slots_.size()) {
+        lazy_slots_.resize(static_cast<size_t>(slot) + 1);
+      }
       auto& entry = lazy_slots_[slot];
       if (entry.canonical_name.empty()) {
-        entry.canonical_name = std::string(canonical_name);
+        entry.canonical_name.assign(canonical_name);
         entry.module_id = module_id;
         entry.lazy_stub_addr = lazy_stub;
       }
       if (entry.canonical_mod_id.empty() && !canonical_mod_id.empty()) {
-        entry.canonical_mod_id = std::string(canonical_mod_id);
+        entry.canonical_mod_id.assign(canonical_mod_id);
       }
     }
     return stub_addr;
@@ -1950,15 +2523,15 @@ struct JITEngine::Impl {
       return cur;
     }
 
+    ScopedProfileNs prof_lazy(profile_enabled_, prof_.resolve_lazy_ns);
     LazySlotInfo info;
     {
       std::lock_guard<std::mutex> lock(lazy_mu_);
-      auto it = lazy_slots_.find(slot_id);
-      if (it == lazy_slots_.end()) {
+      if (slot_id >= lazy_slots_.size() || lazy_slots_[slot_id].canonical_name.empty()) {
         std::cerr << "[llvmvm:lazy] FATAL: unknown lazy slot " << slot_id << "\n";
         std::abort();
       }
-      info = it->second;
+      info = lazy_slots_[slot_id];
     }
 
     if (info.module_id != kInvalidModuleId) {
@@ -1981,7 +2554,12 @@ struct JITEngine::Impl {
       }
     }
 
+    SteadyClock::time_point orc_t0{};
+    if (profile_enabled_) orc_t0 = SteadyClock::now();
     auto sym_or_err = lookupAll(body_sym);
+    if (profile_enabled_) {
+      prof_.lookup_orc_ns.fetch_add(elapsedNs(orc_t0), std::memory_order_relaxed);
+    }
     drainPendingCustomSectionTriggers();
 
     if (!sym_or_err) {
@@ -2151,12 +2729,24 @@ struct JITEngine::Impl {
           auto desc_opt = manifest_->getModule(mid);
           auto& comp = *compiled[i];
           ctors = comp.rewrite.ctors;
+          DeferredMetaInfo def_info;
+          DeferredMetaInfo* def_ptr = nullptr;
+          const hotswap::ModuleMetadataExtract* meta_ptr = &comp.metadata;
+          if (comp.metadata_deferred) {
+            def_info.source_file = std::move(comp.source_file);
+            def_info.cache_key = std::move(comp.cache_key);
+            def_info.symbol_count = comp.symbol_count;
+            def_ptr = &def_info;
+            meta_ptr = nullptr;
+          }
           mod_err = addPreparedLinkGraph(
               mid, desc_opt->canonical_id, std::move(comp.object_buffer),
               /*is_native_elf=*/false, comp.rewrite.trampoline_bindings,
-              &comp.metadata, default_rt);
+              meta_ptr, default_rt, comp.already_normalized, def_ptr);
           if (!mod_err) {
-            bitcode_modules_loaded_.fetch_add(1, std::memory_order_relaxed);
+            uint64_t n =
+                bitcode_modules_loaded_.fetch_add(1, std::memory_order_relaxed) + 1;
+            maybeDumpProfile(n);
           }
         }
         {
@@ -2233,14 +2823,11 @@ struct JITEngine::Impl {
       auto raw_res = readModuleRawBytes(desc);
       if (!raw_res.ok()) return finishState(raw_res.error());
 
-      // CRITICAL Chromium fix: convert SHT_CREL -> SHT_RELA before JITLink!
-      auto norm_res = ir::BitcodeLoader::normalizeNativeElfObject(
-          raw_res.value()->getMemBufferRef());
-      if (!norm_res.ok()) return finishState(norm_res.error());
-
+      // addPreparedLinkGraph normalizes SHT_CREL -> SHT_RELA and section permissions once.
       if (auto err = addPreparedLinkGraph(module_id, desc.canonical_id,
-                                          std::move(norm_res.value()),
-                                          /*is_native_elf=*/true, {}, nullptr, rt);
+                                          std::move(raw_res.value()),
+                                          /*is_native_elf=*/true, {}, nullptr, rt,
+                                          /*already_normalized=*/false);
           err) {
         return finishState(err);
       }
@@ -2254,15 +2841,27 @@ struct JITEngine::Impl {
 
     auto& comp = comp_res.value();
     auto ctors = comp.rewrite.ctors;
+    DeferredMetaInfo def_info;
+    DeferredMetaInfo* def_ptr = nullptr;
+    const hotswap::ModuleMetadataExtract* meta_ptr = &comp.metadata;
+    if (comp.metadata_deferred) {
+      def_info.source_file = std::move(comp.source_file);
+      def_info.cache_key = std::move(comp.cache_key);
+      def_info.symbol_count = comp.symbol_count;
+      def_ptr = &def_info;
+      meta_ptr = nullptr;
+    }
     if (auto err = addPreparedLinkGraph(
             module_id, desc.canonical_id, std::move(comp.object_buffer),
             /*is_native_elf=*/false, comp.rewrite.trampoline_bindings,
-            &comp.metadata, rt);
+            meta_ptr, rt, comp.already_normalized, def_ptr);
         err) {
       return finishState(err);
     }
 
-    bitcode_modules_loaded_.fetch_add(1, std::memory_order_relaxed);
+    uint64_t n =
+        bitcode_modules_loaded_.fetch_add(1, std::memory_order_relaxed) + 1;
+    maybeDumpProfile(n);
     return finishState(Error::success(), std::move(ctors));
   }
 
@@ -2365,6 +2964,413 @@ struct JITEngine::Impl {
     }
   }
 
+  Result<PreparedSwapObject> prepareSwapObject(
+      const SwapCompileRequest& req,
+      const std::unordered_set<std::string>& already_initialized_globals,
+      SwapCompileTimings* timings_out) const {
+    const std::string mod_id =
+        req.input.module_id.empty() ? req.input.bitcode_path : req.input.module_id;
+
+    auto t_read = SteadyClock::now();
+    auto file_buf_or_ec = llvm::MemoryBuffer::getFile(req.input.bitcode_path);
+    if (!file_buf_or_ec) {
+      return Error::make(ErrorCode::IOError,
+                         "compileModuleForSwap: failed to read '" +
+                             req.input.bitcode_path +
+                             "': " + file_buf_or_ec.getError().message());
+    }
+    if (timings_out) timings_out->read_ms = elapsedMs(t_read);
+
+    auto t_load = SteadyClock::now();
+    llvm::LLVMContext ctx;
+    auto loaded_res = ir::BitcodeLoader::loadSubModuleFromMemory(
+        (*file_buf_or_ec)->getMemBufferRef(), req.input.sub_module_index, ctx,
+        mod_id);
+    if (!loaded_res.ok()) return loaded_res.error();
+    if (timings_out) timings_out->load_ms = elapsedMs(t_load);
+
+    llvm::Module& M = *loaded_res.value().module;
+
+    auto t_meta = SteadyClock::now();
+    hotswap::ModuleMetadataExtract meta = ir::extractModuleMetadata(
+        M, mod_id, loaded_res.value().bitcode_sha256);
+    meta.provenance.generation = req.new_generation;
+    if (timings_out) timings_out->meta_ms = elapsedMs(t_meta);
+
+    auto t_passes = SteadyClock::now();
+    if (auto err = ir::runLowerLTOIntrinsicsPass(M); err) return err;
+    if (auto err = ir::runTLSModelPass(M, native_elf_tls_symbols_); err) {
+      return err;
+    }
+
+    ir::HotswapPassOptions hopts;
+    hopts.module_id = mod_id;
+    hopts.generation = req.new_generation;
+    hopts.preserved_globals = req.preserved_globals;
+    hopts.suppress_existing_ctors = true;
+    hopts.already_initialized_globals = already_initialized_globals;
+    hopts.rewrite_calls_through_trampolines = true;
+
+    auto rewrite_res = ir::runHotswapRewritePass(M, hopts);
+    if (!rewrite_res.ok()) return rewrite_res.error();
+    if (timings_out) timings_out->passes_ms = elapsedMs(t_passes);
+
+    meta.trampoline_bindings = rewrite_res.value().trampoline_bindings;
+    meta.ctors = rewrite_res.value().ctors;
+
+    const uint8_t swap_opt = resolveSwapOptLevel(req.codegen_opt_level);
+    auto t_cg = SteadyClock::now();
+    auto obj_res = emitObjectFromModule(M, target_triple_, target_cpu_, swap_opt,
+                                        /*use_emulated_tls=*/true);
+    if (!obj_res.ok()) return obj_res.error();
+    if (timings_out) timings_out->codegen_ms = elapsedMs(t_cg);
+
+    auto t_norm = SteadyClock::now();
+    auto norm_res =
+        ir::BitcodeLoader::normalizeElfBuffer(std::move(obj_res.value()));
+    if (!norm_res.ok()) return norm_res.error();
+    if (timings_out) timings_out->normalize_ms = elapsedMs(t_norm);
+
+    PreparedSwapObject prep;
+    prep.mod_id = mod_id;
+    prep.new_generation = req.new_generation;
+    prep.metadata = std::move(meta);
+    prep.rewrite = std::move(rewrite_res.value());
+    prep.object_buffer = std::move(norm_res.value());
+    return prep;
+  }
+
+  void reclaimResourceInternal(hotswap::GenerationResourceHandle handle) {
+    if (handle == hotswap::kInvalidResourceHandle) return;
+    llvm::orc::ResourceTrackerSP rt;
+    {
+      std::lock_guard<std::mutex> lock(rt_mu_);
+      auto it = resource_trackers_.find(handle);
+      if (it == resource_trackers_.end()) return;
+      rt = std::move(it->second);
+      resource_trackers_.erase(it);
+    }
+    if (rt) {
+      if (auto err = rt->remove()) {
+        llvm::consumeError(std::move(err));
+      }
+    }
+  }
+
+  Result<LinkedSwapHandle> addPreparedSwapGraph(
+      PreparedSwapObject prep,
+      const std::unordered_map<std::string, void*>& preserved_globals,
+      SwapCompileTimings* timings_out) {
+    auto t_jl = SteadyClock::now();
+    const std::string graph_name =
+        prep.mod_id + "#gen" + std::to_string(prep.new_generation) + "#" +
+        std::to_string(graph_seq_.fetch_add(1, std::memory_order_relaxed));
+    auto buf_ref =
+        llvm::MemoryBufferRef(prep.object_buffer->getBuffer(), graph_name);
+    auto graph_or_err = llvm::jitlink::createLinkGraphFromObject(
+        buf_ref, es_->getSymbolStringPool());
+    if (!graph_or_err) {
+      return Error::make(ErrorCode::LinkError,
+                         "compileModuleForSwap: createLinkGraphFromObject failed: " +
+                             llvmErrToString(graph_or_err.takeError()));
+    }
+    std::unique_ptr<llvm::jitlink::LinkGraph> G = std::move(*graph_or_err);
+
+    std::unordered_map<std::string_view, llvm::jitlink::Symbol*> ext_by_name;
+    for (auto* Sym : G->external_symbols()) {
+      if (Sym->hasName() && !(*Sym->getName()).empty()) {
+        ext_by_name[*Sym->getName()] = Sym;
+      }
+    }
+
+    // Bind preserved globals (including EmulatedTLS `__emutls_v.<name>`) directly as local
+    // absolutes in G so references resolve to existing live memory without touching JITDylib.
+    for (const auto& [gname, live_addr] : preserved_globals) {
+      if (!live_addr) continue;
+      auto it = ext_by_name.find(gname);
+      if (it != ext_by_name.end()) {
+        G->makeAbsolute(*it->second, llvm::orc::ExecutorAddr::fromPtr(live_addr));
+        ext_by_name.erase(it);
+      }
+      std::string emu_name = "__emutls_v." + gname;
+      auto eit = ext_by_name.find(emu_name);
+      if (eit != ext_by_name.end()) {
+        G->makeAbsolute(*eit->second, llvm::orc::ExecutorAddr::fromPtr(live_addr));
+        ext_by_name.erase(eit);
+      }
+    }
+
+    auto rt = guest_jd_->createResourceTracker();
+    hotswap::GenerationResourceHandle handle =
+        next_rt_handle_.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(rt_mu_);
+      resource_trackers_[handle] = rt;
+    }
+
+    auto graph_ctx = std::make_shared<GraphLinkContext>();
+    graph_ctx->backing_buffer = std::move(prep.object_buffer);
+    graph_ctx->graph_name = graph_name;
+    graph_ctx->module_id = prep.mod_id;
+    graph_ctx->generation = prep.new_generation;
+    graph_ctx->is_native_elf = false;
+    graph_ctx->trampoline_bindings = prep.rewrite.trampoline_bindings;
+    graph_ctx->capture_for_swap = true;
+
+    llvm::orc::SymbolLookupSet probe_set;
+    std::unordered_map<std::string, std::string> body_remap;
+    Error add_err = Error::success();
+    {
+      std::lock_guard<std::mutex> lock(sym_claim_mu_);
+      std::vector<std::string> newly_claimed;
+      std::vector<std::pair<std::string, std::string>> new_fn_canons;
+      std::unordered_set<std::string> body_names;
+
+      for (const auto& [canon, body] : prep.rewrite.trampoline_bindings) {
+        body_names.insert(body);
+
+        auto existing_slot = trampolines_->lookupSlot(canon);
+        SlotId slot = kInvalidSlotId;
+        bool is_new_fn = false;
+        if (existing_slot) {
+          slot = *existing_slot;
+        } else {
+          auto slot_res = trampolines_->getOrCreateSlot(canon, nullptr);
+          if (!slot_res.ok()) {
+            for (const auto& s : newly_claimed) claimed_symbols_.erase(s);
+            add_err = slot_res.error();
+            break;
+          }
+          slot = slot_res.value();
+          if (void* lazy_stub = trampolines_->getOrCreateLazyStub(slot)) {
+            std::lock_guard<std::mutex> llock(lazy_mu_);
+            if (slot >= lazy_slots_.size()) {
+              lazy_slots_.resize(static_cast<size_t>(slot) + 1);
+            }
+            auto& entry = lazy_slots_[slot];
+            if (entry.canonical_name.empty()) {
+              entry.canonical_name = canon;
+              entry.module_id = kInvalidModuleId;
+              entry.lazy_stub_addr = lazy_stub;
+            }
+            canon_to_body_sym_[canon] = body;
+            new_fn_canons.emplace_back(canon, body);
+          }
+          is_new_fn = true;
+        }
+        void* stub_addr = trampolines_->getStubAddr(slot);
+
+        auto eit = ext_by_name.find(canon);
+        if (eit != ext_by_name.end()) {
+          llvm::jitlink::Symbol* sym = eit->second;
+          G->makeAbsolute(*sym, llvm::orc::ExecutorAddr::fromPtr(stub_addr));
+          if (is_new_fn && claimed_symbols_.insert(canon).second) {
+            newly_claimed.push_back(canon);
+            sym->setScope(llvm::jitlink::Scope::Default);
+            sym->setLinkage(llvm::jitlink::Linkage::Strong);
+            sym->setLive(true);
+          }
+          ext_by_name.erase(eit);
+        } else if (is_new_fn && claimed_symbols_.insert(canon).second) {
+          newly_claimed.push_back(canon);
+          G->addAbsoluteSymbol(G->intern(canon),
+                               llvm::orc::ExecutorAddr::fromPtr(stub_addr), 0,
+                               llvm::jitlink::Linkage::Strong,
+                               llvm::jitlink::Scope::Default, /*IsLive=*/true);
+        }
+      }
+
+      if (!add_err) {
+        std::vector<llvm::jitlink::Symbol*> defined_snapshot(
+            G->defined_symbols().begin(), G->defined_symbols().end());
+        for (auto* Sym : defined_snapshot) {
+          if (!Sym->hasName() || (*Sym->getName()).empty() ||
+              Sym->getScope() == llvm::jitlink::Scope::Local) {
+            continue;
+          }
+          std::string sname((*Sym->getName()).data(), (*Sym->getName()).size());
+          if (body_names.count(sname)) {
+            std::string final_name = sname;
+            // Disambiguate duplicate `linkonce_odr` versioned body symbols across
+            // distinct modules that are swapped at the same per-module generation.
+            if (claimed_symbols_.count(final_name)) {
+              final_name =
+                  sname + "$g" +
+                  std::to_string(graph_seq_.fetch_add(1, std::memory_order_relaxed));
+              Sym->setName(G->intern(final_name));
+              body_remap[sname] = final_name;
+            }
+            Sym->setLive(true);
+            if (Sym->getScope() == llvm::jitlink::Scope::Hidden) {
+              Sym->setScope(llvm::jitlink::Scope::Default);
+            }
+            probe_set.add(es_->intern(final_name));
+            if (claimed_symbols_.insert(final_name).second) {
+              newly_claimed.push_back(final_name);
+            }
+          } else if (sname.starts_with("DW.ref.")) {
+            Sym->setScope(llvm::jitlink::Scope::Local);
+          } else if (claimed_symbols_.count(sname)) {
+            if (!ext_by_name.count(sname)) {
+              G->makeExternal(*Sym);
+              ext_by_name[*Sym->getName()] = Sym;
+            } else {
+              Sym->setScope(llvm::jitlink::Scope::Local);
+            }
+          } else {
+            if (Sym->getScope() == llvm::jitlink::Scope::Hidden) {
+              Sym->setScope(llvm::jitlink::Scope::Default);
+            }
+            claimed_symbols_.insert(sname);
+            newly_claimed.push_back(sname);
+            probe_set.add(es_->intern(sname));
+          }
+        }
+
+        if (!body_remap.empty()) {
+          for (const auto& [canon, body] : new_fn_canons) {
+            auto rit = body_remap.find(body);
+            if (rit != body_remap.end()) {
+              canon_to_body_sym_[canon] = rit->second;
+            }
+          }
+        }
+
+        {
+          std::lock_guard<std::mutex> plock(plugin_mu_);
+          pending_graph_ctxs_[graph_name] = graph_ctx;
+        }
+
+        if (auto err = obj_layer_->add(rt, std::move(G))) {
+          {
+            std::lock_guard<std::mutex> plock(plugin_mu_);
+            pending_graph_ctxs_.erase(graph_name);
+          }
+          for (const auto& s : newly_claimed) claimed_symbols_.erase(s);
+          add_err = Error::make(
+              ErrorCode::LinkError,
+              "compileModuleForSwap: ObjectLinkingLayer::add failed: " +
+                  llvmErrToString(std::move(err)));
+        }
+      }
+    }
+    if (timings_out) timings_out->jitlink_ms = elapsedMs(t_jl);
+    if (add_err) {
+      reclaimResourceInternal(handle);
+      return add_err;
+    }
+
+    LinkedSwapHandle out;
+    out.mod_id = std::move(prep.mod_id);
+    out.new_generation = prep.new_generation;
+    out.metadata = std::move(prep.metadata);
+    out.rewrite = std::move(prep.rewrite);
+    out.graph_ctx = std::move(graph_ctx);
+    out.body_remap = std::move(body_remap);
+    out.probe_set = std::move(probe_set);
+    out.handle = handle;
+    return out;
+  }
+
+  Result<hotswap::CompiledSwapArtifact> finalizeLinkedSwap(
+      LinkedSwapHandle linked,
+      SwapCompileTimings* timings_out,
+      SteadyClock::time_point t_total_start) {
+    // Wait for EVERY winning symbol in this swap generation (and its own transitive
+    // dependencies under LLVM 23's per-block SymbolDependenceGroups) to reach
+    // SymbolState::Ready BEFORE returning to HotswapManager!
+    auto t_lk = SteadyClock::now();
+    if (!linked.probe_set.empty()) {
+      auto probe_res = es_->lookup(
+          llvm::orc::JITDylibSearchOrder{
+              {guest_jd_, llvm::orc::JITDylibLookupFlags::MatchAllSymbols}},
+          std::move(linked.probe_set));
+      if (!probe_res) {
+        reclaimResourceInternal(linked.handle);
+        return Error::make(ErrorCode::LinkError,
+                           "compileModuleForSwap: linking swap generation failed: " +
+                               llvmErrToString(probe_res.takeError()));
+      }
+    }
+    if (timings_out) timings_out->lookup_ms = elapsedMs(t_lk);
+
+    hotswap::CompiledSwapArtifact artifact;
+    artifact.module_id = std::move(linked.mod_id);
+    artifact.generation = linked.new_generation;
+    artifact.metadata = std::move(linked.metadata);
+    artifact.code_ranges = linked.graph_ctx->captured_code_ranges;
+    artifact.approx_bytes = linked.graph_ctx->captured_bytes;
+    artifact.resource_handle = linked.handle;
+
+    auto resolveBodyName = [&](const std::string& body) -> const std::string& {
+      auto rit = linked.body_remap.find(body);
+      return (rit != linked.body_remap.end()) ? rit->second : body;
+    };
+
+    for (const auto& [canon, body] : linked.rewrite.trampoline_bindings) {
+      auto it = linked.graph_ctx->captured_symbols.find(resolveBodyName(body));
+      if (it != linked.graph_ctx->captured_symbols.end() && it->second) {
+        artifact.compiled_functions.emplace_back(canon, it->second, Tier::Tier1Jit);
+      }
+    }
+
+    for (const auto& [prio, ctor_canon] : linked.rewrite.ctors) {
+      (void)prio;
+      std::string ctor_body =
+          makeVersionedBodyName(ctor_canon, linked.new_generation);
+      auto it = linked.graph_ctx->captured_symbols.find(resolveBodyName(ctor_body));
+      if (it != linked.graph_ctx->captured_symbols.end() && it->second) {
+        artifact.new_ctors.push_back(reinterpret_cast<void (*)()>(it->second));
+      }
+    }
+
+    if (timings_out) {
+      timings_out->total_ms = elapsedMs(t_total_start);
+      artifact.timings.load_ms = timings_out->read_ms + timings_out->load_ms;
+      artifact.timings.meta_ms = timings_out->meta_ms;
+      artifact.timings.passes_ms = timings_out->passes_ms;
+      artifact.timings.codegen_ms =
+          timings_out->codegen_ms + timings_out->normalize_ms;
+      artifact.timings.jitlink_ms = timings_out->jitlink_ms;
+      artifact.timings.lookup_ms = timings_out->lookup_ms;
+      artifact.timings.compile_ms = timings_out->total_ms;
+      artifact.timings.total_ms = timings_out->total_ms;
+      if (profile_enabled_ || cfg_.verbose) {
+        std::fprintf(
+            stderr,
+            "[llvmvm:swap] %s gen=%u total=%.1fms (read=%.1f load=%.1f meta=%.1f "
+            "pass=%.1f cg=%.1f norm=%.1f jl=%.1f lk=%.1f)\n",
+            artifact.module_id.c_str(), artifact.generation, timings_out->total_ms,
+            timings_out->read_ms, timings_out->load_ms, timings_out->meta_ms,
+            timings_out->passes_ms, timings_out->codegen_ms,
+            timings_out->normalize_ms, timings_out->jitlink_ms,
+            timings_out->lookup_ms);
+      }
+    }
+
+    return artifact;
+  }
+
+  std::unordered_set<std::string> snapshotInitializedGlobals(
+      const std::string& mod_id,
+      const std::unordered_map<std::string, void*>& preserved_globals) {
+    hydrateModuleMetadata(mod_id);
+    std::unordered_set<std::string> init_globals;
+    init_globals.reserve(preserved_globals.size() + 32);
+    for (const auto& [gname, _] : preserved_globals) {
+      init_globals.insert(gname);
+    }
+    if (metadata_) {
+      for (const auto& sym : metadata_->listModuleSymbols(mod_id)) {
+        if (sym.kind == SymbolKind::GlobalVar || sym.kind == SymbolKind::TLS ||
+            sym.kind == SymbolKind::VTable) {
+          init_globals.insert(sym.mangled_name);
+        }
+      }
+    }
+    return init_globals;
+  }
+
   // Configuration & collaborators
   VMConfig cfg_;
   VMArena* arena_ = nullptr;
@@ -2426,12 +3432,15 @@ struct JITEngine::Impl {
   };
 
   std::mutex lazy_mu_;
-  std::unordered_map<SlotId, LazySlotInfo> lazy_slots_;
+  std::vector<LazySlotInfo> lazy_slots_;
 
   mutable std::mutex sym_claim_mu_;
-  std::unordered_set<std::string> claimed_symbols_;
-  std::unordered_set<std::string> lazy_stubbed_canonicals_;
-  std::unordered_map<std::string, std::string> canon_to_body_sym_;
+  llvm::StringSet<> claimed_symbols_;
+  llvm::StringSet<> lazy_stubbed_canonicals_;
+  llvm::StringMap<std::string> canon_to_body_sym_;
+
+  std::unique_ptr<std::atomic<uint8_t>[]> mod_kind_cache_;
+  size_t mod_kind_cache_size_ = 0;
 
   std::mutex plugin_mu_;
   std::unordered_map<std::string, std::shared_ptr<GraphLinkContext>> pending_graph_ctxs_;
@@ -2454,6 +3463,21 @@ struct JITEngine::Impl {
   std::atomic<uint64_t> cache_hits_{0};
   std::atomic<uint64_t> cache_misses_{0};
   std::atomic<uint64_t> symbols_resolved_{0};
+
+  // Lazy `.meta` hydration state
+  bool lazy_meta_enabled_ = false;
+  mutable std::mutex deferred_meta_mu_;
+  std::condition_variable deferred_meta_cv_;
+  std::unordered_map<std::string, PendingDeferredMeta> deferred_meta_;
+  std::atomic<size_t> deferred_meta_modules_{0};
+  std::atomic<size_t> deferred_meta_symbols_{0};
+  std::mutex deferred_cb_mu_;
+  std::function<void(size_t, size_t)> deferred_count_cb_;
+
+  // Manifest freshness & profiling
+  int64_t manifest_mtime_ns_ = 0;
+  bool profile_enabled_ = false;
+  mutable ProfileCounters prof_;
   bool initialized_ = false;
 };
 
@@ -2500,6 +3524,11 @@ JITEngine::JITEngine(const VMConfig& cfg,
 }
 
 JITEngine::~JITEngine() {
+  if (impl_ && impl_->profile_enabled_ &&
+      (impl_->bitcode_modules_loaded_.load(std::memory_order_relaxed) > 0 ||
+       impl_->native_elf_modules_loaded_.load(std::memory_order_relaxed) > 0)) {
+    impl_->dumpProfile("exit");
+  }
   JITEngine* expected = this;
   g_active_jit_engine.compare_exchange_strong(expected, nullptr,
                                               std::memory_order_acq_rel);
@@ -2516,6 +3545,21 @@ Error JITEngine::initialize() {
   if (!impl_->arena_ || !impl_->trampolines_) {
     return Error::make(ErrorCode::InvalidArgument,
                        "JITEngine::initialize requires VMArena and TrampolineTable");
+  }
+
+  if (const char* penv = std::getenv("LLVMVM_PROFILE")) {
+    impl_->profile_enabled_ = (penv[0] == '1' && penv[1] == '\0');
+  }
+  if (const char* lenv = std::getenv("LLVMVM_LAZY_META")) {
+    if (lenv[0] == '1' && lenv[1] == '\0') {
+      impl_->lazy_meta_enabled_ = true;
+    } else if (lenv[0] == '0' && lenv[1] == '\0') {
+      impl_->lazy_meta_enabled_ = false;
+    }
+  }
+  if (!impl_->cfg_.manifest_path.empty()) {
+    int64_t mt = getFileMtimeNs(impl_->cfg_.manifest_path);
+    if (mt > 0) impl_->manifest_mtime_ns_ = mt;
   }
 
   initLlvmX86TargetOnce();
@@ -2577,6 +3621,14 @@ Error JITEngine::initialize() {
 
   // Populate external libraries & native ELF TLS symbol set from open manifest.
   if (impl_->manifest_ && impl_->manifest_->isOpen()) {
+    const size_t mc = impl_->manifest_->moduleCount();
+    if (mc > 0) {
+      impl_->mod_kind_cache_ = std::make_unique<std::atomic<uint8_t>[]>(mc);
+      impl_->mod_kind_cache_size_ = mc;
+      for (size_t i = 0; i < mc; ++i) {
+        impl_->mod_kind_cache_[i].store(0, std::memory_order_relaxed);
+      }
+    }
     impl_->native_elf_tls_symbols_ = impl_->manifest_->getNativeTlsSymbols();
     if (impl_->shims_) {
       std::string_view base = impl_->manifest_->baseDir();
@@ -2706,7 +3758,9 @@ Result<void*> JITEngine::lookupCanonical(std::string_view symbol_name) {
 Result<hotswap::CompiledSwapArtifact> JITEngine::compileModuleForSwap(
     const hotswap::SwapModuleInput& input,
     GenerationId new_generation,
-    const std::unordered_map<std::string, void*>& preserved_globals) {
+    const std::unordered_map<std::string, void*>& preserved_globals,
+    int8_t codegen_opt_level,
+    SwapCompileTimings* timings_out) {
   if (!impl_->initialized_) {
     return Error::make(ErrorCode::InternalError, "JITEngine not initialized");
   }
@@ -2715,317 +3769,190 @@ Result<hotswap::CompiledSwapArtifact> JITEngine::compileModuleForSwap(
                        "compileModuleForSwap requires new_generation >= 2");
   }
   Impl::ForkReadGuard fork_guard(impl_->fork_mu_);
+  ScopedProfileNs prof_swap(impl_->profile_enabled_, impl_->prof_.swap_total_ns);
+  auto t_total = SteadyClock::now();
 
-  // 1. Load replacement bitcode module into a private LLVMContext.
-  auto file_buf_or_ec = llvm::MemoryBuffer::getFile(input.bitcode_path);
-  if (!file_buf_or_ec) {
-    return Error::make(ErrorCode::IOError,
-                       "compileModuleForSwap: failed to read '" +
-                           input.bitcode_path +
-                           "': " + file_buf_or_ec.getError().message());
-  }
+  SwapCompileRequest req;
+  req.input = input;
+  req.new_generation = new_generation;
+  req.preserved_globals = preserved_globals;
+  req.codegen_opt_level = codegen_opt_level;
 
-  llvm::LLVMContext ctx;
-  auto loaded_res = ir::BitcodeLoader::loadSubModuleFromMemory(
-      (*file_buf_or_ec)->getMemBufferRef(), input.sub_module_index, ctx,
-      input.module_id.empty() ? input.bitcode_path : input.module_id);
-  if (!loaded_res.ok()) return loaded_res.error();
-
-  llvm::Module& M = *loaded_res.value().module;
   const std::string mod_id =
       input.module_id.empty() ? input.bitcode_path : input.module_id;
+  auto init_globals =
+      impl_->snapshotInitializedGlobals(mod_id, preserved_globals);
 
-  // 2. Extract fresh ModuleMetadataExtract BEFORE passes mutate IR.
-  hotswap::ModuleMetadataExtract meta = ir::extractModuleMetadata(
-      M, mod_id, loaded_res.value().bitcode_sha256);
-  meta.provenance.generation = new_generation;
+  SwapCompileTimings local_timings;
+  auto prep_res = impl_->prepareSwapObject(req, init_globals, &local_timings);
+  if (!prep_res.ok()) return prep_res.error();
 
-  // 3. Run LowerLTOIntrinsics -> TLSModel -> HotswapRewrite (with preserved_globals & gen>=2).
-  if (auto err = ir::runLowerLTOIntrinsicsPass(M); err) return err;
-  if (auto err = ir::runTLSModelPass(M, impl_->native_elf_tls_symbols_); err) {
-    return err;
+  auto linked_res = impl_->addPreparedSwapGraph(
+      std::move(prep_res.value()), preserved_globals, &local_timings);
+  if (!linked_res.ok()) return linked_res.error();
+
+  auto art_res = impl_->finalizeLinkedSwap(
+      std::move(linked_res.value()), &local_timings, t_total);
+  if (timings_out) *timings_out = local_timings;
+  return art_res;
+}
+
+std::vector<Result<hotswap::CompiledSwapArtifact>>
+JITEngine::compileModulesForSwapBatch(
+    const std::vector<SwapCompileRequest>& requests,
+    std::vector<SwapCompileTimings>* timings_out) {
+  std::vector<Result<hotswap::CompiledSwapArtifact>> results;
+  if (requests.empty()) {
+    if (timings_out) timings_out->clear();
+    return results;
+  }
+  if (requests.size() == 1) {
+    SwapCompileTimings t;
+    const auto& r = requests[0];
+    results.push_back(compileModuleForSwap(
+        r.input, r.new_generation, r.preserved_globals, r.codegen_opt_level, &t));
+    if (timings_out) *timings_out = {t};
+    return results;
   }
 
-  ir::HotswapPassOptions hopts;
-  hopts.module_id = mod_id;
-  hopts.generation = new_generation;
-  hopts.preserved_globals = preserved_globals;
-  hopts.suppress_existing_ctors = true;
-  for (const auto& [gname, _] : preserved_globals) {
-    hopts.already_initialized_globals.insert(gname);
-  }
-  if (impl_->metadata_) {
-    for (const auto& sym : impl_->metadata_->listModuleSymbols(mod_id)) {
-      if (sym.kind == SymbolKind::GlobalVar || sym.kind == SymbolKind::TLS ||
-          sym.kind == SymbolKind::VTable) {
-        hopts.already_initialized_globals.insert(sym.mangled_name);
-      }
+  results.reserve(requests.size());
+  if (!impl_->initialized_) {
+    for (size_t i = 0; i < requests.size(); ++i) {
+      results.push_back(
+          Error::make(ErrorCode::InternalError, "JITEngine not initialized"));
     }
+    if (timings_out) timings_out->assign(requests.size(), {});
+    return results;
   }
-  hopts.rewrite_calls_through_trampolines = true;
 
-  auto rewrite_res = ir::runHotswapRewritePass(M, hopts);
-  if (!rewrite_res.ok()) return rewrite_res.error();
+  Impl::ForkReadGuard fork_guard(impl_->fork_mu_);
+  ScopedProfileNs prof_swap(impl_->profile_enabled_, impl_->prof_.swap_total_ns);
+  const auto t_total = SteadyClock::now();
+  const size_t n = requests.size();
 
-  meta.trampoline_bindings = rewrite_res.value().trampoline_bindings;
-  meta.ctors = rewrite_res.value().ctors;
+  std::vector<SwapCompileTimings> timings(n);
+  std::vector<std::unordered_set<std::string>> init_globals(n);
+  std::vector<std::optional<Error>> errs(n);
 
-  // 4. Emit relocatable ELF .o in memory (never cached under gen 1 key).
-  auto obj_res = emitObjectFromModule(M, impl_->target_triple_, impl_->target_cpu_,
-                                      impl_->cfg_.codegen_opt_level,
-                                      /*use_emulated_tls=*/true);
-  if (!obj_res.ok()) return obj_res.error();
-
-  // 5. Normalize ELF (unify duplicate SHF_ALLOC section permissions like protected_memory)
-  //    & parse LinkGraph + bind preserved globals & existing trampoline stubs locally.
-  auto norm_obj_res = ir::BitcodeLoader::normalizeNativeElfObject(
-      obj_res.value()->getMemBufferRef());
-  if (!norm_obj_res.ok()) return norm_obj_res.error();
-  auto normalized_obj_buf = std::move(norm_obj_res.value());
-
-  const std::string graph_name =
-      mod_id + "#gen" + std::to_string(new_generation) + "#" +
-      std::to_string(impl_->graph_seq_.fetch_add(1, std::memory_order_relaxed));
-  auto buf_ref = llvm::MemoryBufferRef(normalized_obj_buf->getBuffer(), graph_name);
-  auto graph_or_err = llvm::jitlink::createLinkGraphFromObject(
-      buf_ref, impl_->es_->getSymbolStringPool());
-  if (!graph_or_err) {
-    return Error::make(ErrorCode::LinkError,
-                       "compileModuleForSwap: createLinkGraphFromObject failed: " +
-                           llvmErrToString(graph_or_err.takeError()));
-  }
-  std::unique_ptr<llvm::jitlink::LinkGraph> G = std::move(*graph_or_err);
-
-  // Index external symbols in G.
-  std::unordered_map<std::string_view, llvm::jitlink::Symbol*> ext_by_name;
-  for (auto* Sym : G->external_symbols()) {
-    if (Sym->hasName() && !(*Sym->getName()).empty()) {
-      ext_by_name[*Sym->getName()] = Sym;
+  // 1. Validate generations, hydrate metadata, and snapshot initialized globals up front.
+  for (size_t i = 0; i < n; ++i) {
+    if (requests[i].new_generation < 2) {
+      errs[i] = Error::make(ErrorCode::InvalidArgument,
+                            "compileModulesForSwapBatch requires new_generation >= 2");
+      continue;
     }
+    const std::string mod_id = requests[i].input.module_id.empty()
+                                   ? requests[i].input.bitcode_path
+                                   : requests[i].input.module_id;
+    init_globals[i] = impl_->snapshotInitializedGlobals(
+        mod_id, requests[i].preserved_globals);
   }
 
-  // Bind preserved globals (including EmulatedTLS `__emutls_v.<name>`) directly as local
-  // absolutes in G so references resolve to existing live memory without touching JITDylib.
-  for (const auto& [gname, live_addr] : preserved_globals) {
-    if (!live_addr) continue;
-    auto it = ext_by_name.find(gname);
-    if (it != ext_by_name.end()) {
-      G->makeAbsolute(*it->second, llvm::orc::ExecutorAddr::fromPtr(live_addr));
-      ext_by_name.erase(it);
-    }
-    std::string emu_name = "__emutls_v." + gname;
-    auto eit = ext_by_name.find(emu_name);
-    if (eit != ext_by_name.end()) {
-      G->makeAbsolute(*eit->second, llvm::orc::ExecutorAddr::fromPtr(live_addr));
-      ext_by_name.erase(eit);
-    }
+  // 2. Run parse + metadata + IR passes + CodeGen + ELF normalization in parallel.
+  std::vector<std::optional<Impl::PreparedSwapObject>> prepared(n);
+  uint32_t num_threads = impl_->cfg_.compile_threads;
+  if (num_threads == 0) {
+    unsigned hw = std::thread::hardware_concurrency();
+    num_threads = std::min<uint32_t>(32, hw ? hw : 4);
   }
-
-  // 6. Create dedicated ResourceTracker for rollback/reclamation, bind symbols, and
-  //    submit G to ObjectLinkingLayer while holding sym_claim_mu_ so concurrent threads
-  //    cannot race with DuplicateDefinition during live hotswap!
-  auto rt = impl_->guest_jd_->createResourceTracker();
-  hotswap::GenerationResourceHandle handle =
-      impl_->next_rt_handle_.fetch_add(1, std::memory_order_relaxed);
-  {
-    std::lock_guard<std::mutex> lock(impl_->rt_mu_);
-    impl_->resource_trackers_[handle] = rt;
-  }
-
-  auto graph_ctx = std::make_shared<Impl::GraphLinkContext>();
-  graph_ctx->backing_buffer = std::move(normalized_obj_buf);
-  graph_ctx->graph_name = graph_name;
-  graph_ctx->module_id = mod_id;
-  graph_ctx->generation = new_generation;
-  graph_ctx->is_native_elf = false;
-  graph_ctx->trampoline_bindings = rewrite_res.value().trampoline_bindings;
-  graph_ctx->capture_for_swap = true;
-
-  llvm::orc::SymbolLookupSet probe_set;
-  Error add_err = Error::success();
-  {
-    std::lock_guard<std::mutex> lock(impl_->sym_claim_mu_);
-    std::vector<std::string> newly_claimed;
-
-    // Map versioned body symbols & ensure newly introduced functions get trampoline slots.
-    std::unordered_set<std::string> body_names;
-    for (const auto& [canon, body] : rewrite_res.value().trampoline_bindings) {
-      body_names.insert(body);
-
-      auto existing_slot = impl_->trampolines_->lookupSlot(canon);
-      SlotId slot = kInvalidSlotId;
-      bool is_new_fn = false;
-      if (existing_slot) {
-        slot = *existing_slot;
-      } else {
-        auto slot_res = impl_->trampolines_->getOrCreateSlot(canon, nullptr);
-        if (!slot_res.ok()) {
-          for (const auto& s : newly_claimed) impl_->claimed_symbols_.erase(s);
-          add_err = slot_res.error();
-          break;
-        }
-        slot = slot_res.value();
-        if (void* lazy_stub = impl_->trampolines_->getOrCreateLazyStub(slot)) {
-          std::lock_guard<std::mutex> llock(impl_->lazy_mu_);
-          auto& entry = impl_->lazy_slots_[slot];
-          if (entry.canonical_name.empty()) {
-            entry.canonical_name = canon;
-            entry.module_id = kInvalidModuleId;
-            entry.lazy_stub_addr = lazy_stub;
-          }
-          impl_->canon_to_body_sym_[canon] = body;
-        }
-        is_new_fn = true;
-      }
-      void* stub_addr = impl_->trampolines_->getStubAddr(slot);
-
-      auto eit = ext_by_name.find(canon);
-      if (eit != ext_by_name.end()) {
-        llvm::jitlink::Symbol* sym = eit->second;
-        G->makeAbsolute(*sym, llvm::orc::ExecutorAddr::fromPtr(stub_addr));
-        if (is_new_fn && impl_->claimed_symbols_.insert(canon).second) {
-          newly_claimed.push_back(canon);
-          sym->setScope(llvm::jitlink::Scope::Default);
-          sym->setLinkage(llvm::jitlink::Linkage::Strong);
-          sym->setLive(true);
-        }
-        ext_by_name.erase(eit);
-      } else if (is_new_fn && impl_->claimed_symbols_.insert(canon).second) {
-        newly_claimed.push_back(canon);
-        G->addAbsoluteSymbol(G->intern(canon),
-                             llvm::orc::ExecutorAddr::fromPtr(stub_addr), 0,
-                             llvm::jitlink::Linkage::Strong,
-                             llvm::jitlink::Scope::Default, /*IsLive=*/true);
-      }
-    }
-
-    if (!add_err) {
-      // Ensure every versioned body symbol stays live and exported so we can resolve its address;
-      // deduplicate any non-versioned symbols that are already claimed in JITDylib, and promote
-      // Scope::Hidden -> Scope::Default on winning defined symbols.
-      std::vector<llvm::jitlink::Symbol*> defined_snapshot(
-          G->defined_symbols().begin(), G->defined_symbols().end());
-      for (auto* Sym : defined_snapshot) {
-        if (!Sym->hasName() || (*Sym->getName()).empty() ||
-            Sym->getScope() == llvm::jitlink::Scope::Local) {
-          continue;
-        }
-        std::string sname((*Sym->getName()).data(), (*Sym->getName()).size());
-        if (body_names.count(sname)) {
-          Sym->setLive(true);
-          if (Sym->getScope() == llvm::jitlink::Scope::Hidden) {
-            Sym->setScope(llvm::jitlink::Scope::Default);
-          }
-          probe_set.add(impl_->es_->intern(sname));
-          if (impl_->claimed_symbols_.insert(sname).second) {
-            newly_claimed.push_back(sname);
-          }
-        } else if (sname.starts_with("DW.ref.")) {
-          // Keep DWARF personality indirection pointers (e.g. DW.ref.__gxx_personality_v0)
-          // local to this generation so reclaiming an earlier generation's ResourceTracker
-          // never unmaps a personality pointer referenced by this generation's .eh_frame!
-          Sym->setScope(llvm::jitlink::Scope::Local);
-        } else if (impl_->claimed_symbols_.count(sname)) {
-          // Already defined in an earlier generation (e.g. weak ODR constant); redirect externally.
-          if (!ext_by_name.count(sname)) {
-            G->makeExternal(*Sym);
-            ext_by_name[*Sym->getName()] = Sym;
+  num_threads = std::min<uint32_t>(num_threads, static_cast<uint32_t>(n));
+  if (num_threads > 1) {
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> threads;
+    threads.reserve(num_threads);
+    for (uint32_t t = 0; t < num_threads; ++t) {
+      threads.emplace_back([&]() {
+        while (true) {
+          size_t i = next.fetch_add(1, std::memory_order_relaxed);
+          if (i >= n) break;
+          if (errs[i]) continue;
+          auto res =
+              impl_->prepareSwapObject(requests[i], init_globals[i], &timings[i]);
+          if (!res.ok()) {
+            errs[i] = res.error();
           } else {
-            Sym->setScope(llvm::jitlink::Scope::Local);
+            prepared[i] = std::move(res.value());
           }
-        } else {
-          if (Sym->getScope() == llvm::jitlink::Scope::Hidden) {
-            Sym->setScope(llvm::jitlink::Scope::Default);
-          }
-          impl_->claimed_symbols_.insert(sname);
-          newly_claimed.push_back(sname);
-          probe_set.add(impl_->es_->intern(sname));
         }
-      }
-
-      {
-        std::lock_guard<std::mutex> plock(impl_->plugin_mu_);
-        impl_->pending_graph_ctxs_[graph_name] = graph_ctx;
-      }
-
-      if (auto err = impl_->obj_layer_->add(rt, std::move(G))) {
-        {
-          std::lock_guard<std::mutex> plock(impl_->plugin_mu_);
-          impl_->pending_graph_ctxs_.erase(graph_name);
-        }
-        for (const auto& s : newly_claimed) impl_->claimed_symbols_.erase(s);
-        add_err = Error::make(
-            ErrorCode::LinkError,
-            "compileModuleForSwap: ObjectLinkingLayer::add failed: " +
-                llvmErrToString(std::move(err)));
+      });
+    }
+    for (auto& th : threads) th.join();
+  } else {
+    for (size_t i = 0; i < n; ++i) {
+      if (errs[i]) continue;
+      auto res =
+          impl_->prepareSwapObject(requests[i], init_globals[i], &timings[i]);
+      if (!res.ok()) {
+        errs[i] = res.error();
+      } else {
+        prepared[i] = std::move(res.value());
       }
     }
   }
-  if (add_err) {
-    reclaimResource(handle);
-    return add_err;
-  }
 
-  // Wait for EVERY winning symbol in this swap generation (and its own transitive
-  // dependencies under LLVM 23's per-block SymbolDependenceGroups) to reach
-  // SymbolState::Ready BEFORE returning to HotswapManager!
-  if (!probe_set.empty()) {
-    auto probe_res = impl_->es_->lookup(
-        llvm::orc::JITDylibSearchOrder{
-            {impl_->guest_jd_, llvm::orc::JITDylibLookupFlags::MatchAllSymbols}},
-        std::move(probe_set));
-    if (!probe_res) {
-      reclaimResource(handle);
-      return Error::make(ErrorCode::LinkError,
-                         "compileModuleForSwap: linking swap generation failed: " +
-                             llvmErrToString(probe_res.takeError()));
+  // 3. Add all LinkGraphs before probing symbols so mutually referencing new functions
+  //    introduced across modules in the same batch resolve cleanly.
+  std::vector<std::optional<Impl::LinkedSwapHandle>> linked(n);
+  for (size_t i = 0; i < n; ++i) {
+    if (errs[i] || !prepared[i]) continue;
+    auto res = impl_->addPreparedSwapGraph(
+        std::move(*prepared[i]), requests[i].preserved_globals, &timings[i]);
+    if (!res.ok()) {
+      errs[i] = res.error();
+    } else {
+      linked[i] = std::move(res.value());
     }
   }
 
-  // 7. Build CompiledSwapArtifact from captured addresses.
-  hotswap::CompiledSwapArtifact artifact;
-  artifact.module_id = mod_id;
-  artifact.generation = new_generation;
-  artifact.metadata = std::move(meta);
-  artifact.code_ranges = graph_ctx->captured_code_ranges;
-  artifact.approx_bytes = graph_ctx->captured_bytes;
-  artifact.resource_handle = handle;
+  // 4. Wait per-module for all winning symbols to reach SymbolState::Ready.
+  for (size_t i = 0; i < n; ++i) {
+    if (errs[i]) {
+      results.push_back(*errs[i]);
+      continue;
+    }
+    results.push_back(
+        impl_->finalizeLinkedSwap(std::move(*linked[i]), &timings[i], t_total));
+  }
+  if (timings_out) *timings_out = std::move(timings);
+  return results;
+}
 
-  for (const auto& [canon, body] : rewrite_res.value().trampoline_bindings) {
-    auto it = graph_ctx->captured_symbols.find(body);
-    if (it != graph_ctx->captured_symbols.end() && it->second) {
-      artifact.compiled_functions.emplace_back(canon, it->second, Tier::Tier1Jit);
+void JITEngine::setLazyMetadataHydration(bool enabled) {
+  impl_->lazy_meta_enabled_ = enabled;
+}
+
+void JITEngine::setDeferredMetadataCountCallback(
+    std::function<void(size_t extra_modules, size_t extra_symbols)> cb) {
+  size_t mods = 0;
+  size_t syms = 0;
+  {
+    std::lock_guard<std::mutex> cblock(impl_->deferred_cb_mu_);
+    impl_->deferred_count_cb_ = std::move(cb);
+    mods = impl_->deferred_meta_modules_.load(std::memory_order_acquire);
+    syms = impl_->deferred_meta_symbols_.load(std::memory_order_acquire);
+    if (impl_->deferred_count_cb_ && (mods > 0 || syms > 0)) {
+      impl_->deferred_count_cb_(mods, syms);
     }
   }
+}
 
-  // Resolve newly introduced constructor function pointers (targeting their new gen bodies directly).
-  for (const auto& [prio, ctor_canon] : rewrite_res.value().ctors) {
-    (void)prio;
-    std::string ctor_body = makeVersionedBodyName(ctor_canon, new_generation);
-    auto it = graph_ctx->captured_symbols.find(ctor_body);
-    if (it != graph_ctx->captured_symbols.end() && it->second) {
-      artifact.new_ctors.push_back(reinterpret_cast<void (*)()>(it->second));
-    }
-  }
+void JITEngine::hydrateModuleMetadata(std::string_view module_or_source) {
+  if (!impl_->initialized_) return;
+  impl_->hydrateModuleMetadata(module_or_source);
+}
 
-  return artifact;
+void JITEngine::hydrateAllMetadata() {
+  if (!impl_->initialized_) return;
+  impl_->hydrateAllMetadata();
+}
+
+std::pair<size_t, size_t> JITEngine::deferredMetadataCounts() const {
+  return {impl_->deferred_meta_modules_.load(std::memory_order_acquire),
+          impl_->deferred_meta_symbols_.load(std::memory_order_acquire)};
 }
 
 void JITEngine::reclaimResource(hotswap::GenerationResourceHandle handle) {
-  if (handle == hotswap::kInvalidResourceHandle) return;
-  llvm::orc::ResourceTrackerSP rt;
-  {
-    std::lock_guard<std::mutex> lock(impl_->rt_mu_);
-    auto it = impl_->resource_trackers_.find(handle);
-    if (it == impl_->resource_trackers_.end()) return;
-    rt = std::move(it->second);
-    impl_->resource_trackers_.erase(it);
-  }
-  if (rt) {
-    if (auto err = rt->remove()) {
-      llvm::consumeError(std::move(err));
-    }
-  }
+  impl_->reclaimResourceInternal(handle);
 }
 
 Error JITEngine::defineAbsoluteSymbol(std::string_view name, void* addr) {
@@ -3042,7 +3969,7 @@ Error JITEngine::defineAbsoluteSymbol(std::string_view name, void* addr) {
                        "defineAbsoluteSymbol('" + std::string(name) +
                            "') failed: " + llvmErrToString(std::move(err)));
   }
-  impl_->claimed_symbols_.insert(std::string(name));
+  impl_->claimed_symbols_.insert(llvm::StringRef(name.data(), name.size()));
   return Error::success();
 }
 
@@ -3071,6 +3998,10 @@ JITStats JITEngine::stats() const {
   st.cache_misses = impl_->cache_misses_.load(std::memory_order_relaxed);
   st.symbols_resolved =
       impl_->symbols_resolved_.load(std::memory_order_relaxed);
+  st.deferred_meta_modules =
+      impl_->deferred_meta_modules_.load(std::memory_order_relaxed);
+  st.deferred_meta_symbols =
+      impl_->deferred_meta_symbols_.load(std::memory_order_relaxed);
   return st;
 }
 
