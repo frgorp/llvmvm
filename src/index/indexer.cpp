@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -17,6 +18,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -422,10 +425,17 @@ struct ExpandedUnit {
   uint32_t base_flags = kModFlagNone;
   bool is_direct = true;          // Eagerly active (direct .o or --whole-archive)
   uint32_t group_id = 0;
+  // Incremental scan-cache metadata
+  bool has_stat = false;
+  int64_t mtime_sec = 0;
+  int64_t mtime_nsec = 0;
+  uint64_t file_size = 0;
+  uint32_t cache_unit_idx = UINT32_MAX;  // Pre-resolved regular-archive member index in ScanCache
 };
 
 struct DefinedSym {
-  std::string name;
+  std::string_view name;
+  uint64_t name_hash = 0;  // Non-zero xxhash64(name)
   LinkageKind linkage = LinkageKind::External;
   SymbolKind kind = SymbolKind::Unknown;
   uint16_t flags = kSymFlagNone;
@@ -433,7 +443,8 @@ struct DefinedSym {
 };
 
 struct UndefSym {
-  std::string name;
+  std::string_view name;
+  uint64_t name_hash = 0;  // Non-zero xxhash64(name)
   bool is_weak = false;
 };
 
@@ -452,12 +463,13 @@ struct ScannedModule {
   uint32_t group_id = 0;
   uint8_t sha256[32] = {};
 
-  std::vector<std::string> comdat_names;
+  std::vector<std::string_view> comdat_names;
   std::vector<DefinedSym> defs;
   std::vector<UndefSym> undefs;
   std::vector<uint32_t> ctor_priorities;
   bool has_llvm_global_ctors = false;
-  std::vector<std::string> custom_sections_defined;
+  bool ctor_prios_extracted = false;
+  std::vector<std::string_view> custom_sections_defined;
 };
 
 struct UnitScanOutcome {
@@ -465,6 +477,11 @@ struct UnitScanOutcome {
   uint64_t bitcode_modules = 0;
   uint64_t split_lto_submodules = 0;
   uint64_t native_elf_objects = 0;
+  bool cache_hit = false;
+  int64_t mtime_sec = 0;
+  int64_t mtime_nsec = 0;
+  uint64_t file_size = 0;
+  bool has_stat = false;
   std::string error_msg;
 };
 
@@ -519,12 +536,24 @@ std::string makeCanonicalId(const ExpandedUnit& unit, uint32_t sub_idx) {
   return unit.display_path + "#" + std::to_string(sub_idx);
 }
 
+inline std::string_view saveSv(llvm::StringSaver& saver, std::string_view s) {
+  if (s.empty()) return {};
+  llvm::StringRef saved = saver.save(llvm::StringRef(s.data(), s.size()));
+  return std::string_view(saved.data(), saved.size());
+}
+
+inline uint64_t symHashNonZero(std::string_view s) {
+  uint64_t h = xxhash64(s);
+  return h == 0 ? 1 : h;
+}
+
 // Scans a bitcode MemoryBufferRef (raw .bc/.o OR extracted .llvmbc/.llvm.lto payload).
 // Uses zero-copy direct irsymtab::Reader when version matches (no upgrade / no IR parse!).
 bool scanBitcodePayload(llvm::MemoryBufferRef bc_buf,
                         const ExpandedUnit& unit,
                         ManifestModuleKind mod_kind,
                         const uint8_t sha256[32],
+                        llvm::StringSaver& saver,
                         UnitScanOutcome& out) {
   auto bfc_or_err = llvm::getBitcodeFileContents(bc_buf);
   if (!bfc_or_err) {
@@ -619,10 +648,10 @@ bool scanBitcodePayload(llvm::MemoryBufferRef bc_buf,
 
     sm.comdat_names.reserve(comdat_table.size());
     for (const auto& c : comdat_table) {
-      sm.comdat_names.emplace_back(c.first.data(), c.first.size());
+      sm.comdat_names.push_back(saveSv(saver, std::string_view(c.first.data(), c.first.size())));
     }
 
-    std::unordered_set<std::string> custom_secs_seen;
+    std::unordered_set<std::string_view> custom_secs_seen;
 
     for (const llvm::irsymtab::Symbol& sym : reader.module_symbols(static_cast<unsigned>(m))) {
       llvm::StringRef name_ref = sym.getName();
@@ -650,8 +679,8 @@ bool scanBitcodePayload(llvm::MemoryBufferRef bc_buf,
           } else if (isDtorSection(sec)) {
             sm.flags |= kModFlagHasDtors;
           } else if (isValidCIdentifier(sec) || !isStandardSectionName(sec)) {
-            if (custom_secs_seen.insert(std::string(sec)).second) {
-              sm.custom_sections_defined.emplace_back(sec);
+            if (custom_secs_seen.insert(sec).second) {
+              sm.custom_sections_defined.push_back(saveSv(saver, sec));
               sm.flags |= kModFlagHasCustomSection;
             }
           }
@@ -660,7 +689,8 @@ bool scanBitcodePayload(llvm::MemoryBufferRef bc_buf,
         if (!sym.isGlobal() || sym.isFormatSpecific()) continue;
 
         DefinedSym d;
-        d.name = std::string(name);
+        d.name = saveSv(saver, name);
+        d.name_hash = symHashNonZero(d.name);
         d.comdat_idx = sym.getComdatIndex();
 
         uint16_t sflags = kSymFlagNone;
@@ -696,15 +726,17 @@ bool scanBitcodePayload(llvm::MemoryBufferRef bc_buf,
         d.kind = is_module_asm
                      ? SymbolKind::Unknown
                      : classifySymbolKind(name, is_ir_exec, sym.isTLS(), sym.isIndirect());
-        sm.defs.push_back(std::move(d));
+        sm.defs.push_back(d);
       } else {
         if (sym.isFormatSpecific()) continue;
-        sm.undefs.push_back({std::string(name), sym.isWeak()});
+        std::string_view uname = saveSv(saver, name);
+        sm.undefs.push_back({uname, symHashNonZero(uname), sym.isWeak()});
       }
     }
 
     out.bitcode_modules++;
     if (is_split) out.split_lto_submodules++;
+    sm.ctor_prios_extracted = !sm.has_llvm_global_ctors;
     out.modules.push_back(std::move(sm));
   }
   return true;
@@ -714,6 +746,7 @@ bool scanBitcodePayload(llvm::MemoryBufferRef bc_buf,
 bool scanElfPayload(llvm::MemoryBufferRef raw_buf,
                     const ExpandedUnit& unit,
                     const uint8_t sha256[32],
+                    llvm::StringSaver& saver,
                     UnitScanOutcome& out) {
   auto obj_or_err = llvm::object::ObjectFile::createELFObjectFile(raw_buf);
   if (!obj_or_err) {
@@ -744,8 +777,13 @@ bool scanElfPayload(llvm::MemoryBufferRef raw_buf,
           llvm::identify_magic(*contents_or_err) == llvm::file_magic::bitcode) {
         llvm::MemoryBufferRef emb_buf(*contents_or_err, unit.display_path);
         UnitScanOutcome emb_out;
-        if (scanBitcodePayload(emb_buf, unit, ManifestModuleKind::EmbeddedBitcode, sha256, emb_out)) {
-          out = std::move(emb_out);
+        if (scanBitcodePayload(emb_buf, unit, ManifestModuleKind::EmbeddedBitcode, sha256, saver,
+                               emb_out)) {
+          out.modules = std::move(emb_out.modules);
+          out.bitcode_modules = emb_out.bitcode_modules;
+          out.split_lto_submodules = emb_out.split_lto_submodules;
+          out.native_elf_objects = emb_out.native_elf_objects;
+          out.error_msg = std::move(emb_out.error_msg);
           return true;
         }
       }
@@ -805,7 +843,7 @@ bool scanElfPayload(llvm::MemoryBufferRef raw_buf,
         if (group_name.empty()) continue;
 
         int32_t cidx = static_cast<int32_t>(sm.comdat_names.size());
-        sm.comdat_names.push_back(std::move(group_name));
+        sm.comdat_names.push_back(saveSv(saver, group_name));
         for (size_t k = 1; k < entries.size(); ++k) {
           sec_to_comdat[static_cast<uint64_t>(entries[k])] = cidx;
         }
@@ -816,7 +854,7 @@ bool scanElfPayload(llvm::MemoryBufferRef raw_buf,
   }
 
   // Scan ELF sections for .init_array*, .fini_array*, and custom sections.
-  std::unordered_set<std::string> custom_secs_seen;
+  std::unordered_set<std::string_view> custom_secs_seen;
   for (const llvm::object::SectionRef& sec : elf_obj->sections()) {
     llvm::object::ELFSectionRef esec(sec);
     auto name_or_err = sec.getName();
@@ -835,8 +873,8 @@ bool scanElfPayload(llvm::MemoryBufferRef raw_buf,
       sm.flags |= kModFlagHasDtors;
     } else if ((esec.getFlags() & llvm::ELF::SHF_ALLOC) != 0 &&
                (isValidCIdentifier(sname) || !isStandardSectionName(sname))) {
-      if (custom_secs_seen.insert(std::string(sname)).second) {
-        sm.custom_sections_defined.emplace_back(sname);
+      if (custom_secs_seen.insert(sname).second) {
+        sm.custom_sections_defined.push_back(saveSv(saver, sname));
         sm.flags |= kModFlagHasCustomSection;
       }
     }
@@ -866,12 +904,14 @@ bool scanElfPayload(llvm::MemoryBufferRef raw_buf,
     uint32_t sflags_raw = *flags_or_err;
 
     if (sflags_raw & llvm::object::BasicSymbolRef::SF_Undefined) {
-      sm.undefs.push_back({std::string(name), binding == llvm::ELF::STB_WEAK});
+      std::string_view uname = saveSv(saver, name);
+      sm.undefs.push_back({uname, symHashNonZero(uname), binding == llvm::ELF::STB_WEAK});
       continue;
     }
 
     DefinedSym d;
-    d.name = std::string(name);
+    d.name = saveSv(saver, name);
+    d.name_hash = symHashNonZero(d.name);
     uint16_t sflags = kSymFlagNone;
 
     if (sflags_raw & llvm::object::BasicSymbolRef::SF_Common) {
@@ -911,6 +951,7 @@ bool scanElfPayload(llvm::MemoryBufferRef raw_buf,
   }
 
   out.native_elf_objects++;
+  sm.ctor_prios_extracted = true;
   out.modules.push_back(std::move(sm));
   return true;
 }
@@ -919,6 +960,7 @@ bool scanElfPayload(llvm::MemoryBufferRef raw_buf,
 bool scanTextualIRPayload(llvm::MemoryBufferRef raw_buf,
                           const ExpandedUnit& unit,
                           const uint8_t sha256[32],
+                          llvm::StringSaver& saver,
                           UnitScanOutcome& out) {
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diag;
@@ -968,7 +1010,7 @@ bool scanTextualIRPayload(llvm::MemoryBufferRef raw_buf,
   std::memcpy(sm.sha256, sha256, 32);
 
   for (const auto& c : comdat_table) {
-    sm.comdat_names.emplace_back(c.first.data(), c.first.size());
+    sm.comdat_names.push_back(saveSv(saver, std::string_view(c.first.data(), c.first.size())));
   }
 
   // Extract exact priorities directly from llvm.global_ctors while Module is in memory.
@@ -992,7 +1034,7 @@ bool scanTextualIRPayload(llvm::MemoryBufferRef raw_buf,
     sm.flags |= kModFlagHasDtors;
   }
 
-  std::unordered_set<std::string> custom_secs_seen;
+  std::unordered_set<std::string_view> custom_secs_seen;
   for (const llvm::irsymtab::Symbol& sym : reader.module_symbols(0)) {
     llvm::StringRef name_ref = sym.getName();
     if (name_ref.empty()) continue;
@@ -1008,8 +1050,8 @@ bool scanTextualIRPayload(llvm::MemoryBufferRef raw_buf,
         } else if (isDtorSection(sec)) {
           sm.flags |= kModFlagHasDtors;
         } else if (isValidCIdentifier(sec) || !isStandardSectionName(sec)) {
-          if (custom_secs_seen.insert(std::string(sec)).second) {
-            sm.custom_sections_defined.emplace_back(sec);
+          if (custom_secs_seen.insert(sec).second) {
+            sm.custom_sections_defined.push_back(saveSv(saver, sec));
             sm.flags |= kModFlagHasCustomSection;
           }
         }
@@ -1018,7 +1060,8 @@ bool scanTextualIRPayload(llvm::MemoryBufferRef raw_buf,
       if (!sym.isGlobal() || sym.isFormatSpecific()) continue;
 
       DefinedSym d;
-      d.name = std::string(name);
+      d.name = saveSv(saver, name);
+      d.name_hash = symHashNonZero(d.name);
       d.comdat_idx = sym.getComdatIndex();
       uint16_t sflags = kSymFlagNone;
       if (sym.isCommon()) {
@@ -1043,48 +1086,816 @@ bool scanTextualIRPayload(llvm::MemoryBufferRef raw_buf,
       d.kind = (is_module_asm || is_ifunc)
                    ? SymbolKind::Unknown
                    : classifySymbolKind(name, is_ir_exec, sym.isTLS(), sym.isIndirect());
-      sm.defs.push_back(std::move(d));
+      sm.defs.push_back(d);
     } else {
       if (sym.isFormatSpecific()) continue;
-      sm.undefs.push_back({std::string(name), sym.isWeak()});
+      std::string_view uname = saveSv(saver, name);
+      sm.undefs.push_back({uname, symHashNonZero(uname), sym.isWeak()});
     }
   }
 
   out.bitcode_modules++;
+  sm.ctor_prios_extracted = true;
   out.modules.push_back(std::move(sm));
   return true;
 }
 
 // ============================================================================
-// String Pool for Flat Binary Manifest Writer
+// Fast Flat Open-Addressed String Pool (zero per-string heap allocations)
 // ============================================================================
 
 class StringPool {
  public:
   StringPool() {
-    // Offset 0 is always the empty string "".
-    blob_.push_back('\0');
-    offsets_.emplace("", 0u);
+    blob_.reserve(1024 * 64);
+    blob_.push_back('\0');  // Offset 0 is always "".
+    buckets_.resize(4096);
+    std::memset(buckets_.data(), 0, buckets_.size() * sizeof(Bucket));
   }
 
-  uint32_t intern(std::string_view s) {
+  void reserveBytes(size_t bytes) {
+    if (bytes > blob_.capacity()) blob_.reserve(bytes);
+  }
+
+  void reserveStrings(size_t count) {
+    size_t want = 4096;
+    while (want < count * 2) want <<= 1;
+    if (want > buckets_.size()) rehash(want);
+  }
+
+  uint32_t intern(std::string_view s, uint64_t precomputed_hash = 0) {
     if (s.empty()) return 0u;
-    std::string key(s);
-    auto it = offsets_.find(key);
-    if (it != offsets_.end()) return it->second;
-    uint32_t off = static_cast<uint32_t>(blob_.size());
-    blob_.append(s.data(), s.size());
-    blob_.push_back('\0');
-    offsets_.emplace(std::move(key), off);
-    return off;
+    if ((count_ + 1) * 2 > buckets_.size()) {
+      rehash(buckets_.size() * 2);
+    }
+    const uint64_t h = precomputed_hash ? precomputed_hash : hashNonZero(s);
+    const size_t mask = buckets_.size() - 1;
+    size_t idx = static_cast<size_t>(h) & mask;
+    while (true) {
+      Bucket& b = buckets_[idx];
+      if (b.hash == 0) {
+        uint32_t off = static_cast<uint32_t>(blob_.size());
+        blob_.append(s.data(), s.size());
+        blob_.push_back('\0');
+        b.hash = h;
+        b.off = off;
+        b.len = static_cast<uint32_t>(s.size());
+        ++count_;
+        return off;
+      }
+      if (b.hash == h && b.len == s.size() &&
+          std::memcmp(blob_.data() + b.off, s.data(), b.len) == 0) {
+        return b.off;
+      }
+      idx = (idx + 1) & mask;
+    }
   }
 
   const std::string& data() const { return blob_; }
 
  private:
+  struct Bucket {
+    uint64_t hash;
+    uint32_t off;
+    uint32_t len;
+  };
+
+  static uint64_t hashNonZero(std::string_view s) {
+    uint64_t h = xxhash64(s);
+    return h == 0 ? 1 : h;
+  }
+
+  void rehash(size_t new_cap) {
+    std::vector<Bucket> next(new_cap);
+    std::memset(next.data(), 0, next.size() * sizeof(Bucket));
+    const size_t mask = new_cap - 1;
+    for (const auto& b : buckets_) {
+      if (b.hash == 0) continue;
+      size_t idx = static_cast<size_t>(b.hash) & mask;
+      while (next[idx].hash != 0) idx = (idx + 1) & mask;
+      next[idx] = b;
+    }
+    buckets_.swap(next);
+  }
+
   std::string blob_;
-  std::unordered_map<std::string, uint32_t> offsets_;
+  std::vector<Bucket> buckets_;
+  size_t count_ = 0;
 };
+
+// Lightweight flat open-addressed map keyed by string_view (no per-entry heap allocs).
+// Keys must outlive the map (they point directly into ScannedModule strings).
+template <typename ValT>
+class FlatSvMap {
+ public:
+  struct Entry {
+    uint64_t hash = 0;  // 0 = empty bucket
+    std::string_view key;
+    ValT val{};
+  };
+
+  void reserve(size_t expected) {
+    size_t want = 64;
+    while (want < expected * 2) want <<= 1;
+    if (want > table_.size()) rehash(want);
+  }
+
+  Entry* find(std::string_view key, uint64_t h) {
+    if (table_.empty()) return nullptr;
+    const size_t mask = table_.size() - 1;
+    size_t idx = static_cast<size_t>(h) & mask;
+    while (true) {
+      Entry& e = table_[idx];
+      if (e.hash == 0) return nullptr;
+      if (e.hash == h && e.key == key) return &e;
+      idx = (idx + 1) & mask;
+    }
+  }
+
+  Entry* find(std::string_view key) { return find(key, hashNonZero(key)); }
+
+  // Returns {entry_ptr, inserted}.
+  std::pair<Entry*, bool> emplace(std::string_view key, uint64_t h, const ValT& val) {
+    if (table_.empty()) {
+      rehash(1024);
+    } else if ((size_ + 1) * 10 >= table_.size() * 7) {
+      rehash(table_.size() * 2);
+    }
+    const size_t mask = table_.size() - 1;
+    size_t idx = static_cast<size_t>(h) & mask;
+    while (true) {
+      Entry& e = table_[idx];
+      if (e.hash == 0) {
+        e.hash = h;
+        e.key = key;
+        e.val = val;
+        ++size_;
+        return {&e, true};
+      }
+      if (e.hash == h && e.key == key) {
+        return {&e, false};
+      }
+      idx = (idx + 1) & mask;
+    }
+  }
+
+  std::pair<Entry*, bool> emplace(std::string_view key, const ValT& val) {
+    return emplace(key, hashNonZero(key), val);
+  }
+
+  size_t size() const { return size_; }
+  const std::vector<Entry>& buckets() const { return table_; }
+
+  static uint64_t hashNonZero(std::string_view s) {
+    uint64_t h = xxhash64(s);
+    return h == 0 ? 1 : h;
+  }
+
+ private:
+  void rehash(size_t new_cap) {
+    std::vector<Entry> next(new_cap);
+    const size_t mask = new_cap - 1;
+    for (const auto& e : table_) {
+      if (e.hash == 0) continue;
+      size_t idx = static_cast<size_t>(e.hash) & mask;
+      while (next[idx].hash != 0) idx = (idx + 1) & mask;
+      next[idx] = e;
+    }
+    table_.swap(next);
+  }
+
+  std::vector<Entry> table_;
+  size_t size_ = 0;
+};
+
+// ============================================================================
+// Incremental Binary Scan Cache (LLVMSC01)
+// ============================================================================
+
+inline constexpr char kScanCacheMagic[8] = {'L', 'L', 'V', 'M', 'S', 'C', '0', '1'};
+inline constexpr uint32_t kScanCacheVersion = 1;
+inline constexpr uint32_t kUnitBaseFlagsMask =
+    kModFlagIsThinArchive | kModFlagIsArchiveMember | kModFlagIsRustRlib;
+
+#pragma pack(push, 1)
+
+struct ScanCacheHeader {
+  char magic[8];
+  uint32_t version;
+  uint32_t base_dir_str_off;
+  uint64_t strtab_offset;
+  uint64_t strtab_size;
+  uint64_t archives_offset;
+  uint32_t archive_count;
+  uint32_t direct_unit_count;
+  uint64_t archive_members_offset;
+  uint64_t archive_member_count;
+  uint64_t units_offset;
+  uint32_t unit_count;
+  uint32_t reserved1;
+  uint64_t payload_offset;
+  uint64_t payload_size;
+};
+
+struct ScanCacheArchiveEntry {
+  uint32_t abs_path_str_off;
+  int64_t mtime_sec;
+  int64_t mtime_nsec;
+  uint64_t file_size;
+  uint64_t first_member_idx;
+  uint32_t member_count;
+  uint32_t rmeta_skipped;
+  uint8_t is_thin;
+  uint8_t is_rlib;
+  uint8_t reserved[6];
+};
+
+struct ScanCacheArchiveMember {
+  uint32_t path_or_name_str_off;  // thin: resolved abs_path; regular: member_name
+  uint32_t unit_cache_idx;        // regular: index in units[]; thin: UINT32_MAX
+  uint64_t member_offset;         // 0 for thin
+  uint64_t member_size;           // 0 for thin
+};
+
+struct ScanCacheUnitEntry {
+  uint32_t key_str_off;           // abs_path for direct/thin-member; 0 for regular-ar member
+  uint32_t module_count;
+  int64_t mtime_sec;
+  int64_t mtime_nsec;
+  uint64_t file_size;
+  uint64_t payload_offset;
+};
+
+struct ScanCacheDefRecord {
+  uint32_t name_str_off;
+  int32_t comdat_idx;
+  uint16_t flags;
+  uint8_t linkage;
+  uint8_t kind;
+};
+
+struct ScanCacheUndefRecord {
+  uint32_t name_str_off;
+  uint8_t is_weak;
+  uint8_t pad[3];
+};
+
+#pragma pack(pop)
+
+inline bool scanRangeValid(uint64_t total_size,
+                           uint64_t offset,
+                           uint64_t count,
+                           uint64_t elem_size) {
+  if (elem_size > 0 && count > (UINT64_MAX / elem_size)) return false;
+  uint64_t bytes = count * elem_size;
+  if (offset > total_size) return false;
+  return bytes <= total_size - offset;
+}
+
+class ScanCacheReader {
+ public:
+  ScanCacheReader() = default;
+  ~ScanCacheReader() { close(); }
+
+  ScanCacheReader(const ScanCacheReader&) = delete;
+  ScanCacheReader& operator=(const ScanCacheReader&) = delete;
+
+  bool open(const std::string& path, std::string_view expected_base_dir) {
+    close();
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        static_cast<uint64_t>(st.st_size) < sizeof(ScanCacheHeader)) {
+      ::close(fd);
+      return false;
+    }
+
+    size_t sz = static_cast<size_t>(st.st_size);
+    void* ptr = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (ptr == MAP_FAILED) {
+      ::close(fd);
+      return false;
+    }
+
+    fd_ = fd;
+    data_ = static_cast<const uint8_t*>(ptr);
+    size_ = sz;
+
+    std::memcpy(&hdr_, data_, sizeof(hdr_));
+    if (std::memcmp(hdr_.magic, kScanCacheMagic, sizeof(kScanCacheMagic)) != 0 ||
+        hdr_.version != kScanCacheVersion ||
+        !scanRangeValid(size_, hdr_.strtab_offset, hdr_.strtab_size, 1) ||
+        !scanRangeValid(size_, hdr_.archives_offset, hdr_.archive_count,
+                        sizeof(ScanCacheArchiveEntry)) ||
+        !scanRangeValid(size_, hdr_.archive_members_offset, hdr_.archive_member_count,
+                        sizeof(ScanCacheArchiveMember)) ||
+        !scanRangeValid(size_, hdr_.units_offset, hdr_.unit_count,
+                        sizeof(ScanCacheUnitEntry)) ||
+        !scanRangeValid(size_, hdr_.payload_offset, hdr_.payload_size, 1) ||
+        hdr_.strtab_size == 0 ||
+        data_[hdr_.strtab_offset] != '\0' ||
+        data_[hdr_.strtab_offset + hdr_.strtab_size - 1] != '\0' ||
+        hdr_.base_dir_str_off >= hdr_.strtab_size) {
+      close();
+      return false;
+    }
+
+    if (getString(hdr_.base_dir_str_off) != expected_base_dir) {
+      close();
+      return false;
+    }
+
+    archive_map_.reserve(hdr_.archive_count * 2 + 16);
+    for (uint32_t i = 0; i < hdr_.archive_count; ++i) {
+      ScanCacheArchiveEntry ae = getArchive(i);
+      std::string_view p = getString(ae.abs_path_str_off);
+      if (!p.empty()) archive_map_.emplace(p, i);
+    }
+
+    unit_map_.reserve(hdr_.unit_count * 2 + 16);
+    for (uint32_t i = 0; i < hdr_.unit_count; ++i) {
+      ScanCacheUnitEntry ue = getUnit(i);
+      if (ue.key_str_off == 0) continue;
+      std::string_view p = getString(ue.key_str_off);
+      if (!p.empty()) unit_map_.emplace(p, i);
+    }
+
+    loaded_ = true;
+    return true;
+  }
+
+  void close() {
+    if (data_ != nullptr && size_ > 0) {
+      ::munmap(const_cast<uint8_t*>(data_), size_);
+    }
+    if (fd_ >= 0) ::close(fd_);
+    data_ = nullptr;
+    size_ = 0;
+    fd_ = -1;
+    loaded_ = false;
+    archive_map_.clear();
+    unit_map_.clear();
+  }
+
+  bool loaded() const { return loaded_; }
+  uint32_t archiveCount() const { return loaded_ ? hdr_.archive_count : 0; }
+  uint32_t directUnitCount() const { return loaded_ ? hdr_.direct_unit_count : 0; }
+  uint32_t unitCount() const { return loaded_ ? hdr_.unit_count : 0; }
+  size_t strtabSize() const { return loaded_ ? static_cast<size_t>(hdr_.strtab_size) : 0; }
+  size_t payloadSize() const { return loaded_ ? static_cast<size_t>(hdr_.payload_size) : 0; }
+
+  std::string_view getString(uint32_t off) const {
+    if (!data_ || off >= hdr_.strtab_size) return {};
+    return std::string_view(reinterpret_cast<const char*>(data_ + hdr_.strtab_offset + off));
+  }
+
+  std::optional<uint32_t> findArchive(std::string_view abs_path) const {
+    if (!loaded_) return std::nullopt;
+    auto it = archive_map_.find(abs_path);
+    if (it == archive_map_.end()) return std::nullopt;
+    return it->second;
+  }
+
+  std::optional<uint32_t> findUnit(std::string_view abs_path) const {
+    if (!loaded_) return std::nullopt;
+    auto it = unit_map_.find(abs_path);
+    if (it == unit_map_.end()) return std::nullopt;
+    return it->second;
+  }
+
+  ScanCacheArchiveEntry getArchive(uint32_t idx) const {
+    ScanCacheArchiveEntry ae{};
+    std::memcpy(&ae,
+                data_ + hdr_.archives_offset +
+                    static_cast<size_t>(idx) * sizeof(ScanCacheArchiveEntry),
+                sizeof(ae));
+    return ae;
+  }
+
+  ScanCacheArchiveMember getArchiveMember(uint64_t idx) const {
+    ScanCacheArchiveMember am{};
+    std::memcpy(&am,
+                data_ + hdr_.archive_members_offset +
+                    static_cast<size_t>(idx) * sizeof(ScanCacheArchiveMember),
+                sizeof(am));
+    return am;
+  }
+
+  ScanCacheUnitEntry getUnit(uint32_t idx) const {
+    ScanCacheUnitEntry ue{};
+    std::memcpy(&ue,
+                data_ + hdr_.units_offset +
+                    static_cast<size_t>(idx) * sizeof(ScanCacheUnitEntry),
+                sizeof(ue));
+    return ue;
+  }
+
+  bool deserializeUnit(uint32_t idx, const ExpandedUnit& u, UnitScanOutcome& out) const {
+    if (!loaded_ || idx >= hdr_.unit_count) return false;
+    ScanCacheUnitEntry ue = getUnit(idx);
+    if (ue.payload_offset > hdr_.payload_size) return false;
+
+    const uint8_t* p = data_ + hdr_.payload_offset + ue.payload_offset;
+    const uint8_t* end = data_ + hdr_.payload_offset + hdr_.payload_size;
+
+    auto read_raw = [&](void* dst, size_t n) -> bool {
+      if (static_cast<size_t>(end - p) < n) return false;
+      std::memcpy(dst, p, n);
+      p += n;
+      return true;
+    };
+
+    UnitScanOutcome tmp;
+    tmp.modules.reserve(ue.module_count);
+    for (uint32_t m = 0; m < ue.module_count; ++m) {
+      ScannedModule sm;
+      uint32_t scan_flags = 0;
+      uint8_t kind_u8 = 0, has_ctors_u8 = 0, prios_ext_u8 = 0, pad_u8 = 0;
+      if (!read_raw(&sm.sub_module_index, sizeof(uint32_t)) ||
+          !read_raw(&scan_flags, sizeof(uint32_t)) ||
+          !read_raw(&kind_u8, 1) ||
+          !read_raw(&has_ctors_u8, 1) ||
+          !read_raw(&prios_ext_u8, 1) ||
+          !read_raw(&pad_u8, 1) ||
+          !read_raw(sm.sha256, 32)) {
+        return false;
+      }
+      sm.unit_id = u.unit_id;
+      sm.canonical_id = makeCanonicalId(u, sm.sub_module_index);
+      sm.file_path = u.display_path;
+      sm.member_name = u.member_name;
+      sm.member_offset = u.member_offset;
+      sm.member_size = u.member_size;
+      sm.kind = static_cast<ManifestModuleKind>(kind_u8);
+      sm.flags = u.base_flags | (scan_flags & ~kUnitBaseFlagsMask);
+      sm.is_direct = u.is_direct;
+      sm.group_id = u.group_id;
+      sm.has_llvm_global_ctors = (has_ctors_u8 != 0);
+      sm.ctor_prios_extracted = (prios_ext_u8 != 0);
+
+      uint32_t comdat_count = 0;
+      if (!read_raw(&comdat_count, sizeof(uint32_t))) return false;
+      if (!scanRangeValid(static_cast<size_t>(end - p), 0, comdat_count, sizeof(uint32_t))) {
+        return false;
+      }
+      sm.comdat_names.reserve(comdat_count);
+      for (uint32_t c = 0; c < comdat_count; ++c) {
+        uint32_t soff = 0;
+        std::memcpy(&soff, p, sizeof(uint32_t));
+        p += sizeof(uint32_t);
+        sm.comdat_names.push_back(getString(soff));
+      }
+
+      uint32_t def_count = 0;
+      if (!read_raw(&def_count, sizeof(uint32_t))) return false;
+      if (!scanRangeValid(static_cast<size_t>(end - p), 0, def_count,
+                          sizeof(ScanCacheDefRecord))) {
+        return false;
+      }
+      sm.defs.reserve(def_count);
+      for (uint32_t d = 0; d < def_count; ++d) {
+        ScanCacheDefRecord dr{};
+        std::memcpy(&dr, p, sizeof(dr));
+        p += sizeof(dr);
+        DefinedSym ds;
+        ds.name = getString(dr.name_str_off);
+        ds.name_hash = symHashNonZero(ds.name);
+        ds.comdat_idx = dr.comdat_idx;
+        ds.flags = dr.flags;
+        ds.linkage = static_cast<LinkageKind>(dr.linkage);
+        ds.kind = static_cast<SymbolKind>(dr.kind);
+        sm.defs.push_back(ds);
+      }
+
+      uint32_t undef_count = 0;
+      if (!read_raw(&undef_count, sizeof(uint32_t))) return false;
+      if (!scanRangeValid(static_cast<size_t>(end - p), 0, undef_count,
+                          sizeof(ScanCacheUndefRecord))) {
+        return false;
+      }
+      sm.undefs.reserve(undef_count);
+      for (uint32_t k = 0; k < undef_count; ++k) {
+        ScanCacheUndefRecord ur{};
+        std::memcpy(&ur, p, sizeof(ur));
+        p += sizeof(ur);
+        std::string_view uname = getString(ur.name_str_off);
+        sm.undefs.push_back({uname, symHashNonZero(uname), ur.is_weak != 0});
+      }
+
+      uint32_t prio_count = 0;
+      if (!read_raw(&prio_count, sizeof(uint32_t))) return false;
+      if (!scanRangeValid(static_cast<size_t>(end - p), 0, prio_count, sizeof(uint32_t))) {
+        return false;
+      }
+      sm.ctor_priorities.resize(prio_count);
+      if (prio_count > 0) {
+        std::memcpy(sm.ctor_priorities.data(), p, prio_count * sizeof(uint32_t));
+        p += prio_count * sizeof(uint32_t);
+      }
+
+      uint32_t csec_count = 0;
+      if (!read_raw(&csec_count, sizeof(uint32_t))) return false;
+      if (!scanRangeValid(static_cast<size_t>(end - p), 0, csec_count, sizeof(uint32_t))) {
+        return false;
+      }
+      sm.custom_sections_defined.reserve(csec_count);
+      for (uint32_t c = 0; c < csec_count; ++c) {
+        uint32_t soff = 0;
+        std::memcpy(&soff, p, sizeof(uint32_t));
+        p += sizeof(uint32_t);
+        sm.custom_sections_defined.push_back(getString(soff));
+      }
+
+      if (sm.kind == ManifestModuleKind::NativeElf) {
+        tmp.native_elf_objects++;
+      } else {
+        tmp.bitcode_modules++;
+        if (sm.flags & kModFlagIsSplitLtoUnit) tmp.split_lto_submodules++;
+      }
+      tmp.modules.push_back(std::move(sm));
+    }
+
+    tmp.cache_hit = true;
+    tmp.has_stat = true;
+    tmp.mtime_sec = ue.mtime_sec;
+    tmp.mtime_nsec = ue.mtime_nsec;
+    tmp.file_size = ue.file_size;
+    out = std::move(tmp);
+    return true;
+  }
+
+ private:
+  int fd_ = -1;
+  const uint8_t* data_ = nullptr;
+  size_t size_ = 0;
+  ScanCacheHeader hdr_{};
+  bool loaded_ = false;
+  std::unordered_map<std::string_view, uint32_t> archive_map_;
+  std::unordered_map<std::string_view, uint32_t> unit_map_;
+};
+
+struct ArchiveCacheBuildInfo {
+  std::string abs_path;
+  int64_t mtime_sec = 0;
+  int64_t mtime_nsec = 0;
+  uint64_t file_size = 0;
+  bool is_thin = false;
+  bool is_rlib = false;
+  uint32_t rmeta_skipped = 0;
+  struct MemberRef {
+    std::string path_or_name;
+    uint64_t member_offset = 0;
+    uint64_t member_size = 0;
+    uint32_t unit_idx = UINT32_MAX;  // Index into units[] (for regular archives)
+  };
+  std::vector<MemberRef> members;
+};
+
+bool writeScanCache(const std::string& cache_path,
+                    const std::string& base_dir,
+                    const std::vector<ArchiveCacheBuildInfo>& archives,
+                    const std::vector<ExpandedUnit>& units,
+                    const std::vector<UnitScanOutcome>& outcomes,
+                    const std::vector<ScannedModule>& all_modules,
+                    const std::vector<std::vector<uint32_t>>& unit_to_modules,
+                    const ScanCacheReader* prev_cache) {
+  StringPool sp;
+  if (prev_cache && prev_cache->loaded()) {
+    sp.reserveBytes(prev_cache->strtabSize() + 1024 * 64);
+  }
+  sp.reserveStrings(std::max<size_t>(4096, units.size() * 8));
+
+  uint32_t base_dir_off = sp.intern(base_dir);
+
+  std::vector<ScanCacheUnitEntry> unit_entries;
+  unit_entries.reserve(units.size());
+  std::vector<uint32_t> expanded_to_cache_unit(units.size(), UINT32_MAX);
+  std::unordered_set<std::string_view> seen_unit_keys;
+  seen_unit_keys.reserve(units.size() * 2 + 16);
+
+  std::vector<uint8_t> payload;
+  if (prev_cache && prev_cache->loaded()) {
+    payload.reserve(prev_cache->payloadSize() + 1024 * 64);
+  } else {
+    payload.reserve(units.size() * 256);
+  }
+
+  auto append_raw = [&](const void* src, size_t n) {
+    if (n == 0) return;
+    const auto* bp = static_cast<const uint8_t*>(src);
+    payload.insert(payload.end(), bp, bp + n);
+  };
+
+  for (size_t i = 0; i < units.size(); ++i) {
+    const ExpandedUnit& u = units[i];
+    const UnitScanOutcome& oc = outcomes[i];
+    if (!oc.has_stat) continue;
+
+    const bool is_reg_ar_member = (u.base_flags & kModFlagIsArchiveMember) != 0;
+    uint32_t key_off = 0;
+    if (!is_reg_ar_member) {
+      if (!seen_unit_keys.insert(u.abs_path).second) {
+        continue;
+      }
+      key_off = sp.intern(u.abs_path);
+    }
+
+    ScanCacheUnitEntry ue{};
+    ue.key_str_off = key_off;
+    ue.mtime_sec = oc.mtime_sec;
+    ue.mtime_nsec = oc.mtime_nsec;
+    ue.file_size = oc.file_size;
+    ue.payload_offset = payload.size();
+    ue.module_count = static_cast<uint32_t>(unit_to_modules[i].size());
+
+    for (uint32_t midx : unit_to_modules[i]) {
+      const ScannedModule& sm = all_modules[midx];
+      uint32_t scan_flags = sm.flags & ~kUnitBaseFlagsMask;
+      uint8_t kind_u8 = static_cast<uint8_t>(sm.kind);
+      uint8_t has_ctors_u8 = sm.has_llvm_global_ctors ? 1u : 0u;
+      uint8_t prios_ext_u8 = sm.ctor_prios_extracted ? 1u : 0u;
+      uint8_t pad_u8 = 0u;
+      append_raw(&sm.sub_module_index, sizeof(uint32_t));
+      append_raw(&scan_flags, sizeof(uint32_t));
+      append_raw(&kind_u8, 1);
+      append_raw(&has_ctors_u8, 1);
+      append_raw(&prios_ext_u8, 1);
+      append_raw(&pad_u8, 1);
+      append_raw(sm.sha256, 32);
+
+      uint32_t comdat_count = static_cast<uint32_t>(sm.comdat_names.size());
+      append_raw(&comdat_count, sizeof(uint32_t));
+      for (const auto& c : sm.comdat_names) {
+        uint32_t soff = sp.intern(c);
+        append_raw(&soff, sizeof(uint32_t));
+      }
+
+      uint32_t def_count = static_cast<uint32_t>(sm.defs.size());
+      append_raw(&def_count, sizeof(uint32_t));
+      for (const auto& d : sm.defs) {
+        ScanCacheDefRecord dr{};
+        dr.name_str_off = sp.intern(d.name, d.name_hash);
+        dr.comdat_idx = d.comdat_idx;
+        dr.flags = d.flags;
+        dr.linkage = static_cast<uint8_t>(d.linkage);
+        dr.kind = static_cast<uint8_t>(d.kind);
+        append_raw(&dr, sizeof(dr));
+      }
+
+      uint32_t undef_count = static_cast<uint32_t>(sm.undefs.size());
+      append_raw(&undef_count, sizeof(uint32_t));
+      for (const auto& ud : sm.undefs) {
+        ScanCacheUndefRecord ur{};
+        ur.name_str_off = sp.intern(ud.name, ud.name_hash);
+        ur.is_weak = ud.is_weak ? 1u : 0u;
+        append_raw(&ur, sizeof(ur));
+      }
+
+      uint32_t prio_count = static_cast<uint32_t>(sm.ctor_priorities.size());
+      append_raw(&prio_count, sizeof(uint32_t));
+      if (prio_count > 0) {
+        append_raw(sm.ctor_priorities.data(), prio_count * sizeof(uint32_t));
+      }
+
+      uint32_t csec_count = static_cast<uint32_t>(sm.custom_sections_defined.size());
+      append_raw(&csec_count, sizeof(uint32_t));
+      for (const auto& cs : sm.custom_sections_defined) {
+        uint32_t soff = sp.intern(cs);
+        append_raw(&soff, sizeof(uint32_t));
+      }
+    }
+
+    expanded_to_cache_unit[i] = static_cast<uint32_t>(unit_entries.size());
+    unit_entries.push_back(ue);
+  }
+
+  std::vector<ScanCacheArchiveEntry> archive_entries;
+  std::vector<ScanCacheArchiveMember> archive_members;
+  archive_entries.reserve(archives.size());
+  std::unordered_set<std::string_view> seen_archives;
+  seen_archives.reserve(archives.size() * 2 + 16);
+
+  for (const auto& ar : archives) {
+    if (!seen_archives.insert(ar.abs_path).second) continue;
+    ScanCacheArchiveEntry ae{};
+    ae.abs_path_str_off = sp.intern(ar.abs_path);
+    ae.mtime_sec = ar.mtime_sec;
+    ae.mtime_nsec = ar.mtime_nsec;
+    ae.file_size = ar.file_size;
+    ae.first_member_idx = archive_members.size();
+    ae.member_count = static_cast<uint32_t>(ar.members.size());
+    ae.rmeta_skipped = ar.rmeta_skipped;
+    ae.is_thin = ar.is_thin ? 1u : 0u;
+    ae.is_rlib = ar.is_rlib ? 1u : 0u;
+
+    for (const auto& m : ar.members) {
+      ScanCacheArchiveMember am{};
+      am.path_or_name_str_off = sp.intern(m.path_or_name);
+      am.unit_cache_idx =
+          (!ar.is_thin && m.unit_idx < expanded_to_cache_unit.size())
+              ? expanded_to_cache_unit[m.unit_idx]
+              : UINT32_MAX;
+      am.member_offset = m.member_offset;
+      am.member_size = m.member_size;
+      archive_members.push_back(am);
+    }
+    archive_entries.push_back(ae);
+  }
+
+  ScanCacheHeader hdr{};
+  std::memcpy(hdr.magic, kScanCacheMagic, sizeof(kScanCacheMagic));
+  hdr.version = kScanCacheVersion;
+  hdr.base_dir_str_off = base_dir_off;
+
+  uint64_t off = alignUp64(sizeof(ScanCacheHeader), 8);
+  hdr.archives_offset = off;
+  hdr.archive_count = static_cast<uint32_t>(archive_entries.size());
+  uint32_t direct_count = 0;
+  for (const auto& u : units) {
+    if ((u.base_flags & (kModFlagIsArchiveMember | kModFlagIsThinArchive)) == 0) {
+      ++direct_count;
+    }
+  }
+  hdr.direct_unit_count = direct_count;
+  off = alignUp64(off + archive_entries.size() * sizeof(ScanCacheArchiveEntry), 8);
+
+  hdr.archive_members_offset = off;
+  hdr.archive_member_count = archive_members.size();
+  off = alignUp64(off + archive_members.size() * sizeof(ScanCacheArchiveMember), 8);
+
+  hdr.units_offset = off;
+  hdr.unit_count = static_cast<uint32_t>(unit_entries.size());
+  off = alignUp64(off + unit_entries.size() * sizeof(ScanCacheUnitEntry), 8);
+
+  hdr.payload_offset = off;
+  hdr.payload_size = payload.size();
+  off = alignUp64(off + payload.size(), 8);
+
+  hdr.strtab_offset = off;
+  hdr.strtab_size = sp.data().size();
+
+  fs::path cpath(cache_path);
+  if (cpath.has_parent_path()) {
+    std::error_code ec;
+    fs::create_directories(cpath.parent_path(), ec);
+  }
+  std::string tmp_path =
+      cache_path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+
+  {
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    uint64_t written = 0;
+    auto pad_to = [&](uint64_t target) {
+      static const char zeros[8] = {};
+      if (target > written) {
+        uint64_t diff = target - written;
+        while (diff > 0) {
+          uint64_t chunk = std::min<uint64_t>(diff, sizeof(zeros));
+          ofs.write(zeros, static_cast<std::streamsize>(chunk));
+          written += chunk;
+          diff -= chunk;
+        }
+      }
+    };
+    auto write_bytes = [&](const void* ptr, size_t n) {
+      if (n == 0) return;
+      ofs.write(static_cast<const char*>(ptr), static_cast<std::streamsize>(n));
+      written += n;
+    };
+
+    write_bytes(&hdr, sizeof(hdr));
+    pad_to(hdr.archives_offset);
+    write_bytes(archive_entries.data(), archive_entries.size() * sizeof(ScanCacheArchiveEntry));
+    pad_to(hdr.archive_members_offset);
+    write_bytes(archive_members.data(), archive_members.size() * sizeof(ScanCacheArchiveMember));
+    pad_to(hdr.units_offset);
+    write_bytes(unit_entries.data(), unit_entries.size() * sizeof(ScanCacheUnitEntry));
+    pad_to(hdr.payload_offset);
+    write_bytes(payload.data(), payload.size());
+    pad_to(hdr.strtab_offset);
+    write_bytes(sp.data().data(), sp.data().size());
+
+    ofs.flush();
+    if (!ofs) {
+      ofs.close();
+      std::error_code ec;
+      fs::remove(tmp_path, ec);
+      return false;
+    }
+  }
+
+  std::error_code ec;
+  fs::rename(tmp_path, cache_path, ec);
+  if (ec) {
+    std::error_code rm_ec;
+    fs::remove(tmp_path, rm_ec);
+    return false;
+  }
+  return true;
+}
 
 }  // namespace
 
@@ -1537,12 +2348,33 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
   IndexStats stats{};
   stats.total_input_files = inputs_.size();
 
+  const bool use_scan_cache = opts_.incremental && !opts_.no_cache;
+  const std::string scan_cache_path =
+      opts_.scan_cache_path.empty() ? (opts_.output_manifest_path + ".scancache")
+                                    : opts_.scan_cache_path;
+  ScanCacheReader scan_cache;
+  if (use_scan_cache) {
+    if (scan_cache.open(scan_cache_path, base_dir)) {
+      LLVMVM_LOG_INFO("index", "Loaded scan cache '" << scan_cache_path << "' ("
+                                                     << scan_cache.archiveCount() << " archives, "
+                                                     << scan_cache.unitCount() << " units)");
+    } else {
+      LLVMVM_LOG_INFO("index", "Scan cache unavailable or stale at '" << scan_cache_path
+                                                                      << "'; performing full scan");
+    }
+  }
+  bool archive_dirty = false;
+  std::atomic<bool> ctor_prios_updated{false};
+  std::atomic<uint64_t> cache_hits{0};
+  std::atomic<uint64_t> cache_misses{0};
+
   // ==========================================================================
   // Phase 1: Expand direct objects, GNU thin archives (no symtab!), regular .a,
   // and Rust .rlib archives (skipping lib.rmeta / *.rmeta by filename!).
   // ==========================================================================
   std::vector<ExpandedUnit> units;
   units.reserve(inputs_.size() * 2);
+  std::vector<ArchiveCacheBuildInfo> archive_records;
 
   // Keep mmap'd regular archive / .rlib buffers alive across Phase 2 (and ctor refinement).
   std::vector<std::unique_ptr<llvm::MemoryBuffer>> archive_buffers;
@@ -1553,25 +2385,129 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
     std::string disp_path = util::makeRelativeIfUnder(base_dir, abs_path);
     const bool is_rlib = isRustRlibPath(abs_path);
 
-    if (!fs::exists(abs_path)) {
+    struct stat st {};
+    if (::stat(abs_path.c_str(), &st) != 0) {
       return Error::make(ErrorCode::NotFound,
                          "Input file does not exist: '" + abs_path + "' (from '" + inp.path + "')");
     }
+    const int64_t f_mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+    const int64_t f_mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+    const uint64_t f_size = static_cast<uint64_t>(st.st_size);
 
-    // Peek magic bytes (8 bytes) to reliably identify regular vs thin archives regardless of ext.
+    // Fast path 1a: cached archive (.a / thin .a / .rlib) with matching stat.
+    if (scan_cache.loaded()) {
+      if (auto ar_idx = scan_cache.findArchive(abs_path)) {
+        ScanCacheArchiveEntry ae = scan_cache.getArchive(*ar_idx);
+        if (ae.mtime_sec == f_mtime_sec && ae.mtime_nsec == f_mtime_nsec &&
+            ae.file_size == f_size) {
+          const bool ae_thin = (ae.is_thin != 0);
+          const bool ae_rlib = (ae.is_rlib != 0);
+          bool cache_ar_ok = true;
+          if (!ae_thin) {
+            for (uint32_t m = 0; m < ae.member_count; ++m) {
+              ScanCacheArchiveMember am = scan_cache.getArchiveMember(ae.first_member_idx + m);
+              if (am.unit_cache_idx >= scan_cache.unitCount()) {
+                cache_ar_ok = false;
+                break;
+              }
+            }
+          }
+          if (cache_ar_ok) {
+            stats.rlib_rmeta_skipped += ae.rmeta_skipped;
+            if (ae_rlib) stats.rlib_members_scanned += ae.member_count;
+            else stats.archive_members_scanned += ae.member_count;
+
+            ArchiveCacheBuildInfo arec;
+            arec.abs_path = abs_path;
+            arec.mtime_sec = f_mtime_sec;
+            arec.mtime_nsec = f_mtime_nsec;
+            arec.file_size = f_size;
+            arec.is_thin = ae_thin;
+            arec.is_rlib = ae_rlib;
+            arec.rmeta_skipped = ae.rmeta_skipped;
+            arec.members.reserve(ae.member_count);
+
+            for (uint32_t m = 0; m < ae.member_count; ++m) {
+              ScanCacheArchiveMember am = scan_cache.getArchiveMember(ae.first_member_idx + m);
+              std::string_view p_or_n = scan_cache.getString(am.path_or_name_str_off);
+
+              ExpandedUnit u;
+              u.unit_id = static_cast<uint32_t>(units.size());
+              u.is_direct = inp.is_whole_archive || !inp.is_lazy_lib;
+              u.group_id = inp.group_id;
+
+              if (ae_thin) {
+                u.abs_path = std::string(p_or_n);
+                u.display_path = util::makeRelativeIfUnder(base_dir, u.abs_path);
+                u.archive_buf_idx = UINT32_MAX;
+                u.base_flags = kModFlagIsThinArchive | (ae_rlib ? kModFlagIsRustRlib : 0u);
+                arec.members.push_back({u.abs_path, 0, 0, UINT32_MAX});
+              } else {
+                u.abs_path = abs_path;
+                u.display_path = disp_path;
+                u.member_name = std::string(p_or_n);
+                u.member_offset = am.member_offset;
+                u.member_size = am.member_size;
+                u.archive_buf_idx = UINT32_MAX;
+                u.base_flags = kModFlagIsArchiveMember | (ae_rlib ? kModFlagIsRustRlib : 0u);
+                u.has_stat = true;
+                u.mtime_sec = f_mtime_sec;
+                u.mtime_nsec = f_mtime_nsec;
+                u.file_size = f_size;
+                u.cache_unit_idx = am.unit_cache_idx;
+                arec.members.push_back({u.member_name, am.member_offset, am.member_size, u.unit_id});
+              }
+              units.push_back(std::move(u));
+            }
+            if (use_scan_cache) archive_records.push_back(std::move(arec));
+            continue;
+          }
+        }
+      }
+
+      // Fast path 1b: cached standalone non-archive file with matching stat (skip magic peek!).
+      if (auto u_idx = scan_cache.findUnit(abs_path)) {
+        ScanCacheUnitEntry ue = scan_cache.getUnit(*u_idx);
+        if (ue.mtime_sec == f_mtime_sec && ue.mtime_nsec == f_mtime_nsec &&
+            ue.file_size == f_size) {
+          if (!inp.is_lazy_lib && !seen_direct_paths.insert(abs_path).second) {
+            continue;
+          }
+          ExpandedUnit u;
+          u.unit_id = static_cast<uint32_t>(units.size());
+          u.display_path = std::move(disp_path);
+          u.abs_path = std::move(abs_path);
+          u.is_direct = !inp.is_lazy_lib;
+          u.group_id = inp.group_id;
+          u.base_flags = kModFlagNone;
+          u.has_stat = true;
+          u.mtime_sec = f_mtime_sec;
+          u.mtime_nsec = f_mtime_nsec;
+          u.file_size = f_size;
+          u.cache_unit_idx = *u_idx;
+          units.push_back(std::move(u));
+          continue;
+        }
+      }
+    }
+
+    // Cache miss (or non-incremental): peek magic bytes (8 bytes) via POSIX open/read.
     char magic[8] = {};
     {
-      std::ifstream f(abs_path, std::ios::binary);
-      if (!f) {
+      int mfd = ::open(abs_path.c_str(), O_RDONLY | O_CLOEXEC);
+      if (mfd < 0) {
         return Error::make(ErrorCode::IOError, "Failed to open input: " + abs_path);
       }
-      f.read(magic, sizeof(magic));
+      ssize_t nr = ::read(mfd, magic, sizeof(magic));
+      ::close(mfd);
+      (void)nr;
     }
 
     const bool is_thin_ar = (std::memcmp(magic, llvm::object::ThinArchiveMagic, 8) == 0);
     const bool is_reg_ar = (std::memcmp(magic, llvm::object::ArchiveMagic, 8) == 0);
 
     if (is_thin_ar || is_reg_ar) {
+      archive_dirty = true;
       auto mb_or_err = llvm::MemoryBuffer::getFile(abs_path);
       if (!mb_or_err) {
         return Error::make(ErrorCode::IOError,
@@ -1592,6 +2528,14 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
         archive_buffers.push_back(std::move(*mb_or_err));
       }
 
+      ArchiveCacheBuildInfo arec;
+      arec.abs_path = abs_path;
+      arec.mtime_sec = f_mtime_sec;
+      arec.mtime_nsec = f_mtime_nsec;
+      arec.file_size = f_size;
+      arec.is_thin = is_thin_ar;
+      arec.is_rlib = is_rlib;
+
       const std::string ar_parent_dir = util::parentDir(abs_path);
       llvm::Error iter_err = llvm::Error::success();
       for (const auto& child : ar.children(iter_err, /*SkipInternal=*/true)) {
@@ -1607,6 +2551,7 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
         // (lib.rmeta starts with \x7fELF, so inspecting its bytes would misclassify it!)
         if (is_rlib && isRmetaMemberName(member_name)) {
           stats.rlib_rmeta_skipped++;
+          arec.rmeta_skipped++;
           continue;
         }
 
@@ -1628,6 +2573,7 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
           u.member_size = 0;
           u.archive_buf_idx = UINT32_MAX;
           u.base_flags = kModFlagIsThinArchive | (is_rlib ? kModFlagIsRustRlib : 0u);
+          arec.members.push_back({u.abs_path, 0, 0, UINT32_MAX});
         } else {
           auto size_or_err = child.getSize();
           if (!size_or_err) {
@@ -1643,6 +2589,11 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
           u.member_size = msize;
           u.archive_buf_idx = buf_idx;
           u.base_flags = kModFlagIsArchiveMember | (is_rlib ? kModFlagIsRustRlib : 0u);
+          u.has_stat = true;
+          u.mtime_sec = f_mtime_sec;
+          u.mtime_nsec = f_mtime_nsec;
+          u.file_size = f_size;
+          arec.members.push_back({u.member_name, u.member_offset, u.member_size, u.unit_id});
         }
         units.push_back(std::move(u));
       }
@@ -1651,6 +2602,7 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
                            "Error iterating archive '" + abs_path + "': " +
                                llvm::toString(std::move(iter_err)));
       }
+      if (use_scan_cache) archive_records.push_back(std::move(arec));
     } else {
       // Direct object / bitcode / textual IR file.
       if (!inp.is_lazy_lib && !seen_direct_paths.insert(abs_path).second) {
@@ -1663,13 +2615,20 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
       u.is_direct = !inp.is_lazy_lib;
       u.group_id = inp.group_id;
       u.base_flags = kModFlagNone;
+      u.has_stat = true;
+      u.mtime_sec = f_mtime_sec;
+      u.mtime_nsec = f_mtime_nsec;
+      u.file_size = f_size;
       units.push_back(std::move(u));
     }
   }
 
+  const auto t_phase1 = Clock::now();
   LLVMVM_LOG_INFO("index", "Expanded " << inputs_.size() << " inputs into " << units.size()
                                        << " scannable units (skipped " << stats.rlib_rmeta_skipped
-                                       << " .rmeta entries)");
+                                       << " .rmeta entries) in "
+                                       << std::chrono::duration<double>(t_phase1 - t_start).count()
+                                       << "s");
 
   // ==========================================================================
   // Phase 2: Parallel Scanning (IRSymtab / ELFObjectFile / .ll + SHA-256)
@@ -1681,17 +2640,63 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
       static_cast<uint32_t>(std::max<size_t>(1, units.size())));
 
   std::atomic<size_t> next_unit{0};
+  std::vector<std::unique_ptr<llvm::BumpPtrAllocator>> worker_allocs(num_threads);
   std::vector<std::thread> workers;
   workers.reserve(num_threads);
 
   for (uint32_t t = 0; t < num_threads; ++t) {
-    workers.emplace_back([&]() {
+    worker_allocs[t] = std::make_unique<llvm::BumpPtrAllocator>();
+    workers.emplace_back([&, t]() {
+      llvm::StringSaver saver(*worker_allocs[t]);
       while (true) {
         size_t i = next_unit.fetch_add(1, std::memory_order_relaxed);
         if (i >= units.size()) break;
 
         const ExpandedUnit& u = units[i];
         UnitScanOutcome& out = outcomes[i];
+
+        // Fast path 2a: Phase 1 already matched a cached direct file or regular archive member.
+        if (u.cache_unit_idx != UINT32_MAX) {
+          if (scan_cache.deserializeUnit(u.cache_unit_idx, u, out)) {
+            cache_hits.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+        }
+
+        // Fast path 2b: thin archive member `.o` checked against ScanCache by (abs_path, mtime, size).
+        int64_t u_mtime_sec = u.mtime_sec;
+        int64_t u_mtime_nsec = u.mtime_nsec;
+        uint64_t u_file_size = u.file_size;
+        bool u_has_stat = u.has_stat;
+
+        if (u.archive_buf_idx == UINT32_MAX && !u_has_stat) {
+          struct stat ust {};
+          if (::stat(u.abs_path.c_str(), &ust) == 0) {
+            u_mtime_sec = static_cast<int64_t>(ust.st_mtim.tv_sec);
+            u_mtime_nsec = static_cast<int64_t>(ust.st_mtim.tv_nsec);
+            u_file_size = static_cast<uint64_t>(ust.st_size);
+            u_has_stat = true;
+          }
+        }
+
+        if (scan_cache.loaded() && u.archive_buf_idx == UINT32_MAX && u_has_stat &&
+            (u.base_flags & kModFlagIsArchiveMember) == 0) {
+          if (auto u_idx = scan_cache.findUnit(u.abs_path)) {
+            ScanCacheUnitEntry ue = scan_cache.getUnit(*u_idx);
+            if (ue.mtime_sec == u_mtime_sec && ue.mtime_nsec == u_mtime_nsec &&
+                ue.file_size == u_file_size &&
+                scan_cache.deserializeUnit(*u_idx, u, out)) {
+              cache_hits.fetch_add(1, std::memory_order_relaxed);
+              continue;
+            }
+          }
+        }
+
+        cache_misses.fetch_add(1, std::memory_order_relaxed);
+        out.has_stat = u_has_stat;
+        out.mtime_sec = u_mtime_sec;
+        out.mtime_nsec = u_mtime_nsec;
+        out.file_size = u_file_size;
 
         std::unique_ptr<llvm::MemoryBuffer> owned_buf;
         llvm::MemoryBufferRef raw_buf;
@@ -1706,6 +2711,17 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
           llvm::StringRef slice(abuf.getBufferStart() + u.member_offset,
                                 static_cast<size_t>(u.member_size));
           raw_buf = llvm::MemoryBufferRef(slice, u.member_name);
+        } else if ((u.base_flags & kModFlagIsArchiveMember) != 0 && u.member_size > 0) {
+          // Rare fallback if a cached regular-archive member failed deserialization.
+          auto mb_or_err = llvm::MemoryBuffer::getFileSlice(
+              u.abs_path, u.member_size, u.member_offset);
+          if (!mb_or_err) {
+            out.error_msg = "Failed to open archive slice '" + u.abs_path + "(" +
+                            u.member_name + ")': " + mb_or_err.getError().message();
+            continue;
+          }
+          owned_buf = std::move(*mb_or_err);
+          raw_buf = owned_buf->getMemBufferRef();
         } else {
           auto mb_or_err = llvm::MemoryBuffer::getFile(u.abs_path);
           if (!mb_or_err) {
@@ -1724,24 +2740,28 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
 
         llvm::file_magic magic = llvm::identify_magic(raw_buf.getBuffer());
         if (magic == llvm::file_magic::bitcode) {
-          scanBitcodePayload(raw_buf, u, ManifestModuleKind::Bitcode, digest, out);
+          scanBitcodePayload(raw_buf, u, ManifestModuleKind::Bitcode, digest, saver, out);
         } else if (magic == llvm::file_magic::elf_relocatable) {
-          scanElfPayload(raw_buf, u, digest, out);
+          scanElfPayload(raw_buf, u, digest, saver, out);
         } else if (util::endsWith(u.display_path, ".ll") ||
                    util::endsWith(u.member_name, ".ll")) {
-          scanTextualIRPayload(raw_buf, u, digest, out);
+          scanTextualIRPayload(raw_buf, u, digest, saver, out);
         } else {
           // Last-chance check for textual LLVM IR without .ll extension.
           llvm::StringRef head = raw_buf.getBuffer().take_front(512);
           if (head.contains("define ") || head.contains("target triple") ||
               head.contains("source_filename")) {
-            scanTextualIRPayload(raw_buf, u, digest, out);
+            scanTextualIRPayload(raw_buf, u, digest, saver, out);
           }
         }
       }
     });
   }
   for (auto& w : workers) w.join();
+
+  stats.cache_hits = cache_hits.load(std::memory_order_relaxed);
+  stats.cache_misses = cache_misses.load(std::memory_order_relaxed);
+  const auto t_phase2 = Clock::now();
 
   // Flatten scanned modules in strict deterministic link order and check for scan errors.
   std::vector<ScannedModule> all_modules;
@@ -1769,10 +2789,14 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
   LLVMVM_LOG_INFO("index", "Scanned " << all_modules.size() << " modules ("
                                       << stats.bitcode_modules << " bitcode, "
                                       << stats.split_lto_submodules << " split-LTO submodules, "
-                                      << stats.native_elf_objects << " native ELF)");
+                                      << stats.native_elf_objects << " native ELF; cache_hits="
+                                      << stats.cache_hits << " cache_misses="
+                                      << stats.cache_misses << ") in "
+                                      << std::chrono::duration<double>(t_phase2 - t_phase1).count()
+                                      << "s");
 
   // ==========================================================================
-  // Phase 3: Exact ld.lld-style Reachability Worklist BFS
+  // Phase 3: Exact ld.lld-style Reachability Worklist BFS (flat hash tables)
   // ==========================================================================
   std::vector<bool> active_unit(units.size(), false);
   std::vector<bool> active_mod(all_modules.size(), false);
@@ -1781,21 +2805,49 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
     std::fill(active_unit.begin(), active_unit.end(), true);
     std::fill(active_mod.begin(), active_mod.end(), true);
   } else {
-    // Build lazy symbol provider map (symbol_name -> ordered list of lazy raw_module_indices).
-    std::unordered_map<std::string_view, std::vector<uint32_t>> lazy_providers;
-    lazy_providers.reserve(all_modules.size() * 8);
+    struct ProviderNode {
+      uint32_t mod_idx;
+      uint32_t next;
+    };
+    struct ProviderHead {
+      uint32_t head;
+      uint32_t tail;
+    };
+
+    size_t est_lazy_defs = 0;
+    size_t est_all_defs = 0;
     for (const auto& sm : all_modules) {
-      if (sm.is_direct && opts_.include_all_direct_objects) continue;
-      for (const auto& d : sm.defs) {
-        lazy_providers[d.name].push_back(sm.raw_idx);
+      est_all_defs += sm.defs.size();
+      if (!(sm.is_direct && opts_.include_all_direct_objects)) {
+        est_lazy_defs += sm.defs.size();
       }
     }
 
-    std::unordered_set<std::string_view> defined_so_far;
-    defined_so_far.reserve(all_modules.size() * 8);
-    std::unordered_set<std::string_view> queued_undefs;
-    queued_undefs.reserve(all_modules.size() * 4);
-    std::deque<std::string_view> worklist;
+    std::vector<ProviderNode> provider_nodes;
+    provider_nodes.reserve(est_lazy_defs + 64);
+    FlatSvMap<ProviderHead> lazy_providers;
+    lazy_providers.reserve(std::max<size_t>(1024, est_lazy_defs / 2));
+
+    for (const auto& sm : all_modules) {
+      if (sm.is_direct && opts_.include_all_direct_objects) continue;
+      for (const auto& d : sm.defs) {
+        uint32_t node_idx = static_cast<uint32_t>(provider_nodes.size());
+        provider_nodes.push_back({sm.raw_idx, UINT32_MAX});
+        auto [entry, inserted] =
+            lazy_providers.emplace(d.name, d.name_hash, ProviderHead{node_idx, node_idx});
+        if (!inserted) {
+          provider_nodes[entry->val.tail].next = node_idx;
+          entry->val.tail = node_idx;
+        }
+      }
+    }
+
+    // State: 1 = queued, 2 = defined
+    FlatSvMap<uint8_t> sym_state;
+    sym_state.reserve(std::max<size_t>(1024, est_all_defs / 2));
+    std::vector<std::pair<std::string_view, uint64_t>> worklist;
+    worklist.reserve(65536);
+    size_t wl_head = 0;
 
     auto activate_unit = [&](uint32_t uid) {
       if (active_unit[uid]) return;
@@ -1805,13 +2857,15 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
         active_mod[midx] = true;
         const ScannedModule& sm = all_modules[midx];
         for (const auto& d : sm.defs) {
-          defined_so_far.insert(d.name);
+          auto [e, inserted] = sym_state.emplace(d.name, d.name_hash, 2u);
+          if (!inserted) e->val = 2u;
         }
         for (const auto& u : sm.undefs) {
           // Only STRONG undefined symbols trigger archive member extraction!
-          if (!u.is_weak && defined_so_far.count(u.name) == 0 &&
-              queued_undefs.insert(u.name).second) {
-            worklist.push_back(u.name);
+          if (u.is_weak) continue;
+          auto [e, inserted] = sym_state.emplace(u.name, u.name_hash, 1u);
+          if (inserted) {
+            worklist.emplace_back(u.name, u.name_hash);
           }
         }
       }
@@ -1827,9 +2881,9 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
     // 2. Seed entry symbol + explicit -u/--undefined roots.
     auto seed_root = [&](std::string_view sym) {
       if (sym.empty()) return;
-      if (defined_so_far.count(sym) == 0 && queued_undefs.insert(sym).second) {
-        worklist.push_back(sym);
-      }
+      uint64_t h = FlatSvMap<uint8_t>::hashNonZero(sym);
+      auto [e, inserted] = sym_state.emplace(sym, h, 1u);
+      if (inserted) worklist.emplace_back(sym, h);
     };
     seed_root(opts_.entry_symbol);
     for (const auto& s : forced_undefined_syms_) {
@@ -1837,16 +2891,15 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
     }
 
     // 3. Worklist closure until fixed point.
-    while (!worklist.empty()) {
-      std::string_view sym = worklist.front();
-      worklist.pop_front();
-      if (defined_so_far.count(sym) > 0) continue;
+    while (wl_head < worklist.size()) {
+      auto [sym, h] = worklist[wl_head++];
+      if (auto* st = sym_state.find(sym, h); st && st->val == 2u) continue;
 
-      auto it = lazy_providers.find(sym);
-      if (it == lazy_providers.end()) continue;
+      auto* pit = lazy_providers.find(sym, h);
+      if (!pit) continue;
 
-      for (uint32_t provider_mod_idx : it->second) {
-        uint32_t uid = all_modules[provider_mod_idx].unit_id;
+      for (uint32_t cur = pit->val.head; cur != UINT32_MAX; cur = provider_nodes[cur].next) {
+        uint32_t uid = all_modules[provider_nodes[cur].mod_idx].unit_id;
         if (!active_unit[uid]) {
           activate_unit(uid);
           break;  // First provider in link order satisfies the undefined symbol.
@@ -1869,20 +2922,28 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
   // ==========================================================================
   struct WinningSymbol {
     std::string_view name;
+    uint64_t name_hash = 0;
     ModuleId module_id = kInvalidModuleId;
     uint16_t flags = kSymFlagNone;
     LinkageKind linkage = LinkageKind::External;
     SymbolKind kind = SymbolKind::Unknown;
   };
 
+  size_t est_active_defs = 0;
+  size_t est_active_comdats = 0;
+  for (uint32_t raw_idx : active_raw_indices) {
+    est_active_defs += all_modules[raw_idx].defs.size();
+    est_active_comdats += all_modules[raw_idx].comdat_names.size();
+  }
+
   // Maps COMDAT group name -> winning unit_id (shared across split-LTO sub-modules of same .o!).
-  std::unordered_map<std::string_view, uint32_t> winning_comdat_unit;
-  winning_comdat_unit.reserve(active_raw_indices.size() * 4);
+  FlatSvMap<uint32_t> winning_comdat_unit;
+  winning_comdat_unit.reserve(std::max<size_t>(256, est_active_comdats / 2));
 
-  std::unordered_map<std::string_view, WinningSymbol> resolved_syms;
-  resolved_syms.reserve(active_raw_indices.size() * 16);
+  FlatSvMap<WinningSymbol> resolved_syms;
+  resolved_syms.reserve(std::max<size_t>(1024, est_active_defs / 2));
 
-  std::unordered_set<std::string> referenced_custom_sections;
+  std::unordered_set<std::string_view> referenced_custom_sections;
   std::vector<uint32_t> modules_needing_ctor_prio;
 
   for (ModuleId dense_id = 0; dense_id < active_raw_indices.size(); ++dense_id) {
@@ -1891,8 +2952,8 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
     // Step 4a: Atomic COMDAT group decision keyed by unit_id (so split-LTO #0 and #1 stay paired).
     std::vector<bool> comdat_kept(sm.comdat_names.size(), true);
     for (size_t c = 0; c < sm.comdat_names.size(); ++c) {
-      auto [it, inserted] = winning_comdat_unit.emplace(sm.comdat_names[c], sm.unit_id);
-      if (!inserted && it->second != sm.unit_id) {
+      auto [entry, inserted] = winning_comdat_unit.emplace(sm.comdat_names[c], sm.unit_id);
+      if (!inserted && entry->val != sm.unit_id) {
         comdat_kept[c] = false;
       }
     }
@@ -1904,12 +2965,10 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
           !comdat_kept[static_cast<size_t>(d.comdat_idx)]) {
         continue;
       }
-      auto it = resolved_syms.find(d.name);
-      if (it == resolved_syms.end()) {
-        resolved_syms.emplace(
-            d.name, WinningSymbol{d.name, dense_id, d.flags, d.linkage, d.kind});
-      } else if (linkageRank(d.linkage) > linkageRank(it->second.linkage)) {
-        it->second = WinningSymbol{d.name, dense_id, d.flags, d.linkage, d.kind};
+      WinningSymbol ws{d.name, d.name_hash, dense_id, d.flags, d.linkage, d.kind};
+      auto [entry, inserted] = resolved_syms.emplace(d.name, d.name_hash, ws);
+      if (!inserted && linkageRank(d.linkage) > linkageRank(entry->val.linkage)) {
+        entry->val = ws;
       }
     }
 
@@ -1922,7 +2981,7 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
       }
     }
 
-    if (sm.has_llvm_global_ctors) {
+    if (sm.has_llvm_global_ctors && !sm.ctor_prios_extracted) {
       modules_needing_ctor_prio.push_back(dense_id);
     }
   }
@@ -1953,6 +3012,12 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
             llvm::StringRef slice(abuf.getBufferStart() + u.member_offset,
                                   static_cast<size_t>(u.member_size));
             raw_buf = llvm::MemoryBufferRef(slice, u.member_name);
+          } else if ((u.base_flags & kModFlagIsArchiveMember) != 0 && u.member_size > 0) {
+            auto mb_or_err = llvm::MemoryBuffer::getFileSlice(
+                u.abs_path, u.member_size, u.member_offset);
+            if (!mb_or_err) continue;
+            owned_buf = std::move(*mb_or_err);
+            raw_buf = owned_buf->getMemBufferRef();
           } else {
             auto mb_or_err = llvm::MemoryBuffer::getFile(u.abs_path);
             if (!mb_or_err) continue;
@@ -1993,6 +3058,7 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
           }
 
           auto prios = extractBitcodeCtorPriorities(bc_buf, sm.sub_module_index);
+          sm.ctor_priorities.clear();
           for (uint32_t p : prios) {
             sm.ctor_priorities.push_back(p);
           }
@@ -2000,6 +3066,8 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
             // llvm.global_ctors existed only with null/erased entries.
             sm.flags &= ~kModFlagHasCtors;
           }
+          sm.ctor_prios_extracted = true;
+          ctor_prios_updated.store(true, std::memory_order_relaxed);
         }
       });
     }
@@ -2008,8 +3076,8 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
 
   // Build priority-sorted constructor table, custom section table, and native TLS symbol list.
   std::vector<ManifestCtorEntry> ctor_entries;
-  std::vector<std::pair<std::string, ModuleId>> custom_section_entries;
-  std::vector<std::string> native_tls_syms;
+  std::vector<std::pair<std::string_view, ModuleId>> custom_section_entries;
+  std::vector<std::string_view> native_tls_syms;
 
   std::unordered_set<ModuleId> ctor_module_set;
   for (ModuleId dense_id = 0; dense_id < active_raw_indices.size(); ++dense_id) {
@@ -2052,10 +3120,11 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
   // Collect winning symbols in deterministic order (sorted by name) and native ELF STT_TLS list.
   std::vector<WinningSymbol> sorted_syms;
   sorted_syms.reserve(resolved_syms.size());
-  for (const auto& kv : resolved_syms) {
-    sorted_syms.push_back(kv.second);
-    if (kv.second.flags & kSymFlagNativeTls) {
-      native_tls_syms.emplace_back(kv.second.name);
+  for (const auto& bucket : resolved_syms.buckets()) {
+    if (bucket.hash == 0) continue;
+    sorted_syms.push_back(bucket.val);
+    if (bucket.val.flags & kSymFlagNativeTls) {
+      native_tls_syms.emplace_back(bucket.val.name);
     }
   }
   std::sort(sorted_syms.begin(), sorted_syms.end(),
@@ -2067,10 +3136,13 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
   stats.external_libs = external_libs_.size();
   stats.custom_section_refs = referenced_custom_sections.size();
 
+  const auto t_phase34 = Clock::now();
   // ==========================================================================
   // Phase 5: Serialize Flat mmap-able Binary Manifest & Atomically Rename
   // ==========================================================================
   StringPool strpool;
+  strpool.reserveStrings(sorted_syms.size() + active_raw_indices.size() * 2 + 128);
+  strpool.reserveBytes(sorted_syms.size() * 48 + active_raw_indices.size() * 128 + 4096);
   uint32_t base_dir_off = strpool.intern(base_dir);
   uint32_t entry_sym_off = strpool.intern(opts_.entry_symbol);
 
@@ -2099,14 +3171,14 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
   std::memset(sym_table.data(), 0, sym_table.size() * sizeof(ManifestSymbolEntry));
 
   for (const auto& ws : sorted_syms) {
-    uint64_t h = manifestSymbolHash(ws.name);
+    uint64_t h = ws.name_hash;
     uint32_t idx = static_cast<uint32_t>(h) & sym_mask;
     while (sym_table[idx].name_hash != 0) {
       idx = (idx + 1) & sym_mask;
     }
     ManifestSymbolEntry entry{};
     entry.name_hash = h;
-    entry.name_str_off = strpool.intern(ws.name);
+    entry.name_str_off = strpool.intern(ws.name, h);
     entry.module_id = ws.module_id;
     entry.flags = ws.flags;
     entry.linkage = static_cast<uint8_t>(ws.linkage);
@@ -2255,7 +3327,42 @@ Result<IndexStats> ManifestIndexer::buildManifest() {
                            opts_.output_manifest_path + "': " + ren_ec.message());
   }
 
+  const auto t_phase5 = Clock::now();
+
+  // Phase 5b: Persist incremental scan cache sidecar only when missing or updated.
+  uint32_t direct_unit_count = 0;
+  for (const auto& u : units) {
+    if ((u.base_flags & (kModFlagIsArchiveMember | kModFlagIsThinArchive)) == 0) {
+      ++direct_unit_count;
+    }
+  }
+  const bool need_cache_write =
+      use_scan_cache &&
+      (!scan_cache.loaded() || stats.cache_misses > 0 || archive_dirty ||
+       ctor_prios_updated.load(std::memory_order_relaxed) ||
+       scan_cache.directUnitCount() != direct_unit_count ||
+       scan_cache.archiveCount() != archive_records.size());
+  if (need_cache_write) {
+    if (!writeScanCache(scan_cache_path, base_dir, archive_records, units,
+                        outcomes, all_modules, unit_to_modules,
+                        scan_cache.loaded() ? &scan_cache : nullptr)) {
+      LLVMVM_LOG_WARN("index", "Failed to write scan cache '" << scan_cache_path << "'");
+    }
+  }
+  scan_cache.close();
+
   const auto t_end = Clock::now();
+  LLVMVM_LOG_INFO("index",
+                  "Phase timings: expand="
+                      << std::chrono::duration<double>(t_phase1 - t_start).count()
+                      << "s scan=" << std::chrono::duration<double>(t_phase2 - t_phase1).count()
+                      << "s resolve+ctors="
+                      << std::chrono::duration<double>(t_phase34 - t_phase2).count()
+                      << "s write_manifest="
+                      << std::chrono::duration<double>(t_phase5 - t_phase34).count()
+                      << "s write_scancache="
+                      << std::chrono::duration<double>(t_end - t_phase5).count()
+                      << "s (wrote=" << (need_cache_write ? 1 : 0) << ")");
   stats.elapsed_seconds = std::chrono::duration<double>(t_end - t_start).count();
   return stats;
 }

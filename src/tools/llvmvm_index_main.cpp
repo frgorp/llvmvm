@@ -24,6 +24,9 @@ void printUsage(const char* argv0) {
       << "  --base-dir <dir>          Base working directory for relative paths\n"
       << "  --entry <sym>             Entry root symbol (default: main)\n"
       << "  --no-reachability         Disable archive reachability BFS (index all inputs)\n"
+      << "  --incremental             Reuse/update <output>.scancache for unchanged inputs\n"
+      << "  --no-cache                Disable scan cache (overrides --incremental)\n"
+      << "  --scan-cache <path>       Custom path for incremental scan cache sidecar\n"
       << "  -j, --threads <N>         Worker threads (default: all logical CPUs)\n"
       << "  -l<lib>, -L<dir>, -Wl,... Standard linker flags\n"
       << "  -v, --verbose             Enable verbose logging\n\n"
@@ -183,6 +186,13 @@ int main(int argc, char** argv) {
       opts.entry_symbol = argv[++i];
     } else if (arg == "--no-reachability") {
       opts.compute_reachability = false;
+    } else if (arg == "--incremental") {
+      opts.incremental = true;
+    } else if (arg == "--no-cache") {
+      opts.no_cache = true;
+      opts.incremental = false;
+    } else if (arg == "--scan-cache" && i + 1 < argc) {
+      opts.scan_cache_path = argv[++i];
     } else if ((arg == "-j" || arg == "--threads") && i + 1 < argc) {
       opts.threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
     } else if (arg == "-v" || arg == "--verbose") {
@@ -264,6 +274,10 @@ int main(int argc, char** argv) {
             << "  ctor_modules:         " << st.ctor_modules << "\n"
             << "  external_libs:        " << st.external_libs << "\n"
             << "  custom_section_refs:  " << st.custom_section_refs << "\n";
+  if (opts.incremental && !opts.no_cache) {
+    std::cout << "  cache_hits:           " << st.cache_hits << "\n"
+              << "  cache_misses:         " << st.cache_misses << "\n";
+  }
 
   // If --lookup was also passed during build, immediately verify via ManifestReader!
   if (!lookups.empty()) {

@@ -15,6 +15,9 @@ struct IndexOptions {
   uint32_t threads = 0;                  // 0 = std::thread::hardware_concurrency()
   bool compute_reachability = true;      // Perform ld.lld-style archive/--start-lib reachability BFS
   bool include_all_direct_objects = true;
+  bool incremental = false;              // Reuse & update <output>.scancache sidecar
+  bool no_cache = false;                 // Force full rescan (overrides incremental)
+  std::string scan_cache_path;           // Optional override (default: <output>.scancache)
   bool verbose = false;
 };
 
@@ -31,6 +34,8 @@ struct IndexStats {
   uint64_t ctor_modules = 0;
   uint64_t external_libs = 0;
   uint64_t custom_section_refs = 0;
+  uint64_t cache_hits = 0;
+  uint64_t cache_misses = 0;
   double elapsed_seconds = 0.0;
 };
 
