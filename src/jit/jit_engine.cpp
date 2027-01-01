@@ -1,5 +1,6 @@
 #include "llvmvm/jit/jit_engine.h"
 
+#include <malloc.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -349,12 +350,65 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
   // toggling via AutoWritableMemory, and race-free JITLink writes via a permanent
   // RW memfd alias).
   static constexpr size_t kProtectedMemorySlabSize = 2 * 1024 * 1024;
+  // Sub-page bump slab parameters for gen-1 `MemLifetime::Standard` segments.
+  // Eliminates 4 KiB rounding waste & tens of thousands of kernel VMAs / mprotects.
+  static constexpr size_t kGen1SlabSize = 2 * 1024 * 1024;
+  static constexpr size_t kGen1SlabMaxSeg = 512 * 1024;
+
+  struct Gen1Slab {
+    char* guest_base = nullptr;
+    char* rw_alias = nullptr;  // Same as guest_base for RW pool; separate mmap for RX/R memfd.
+    size_t size = 0;
+    size_t offset = 0;
+    int memfd = -1;
+    bool is_shared_memfd = false;
+    bool full = false;
+    uint32_t active_writers = 0;
+  };
+
+  struct SlabWriterRef {
+    uint8_t pool_idx = 0;
+    uint32_t slab_idx = 0;
+  };
+
+  struct Gen1SlabPool {
+    int guest_prot = PROT_READ;
+    bool use_memfd = false;
+    std::vector<Gen1Slab> slabs;  // Active slab is slabs.back() when offset < size.
+  };
 
   explicit VMArenaJITLinkMemoryManager(VMArena* arena)
       : arena_(arena),
-        page_size_(static_cast<size_t>(::sysconf(_SC_PAGESIZE))) {}
+        page_size_(static_cast<size_t>(::sysconf(_SC_PAGESIZE))) {
+    slab_pools_[0].guest_prot = PROT_READ | PROT_EXEC;
+    slab_pools_[0].use_memfd = true;
+    slab_pools_[1].guest_prot = PROT_READ;
+    slab_pools_[1].use_memfd = true;
+    slab_pools_[2].guest_prot = PROT_READ | PROT_WRITE;
+    slab_pools_[2].use_memfd = false;
+    initWipeOnForkSentinel();
+  }
 
   ~VMArenaJITLinkMemoryManager() override {
+    {
+      std::lock_guard<std::mutex> lock(slab_mu_);
+      for (auto& pool : slab_pools_) {
+        for (auto& s : pool.slabs) {
+          if (s.is_shared_memfd && s.rw_alias && s.rw_alias != MAP_FAILED) {
+            ::munmap(s.rw_alias, s.size);
+          }
+          if (s.memfd >= 0) ::close(s.memfd);
+          if (s.guest_base && s.size > 0 && arena_) {
+            (void)arena_->freeJitPages(s.guest_base, s.size);
+          }
+        }
+        pool.slabs.clear();
+      }
+    }
+    if (wipe_sentinel_ && wipe_sentinel_ != MAP_FAILED) {
+      ::munmap(wipe_sentinel_, page_size_);
+      wipe_sentinel_ = nullptr;
+    }
     if (pm_rw_alias_ && pm_rw_alias_ != MAP_FAILED) {
       ::munmap(pm_rw_alias_, pm_size_);
       pm_rw_alias_ = nullptr;
@@ -431,8 +485,29 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
   }
 
   void reinitAfterForkChild() {
-    std::lock_guard<std::mutex> lock(pm_mu_);
-    ensurePmForkPrivateLocked();
+    {
+      std::lock_guard<std::mutex> lock(pm_mu_);
+      ensurePmForkPrivateLocked();
+    }
+    {
+      std::lock_guard<std::mutex> lock(slab_mu_);
+      detachSharedSlabWritersLocked();
+      if (wipe_sentinel_) *wipe_sentinel_ = 1;
+      slab_creator_pid_ = static_cast<int32_t>(::getpid());
+    }
+  }
+
+  void getSlabStats(size_t& slab_count, size_t& used_bytes,
+                    size_t& reserved_bytes) const {
+    std::lock_guard<std::mutex> lock(slab_mu_);
+    slab_count = used_bytes = reserved_bytes = 0;
+    for (const auto& pool : slab_pools_) {
+      slab_count += pool.slabs.size();
+      for (const auto& s : pool.slabs) {
+        used_bytes += s.offset;
+        reserved_bytes += s.size;
+      }
+    }
   }
 
   struct SegmentRecord {
@@ -447,6 +522,20 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     std::vector<llvm::orc::shared::WrapperFunctionCall> dealloc_actions;
   };
 
+  void releaseSlabWriters(const std::vector<SlabWriterRef>& refs) {
+    if (refs.empty()) return;
+    std::lock_guard<std::mutex> lock(slab_mu_);
+    for (const auto& ref : refs) {
+      if (ref.pool_idx >= 3) continue;
+      auto& pool = slab_pools_[ref.pool_idx];
+      if (ref.slab_idx >= pool.slabs.size()) continue;
+      Gen1Slab& s = pool.slabs[ref.slab_idx];
+      if (s.active_writers > 0 && --s.active_writers == 0 && s.full) {
+        sealSlabWriter(s);
+      }
+    }
+  }
+
   class VMArenaInFlightAlloc final : public InFlightAlloc {
    public:
     VMArenaInFlightAlloc(VMArenaJITLinkMemoryManager& mgr,
@@ -455,21 +544,31 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
                          size_t std_size,
                          void* fin_base,
                          size_t fin_size,
-                         std::vector<SegmentRecord> std_segs)
+                         std::vector<SegmentRecord> std_segs,
+                         std::vector<SlabWriterRef> slab_refs,
+                         bool used_slab = false)
         : mgr_(mgr),
           graph_(&G),
           std_base_(std_base),
           std_size_(std_size),
           fin_base_(fin_base),
           fin_size_(fin_size),
-          std_segs_(std::move(std_segs)) {}
+          std_segs_(std::move(std_segs)),
+          slab_refs_(std::move(slab_refs)),
+          used_slab_(used_slab) {}
+
+    ~VMArenaInFlightAlloc() override { releaseWriters(); }
 
     void finalize(OnFinalizedFunction OnFinalized) override {
+      if (used_slab_) {
+        std::atomic_thread_fence(std::memory_order_release);
+      }
       for (const auto& seg : std_segs_) {
         if (seg.size == 0) continue;
         if (auto err = mgr_.arena_->protectPages(seg.addr, seg.size,
                                                  memProtToPosix(seg.prot));
             err) {
+          releaseWriters();
           OnFinalized(llvm::make_error<llvm::StringError>(
               "VMArena protectPages failed: " + err.message,
               llvm::inconvertibleErrorCode()));
@@ -481,9 +580,12 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
       auto dealloc_actions =
           llvm::orc::shared::runFinalizeActions(graph_->allocActions());
       if (!dealloc_actions) {
+        releaseWriters();
         OnFinalized(dealloc_actions.takeError());
         return;
       }
+
+      releaseWriters();
 
       if (fin_base_ && fin_size_ > 0) {
         (void)mgr_.arena_->freeJitPages(fin_base_, fin_size_);
@@ -502,6 +604,7 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     }
 
     void abandon(OnAbandonedFunction OnAbandoned) override {
+      releaseWriters();
       if (fin_base_ && fin_size_ > 0) {
         (void)mgr_.arena_->freeJitPages(fin_base_, fin_size_);
         fin_base_ = nullptr;
@@ -516,6 +619,13 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     }
 
    private:
+    void releaseWriters() {
+      if (!slab_refs_.empty()) {
+        mgr_.releaseSlabWriters(slab_refs_);
+        slab_refs_.clear();
+      }
+    }
+
     VMArenaJITLinkMemoryManager& mgr_;
     llvm::jitlink::LinkGraph* graph_ = nullptr;
     void* std_base_ = nullptr;
@@ -523,6 +633,8 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     void* fin_base_ = nullptr;
     size_t fin_size_ = 0;
     std::vector<SegmentRecord> std_segs_;
+    std::vector<SlabWriterRef> slab_refs_;
+    bool used_slab_ = false;
   };
 
   void allocate(const llvm::jitlink::JITLinkDylib* /*JD*/,
@@ -550,16 +662,59 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
       pm_secs[i]->setMemLifetime(pm_orig_lifetimes[i]);
     }
 
-    auto seg_sizes = BL.getContiguousPageBasedLayoutSizes(page_size_);
-    if (!seg_sizes) {
-      OnAllocated(seg_sizes.takeError());
-      return;
+    // For gen-1 LinkGraphs (never reclaimed individually), sub-page pack Standard
+    // segments <= kGen1SlabMaxSeg into per-protection 2 MiB slabs to eliminate
+    // 4 KiB page rounding waste and tens of thousands of kernel VMAs / mprotects.
+    const bool allow_slab =
+        llvm::StringRef(G.getName()).contains("#g1#") && !slab_disabled_;
+    bool used_slab = false;
+    std::vector<SlabWriterRef> slab_refs;
+    size_t std_total_pages = 0;
+    size_t fin_total_pages = 0;
+    llvm::SmallVector<std::pair<llvm::orc::AllocGroup, llvm::jitlink::BasicLayout::Segment*>, 8>
+        paged_segs;
+
+    for (auto& [ag, seg] : BL.segments()) {
+      const size_t total = seg.ContentSize + seg.ZeroFillSize;
+      if (allow_slab &&
+          ag.getMemLifetime() == llvm::orc::MemLifetime::Standard &&
+          total > 0 && total <= kGen1SlabMaxSeg &&
+          seg.Alignment.value() <= page_size_) {
+        char* guest_ptr = nullptr;
+        char* work_ptr = nullptr;
+        const size_t align = std::max<size_t>(16, seg.Alignment.value());
+        if (allocFromGen1Slab(ag.getMemProt(), total, align, &guest_ptr,
+                              &work_ptr, &slab_refs)) {
+          seg.Addr = llvm::orc::ExecutorAddr::fromPtr(guest_ptr);
+          seg.WorkingMem = work_ptr;
+          if (seg.ZeroFillSize > 0) {
+            std::memset(work_ptr + seg.ContentSize, 0, seg.ZeroFillSize);
+          }
+          used_slab = true;
+          continue;
+        }
+      }
+      if (seg.Alignment.value() > page_size_) {
+        releaseSlabWriters(slab_refs);
+        OnAllocated(llvm::make_error<llvm::StringError>(
+            "VMArenaJITLinkMemoryManager: segment alignment exceeds page size",
+            llvm::inconvertibleErrorCode()));
+        return;
+      }
+      const size_t seg_total = llvm::alignTo(total, page_size_);
+      if (ag.getMemLifetime() == llvm::orc::MemLifetime::Standard) {
+        std_total_pages += seg_total;
+      } else {
+        fin_total_pages += seg_total;
+      }
+      paged_segs.emplace_back(ag, &seg);
     }
 
     void* std_base = nullptr;
-    if (seg_sizes->StandardSegs > 0) {
-      auto res = arena_->allocateJitPages(seg_sizes->StandardSegs, page_size_);
+    if (std_total_pages > 0) {
+      auto res = arena_->allocateJitPages(std_total_pages, page_size_);
       if (!res.ok()) {
+        releaseSlabWriters(slab_refs);
         OnAllocated(llvm::make_error<llvm::StringError>(
             "VMArena allocateJitPages(standard) failed: " + res.error().message,
             llvm::inconvertibleErrorCode()));
@@ -569,10 +724,11 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     }
 
     void* fin_base = nullptr;
-    if (seg_sizes->FinalizeSegs > 0) {
-      auto res = arena_->allocateJitPages(seg_sizes->FinalizeSegs, page_size_);
+    if (fin_total_pages > 0) {
+      auto res = arena_->allocateJitPages(fin_total_pages, page_size_);
       if (!res.ok()) {
-        if (std_base) (void)arena_->freeJitPages(std_base, seg_sizes->StandardSegs);
+        if (std_base) (void)arena_->freeJitPages(std_base, std_total_pages);
+        releaseSlabWriters(slab_refs);
         OnAllocated(llvm::make_error<llvm::StringError>(
             "VMArena allocateJitPages(finalize) failed: " + res.error().message,
             llvm::inconvertibleErrorCode()));
@@ -584,8 +740,10 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     auto* next_std = static_cast<char*>(std_base);
     auto* next_fin = static_cast<char*>(fin_base);
     std::vector<SegmentRecord> std_segs;
+    std_segs.reserve(paged_segs.size());
 
-    for (auto& [ag, seg] : BL.segments()) {
+    for (auto& [ag, seg_ptr] : paged_segs) {
+      auto& seg = *seg_ptr;
       const size_t seg_total =
           llvm::alignTo(seg.ContentSize + seg.ZeroFillSize, page_size_);
       char* dst = nullptr;
@@ -605,8 +763,9 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     }
 
     if (auto err = BL.apply()) {
-      if (fin_base) (void)arena_->freeJitPages(fin_base, seg_sizes->FinalizeSegs);
-      if (std_base) (void)arena_->freeJitPages(std_base, seg_sizes->StandardSegs);
+      if (fin_base) (void)arena_->freeJitPages(fin_base, fin_total_pages);
+      if (std_base) (void)arena_->freeJitPages(std_base, std_total_pages);
+      releaseSlabWriters(slab_refs);
       OnAllocated(std::move(err));
       return;
     }
@@ -618,16 +777,17 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     //   NEVER weakened or raced by concurrent lazy module linking!
     if (!pm_secs.empty()) {
       if (auto err = allocateProtectedMemoryBlocks(pm_secs)) {
-        if (fin_base) (void)arena_->freeJitPages(fin_base, seg_sizes->FinalizeSegs);
-        if (std_base) (void)arena_->freeJitPages(std_base, seg_sizes->StandardSegs);
+        if (fin_base) (void)arena_->freeJitPages(fin_base, fin_total_pages);
+        if (std_base) (void)arena_->freeJitPages(std_base, std_total_pages);
+        releaseSlabWriters(slab_refs);
         OnAllocated(std::move(err));
         return;
       }
     }
 
     OnAllocated(std::make_unique<VMArenaInFlightAlloc>(
-        *this, G, std_base, seg_sizes->StandardSegs, fin_base,
-        seg_sizes->FinalizeSegs, std::move(std_segs)));
+        *this, G, std_base, std_total_pages, fin_base,
+        fin_total_pages, std::move(std_segs), std::move(slab_refs), used_slab));
   }
 
   void deallocate(std::vector<FinalizedAlloc> Allocs,
@@ -773,8 +933,181 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     return llvm::Error::success();
   }
 
+  void initWipeOnForkSentinel() {
+#if defined(MADV_WIPEONFORK)
+    void* p = ::mmap(nullptr, page_size_, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) {
+      if (::madvise(p, page_size_, MADV_WIPEONFORK) == 0) {
+        wipe_sentinel_ = static_cast<uint32_t*>(p);
+        *wipe_sentinel_ = 1;
+        return;
+      }
+      ::munmap(p, page_size_);
+    }
+#endif
+    slab_creator_pid_ = static_cast<int32_t>(::getpid());
+  }
+
+  void ensureSlabsForkPrivateLocked() {
+    if (wipe_sentinel_) {
+      if (*wipe_sentinel_ == 1) return;
+      detachSharedSlabWritersLocked();
+      *wipe_sentinel_ = 1;
+      return;
+    }
+    const int32_t cur = static_cast<int32_t>(::getpid());
+    if (cur == slab_creator_pid_) return;
+    detachSharedSlabWritersLocked();
+    slab_creator_pid_ = cur;
+  }
+
+  // After fork(), detach RW aliases on all shared memfd RX/R slabs and mark them sealed
+  // so parent & child safely share already-linked RX/R pages without ever racing writes.
+  void detachSharedSlabWritersLocked() {
+    for (auto& pool : slab_pools_) {
+      if (!pool.use_memfd) continue;
+      for (auto& s : pool.slabs) {
+        if (s.is_shared_memfd && s.rw_alias && s.rw_alias != MAP_FAILED) {
+          ::munmap(s.rw_alias, s.size);
+          s.rw_alias = nullptr;
+        }
+        if (s.memfd >= 0) {
+          ::close(s.memfd);
+          s.memfd = -1;
+        }
+        s.full = true;
+        s.active_writers = 0;
+      }
+    }
+  }
+
+  static void sealSlabWriter(Gen1Slab& s) {
+    if (s.is_shared_memfd && s.rw_alias && s.rw_alias != MAP_FAILED) {
+      ::munmap(s.rw_alias, s.size);
+      s.rw_alias = nullptr;
+    }
+    if (s.memfd >= 0) {
+      ::close(s.memfd);
+      s.memfd = -1;
+    }
+  }
+
+  bool allocFromGen1Slab(llvm::orc::MemProt mp,
+                         size_t size,
+                         size_t align,
+                         char** guest_out,
+                         char** work_out,
+                         std::vector<SlabWriterRef>* refs_out) {
+    const unsigned bits = static_cast<unsigned>(mp);
+    int pool_idx = -1;
+    const bool r = (bits & static_cast<unsigned>(llvm::orc::MemProt::Read)) != 0;
+    const bool w = (bits & static_cast<unsigned>(llvm::orc::MemProt::Write)) != 0;
+    const bool x = (bits & static_cast<unsigned>(llvm::orc::MemProt::Exec)) != 0;
+    if (r && x && !w) {
+      pool_idx = 0;
+    } else if (r && !w && !x) {
+      pool_idx = 1;
+    } else if (r && w && !x) {
+      pool_idx = 2;
+    } else {
+      return false;
+    }
+
+    std::lock_guard<std::mutex> lock(slab_mu_);
+    ensureSlabsForkPrivateLocked();
+    Gen1SlabPool& pool = slab_pools_[pool_idx];
+
+    if (!pool.slabs.empty()) {
+      Gen1Slab& cur = pool.slabs.back();
+      if (!cur.full && cur.rw_alias != nullptr) {
+        size_t off = llvm::alignTo(cur.offset, align);
+        if (off + size <= cur.size) {
+          cur.offset = off + size;
+          if (cur.is_shared_memfd && refs_out) {
+            ++cur.active_writers;
+            refs_out->push_back({static_cast<uint8_t>(pool_idx),
+                                 static_cast<uint32_t>(pool.slabs.size() - 1)});
+          }
+          *guest_out = cur.guest_base + off;
+          *work_out = cur.rw_alias + off;
+          return true;
+        }
+        // Mark previous slab full; defer unmapping its RW alias/fd until all
+        // in-flight LinkGraphs referencing it reach finalize() or abandon().
+        cur.full = true;
+        if (cur.active_writers == 0) {
+          sealSlabWriter(cur);
+        }
+      }
+    }
+
+    auto res = arena_->allocateJitPages(kGen1SlabSize, page_size_);
+    if (!res.ok()) return false;
+    char* guest_base = static_cast<char*>(res.value());
+
+    Gen1Slab ns;
+    ns.guest_base = guest_base;
+    ns.size = kGen1SlabSize;
+
+    if (pool.use_memfd) {
+#if defined(SYS_memfd_create)
+      int fd = static_cast<int>(
+          ::syscall(SYS_memfd_create, "llvmvm_jit_slab", MFD_CLOEXEC));
+      if (fd >= 0) {
+        if (::ftruncate(fd, static_cast<off_t>(kGen1SlabSize)) == 0) {
+          void* rw = ::mmap(nullptr, kGen1SlabSize, PROT_READ | PROT_WRITE,
+                            MAP_SHARED, fd, 0);
+          if (rw != MAP_FAILED) {
+            void* guest = ::mmap(guest_base, kGen1SlabSize, pool.guest_prot,
+                                 MAP_SHARED | MAP_FIXED, fd, 0);
+            if (guest == guest_base) {
+              ns.rw_alias = static_cast<char*>(rw);
+              ns.memfd = fd;
+              ns.is_shared_memfd = true;
+            } else {
+              ::munmap(rw, kGen1SlabSize);
+            }
+          }
+        }
+        if (!ns.is_shared_memfd) ::close(fd);
+      }
+#endif
+      if (!ns.is_shared_memfd) {
+        (void)arena_->freeJitPages(guest_base, kGen1SlabSize);
+        return false;
+      }
+    } else {
+      ns.rw_alias = guest_base;
+      ns.is_shared_memfd = false;
+    }
+
+    size_t off = llvm::alignTo(static_cast<size_t>(0), align);
+    if (off + size > ns.size) {
+      sealSlabWriter(ns);
+      (void)arena_->freeJitPages(guest_base, kGen1SlabSize);
+      return false;
+    }
+    ns.offset = off + size;
+    if (ns.is_shared_memfd && refs_out) {
+      ns.active_writers = 1;
+      refs_out->push_back({static_cast<uint8_t>(pool_idx),
+                           static_cast<uint32_t>(pool.slabs.size())});
+    }
+    *guest_out = ns.guest_base + off;
+    *work_out = ns.rw_alias + off;
+    pool.slabs.push_back(ns);
+    return true;
+  }
+
   VMArena* arena_ = nullptr;
   size_t page_size_ = 4096;
+
+  mutable std::mutex slab_mu_;
+  Gen1SlabPool slab_pools_[3];
+  uint32_t* wipe_sentinel_ = nullptr;
+  int32_t slab_creator_pid_ = 0;
+  bool slab_disabled_ = false;
 
   std::mutex pm_mu_;
   int pm_memfd_ = -1;
@@ -1161,11 +1494,32 @@ struct JITEngine::Impl {
     std::atomic<uint64_t> stale_rehash_count{0};
   };
 
-  struct DeferredBinding {
-    std::string name;
-    SlotId slot = kInvalidSlotId;
-    void* stub_addr = nullptr;
+  static constexpr uint8_t kSymClaimed = 1u << 0;
+  static constexpr uint8_t kSymLazyStub = 1u << 1;
+  static constexpr uint8_t kSymHasCanonTarget = 1u << 2;
+  static constexpr uint8_t kSymBodyClaimed = 1u << 3;
+  static constexpr uint32_t kNoAliasBody = UINT32_MAX;
+
+  // Unified symbol table entry replacing separate claimed_symbols_, lazy_stubbed_canonicals_,
+  // and canon_to_body_sym_ maps. Gen-1 body symbols `<canon>$llvmvm_v1` share `<canon>`'s
+  // key via kSymBodyClaimed, and `alias_body_idx` is populated only when body != canon+"$llvmvm_v1".
+  // Entries are never erased so StringRef keys stay valid for JITEngine's lifetime.
+  struct SymEntry {
+    ModuleId module_id = kInvalidModuleId;
+    uint32_t alias_body_idx = kNoAliasBody;
+    uint8_t flags = 0;
+  };
+
+  struct DeferredFnBinding {
+    llvm::StringRef name;  // Points into sym_table_ (stable forever).
     void* target_addr = nullptr;
+    SlotId slot = kInvalidSlotId;
+    Tier tier = Tier::Tier1Jit;
+  };
+
+  struct DeferredGlobalBinding {
+    llvm::orc::SymbolStringPtr name;  // Shared with SymbolStringPool (zero copy).
+    void* addr = nullptr;
     Tier tier = Tier::Tier1Jit;
   };
 
@@ -1182,7 +1536,8 @@ struct JITEngine::Impl {
     std::string cache_key;
     uint32_t symbol_count = 0;
     std::optional<hotswap::ModuleMetadataExtract> inline_extract;
-    std::vector<DeferredBinding> bindings;
+    std::vector<DeferredFnBinding> fn_bindings;
+    std::vector<DeferredGlobalBinding> global_bindings;
     bool hydrating = false;
   };
 
@@ -1215,7 +1570,7 @@ struct JITEngine::Impl {
     GenerationId generation = 1;
     bool is_native_elf = false;
     struct PreboundTrampoline {
-      std::string canon_name;
+      llvm::StringRef canon_name;  // Points into sym_table_ (stable forever).
       std::string body_name;
       SlotId slot = kInvalidSlotId;
       void* stub_addr = nullptr;
@@ -1229,15 +1584,14 @@ struct JITEngine::Impl {
     size_t captured_bytes = 0;
 
     struct PendingSlotUpdate {
-      std::string canon_name;
-      std::string body_name;
+      llvm::StringRef canon_name;  // Points into sym_table_ (stable forever).
       SlotId slot = kInvalidSlotId;
       void* stub_addr = nullptr;
       void* target_addr = nullptr;
       Tier tier = Tier::Tier1Jit;
     };
     struct PendingMetaGlobal {
-      std::string name;
+      llvm::orc::SymbolStringPtr name;  // Shared with SymbolStringPool (zero copy).
       void* addr = nullptr;
       Tier tier = Tier::Tier1Jit;
     };
@@ -1463,30 +1817,42 @@ struct JITEngine::Impl {
             // Build fast lookup from defined symbol name -> executor address in LG.
             llvm::DenseMap<llvm::StringRef, void*> defined_addrs;
             defined_addrs.reserve(ctx->trampoline_bindings.size() + 64);
+            const bool collect_globals =
+                (ctx->generation == 1 && !ctx->capture_for_swap && owner_->metadata_);
+            const Tier global_tier =
+                ctx->is_native_elf ? Tier::NativeElf : Tier::Tier1Jit;
             for (auto* Sym : LG.defined_symbols()) {
               if (!Sym->hasName() || (*Sym->getName()).empty()) continue;
-              llvm::StringRef sname(*Sym->getName());
+              const auto& sptr = Sym->getName();
+              llvm::StringRef sname(*sptr);
               void* addr = Sym->getAddress().toPtr<void*>();
               defined_addrs[sname] = addr;
               if (ctx->capture_for_swap) {
                 ctx->captured_symbols[sname.str()] = addr;
+              } else if (collect_globals && !sname.contains("$llvmvm_v")) {
+                ctx->pending_meta_globals.push_back({sptr, addr, global_tier});
               }
             }
 
             // Gen 1: prepare TrampolineTable dispatch updates & MetadataStore bindings,
             // but DO NOT publish them into TrampolineTable until notifyEmitted() runs
-            // AFTER InFlightAlloc::finalize() has mprotect'd code pages to PROT_READ|PROT_EXEC!
+            // AFTER InFlightAlloc::finalize() has published executable code pages!
             if (ctx->generation == 1 && !ctx->capture_for_swap) {
               ctx->pending_slot_updates.reserve(ctx->trampoline_bindings.size());
+              const bool check_tier0 =
+                  owner_->tier0_provider_ &&
+                  (owner_->cfg_.tier_policy != TierPolicy::Tier1Only ||
+                   !owner_->cfg_.interpret_filter_regex.empty());
               for (const auto& tb : ctx->trampoline_bindings) {
                 auto bit = defined_addrs.find(tb.body_name);
                 if (bit == defined_addrs.end()) continue;
                 void* body_addr = bit->second;
 
+                std::string_view canon_sv(tb.canon_name.data(), tb.canon_name.size());
                 SlotId slot = tb.slot;
                 void* stub_addr = tb.stub_addr;
                 if (slot == kInvalidSlotId) {
-                  auto slot_opt = owner_->trampolines_->lookupSlot(tb.canon_name);
+                  auto slot_opt = owner_->trampolines_->lookupSlot(canon_sv);
                   if (!slot_opt) continue;
                   slot = *slot_opt;
                   stub_addr = owner_->trampolines_->getStubAddr(slot);
@@ -1494,26 +1860,15 @@ struct JITEngine::Impl {
 
                 void* target_addr = body_addr;
                 Tier tier = Tier::Tier1Jit;
-                if (owner_->tier0_provider_) {
-                  if (void* t0 = owner_->tier0_provider_(tb.canon_name, ctx->module_id)) {
+                if (check_tier0) {
+                  if (void* t0 = owner_->tier0_provider_(canon_sv, ctx->module_id)) {
                     target_addr = t0;
                     tier = Tier::Tier0Interp;
                   }
                 }
 
                 ctx->pending_slot_updates.push_back(
-                    {tb.canon_name, tb.body_name, slot, stub_addr, target_addr, tier});
-              }
-
-              // Record live addresses of non-versioned data/vtable/RTTI/TLS/native symbols in MetadataStore.
-              if (owner_->metadata_) {
-                const Tier t =
-                    ctx->is_native_elf ? Tier::NativeElf : Tier::Tier1Jit;
-                for (const auto& [sname, addr] : defined_addrs) {
-                  if (sname.contains("$llvmvm_v")) continue;
-                  ctx->pending_meta_globals.push_back(
-                      {sname.str(), addr, t});
-                }
+                    {tb.canon_name, slot, stub_addr, target_addr, tier});
               }
             }
 
@@ -1527,14 +1882,7 @@ struct JITEngine::Impl {
                                  owner_->prof_.notify_emitted_ns);
       std::shared_ptr<GraphLinkContext> ctx;
       std::vector<GraphLinkContext::PendingMetaGlobal> meta_globals;
-      struct MetaFnRecord {
-        std::string canon_name;
-        SlotId slot;
-        void* stub_addr;
-        void* target_addr;
-        Tier tier;
-      };
-      std::vector<MetaFnRecord> meta_fns;
+      std::vector<GraphLinkContext::PendingSlotUpdate> meta_fns;
 
       {
         std::lock_guard<std::mutex> lock(owner_->plugin_mu_);
@@ -1548,23 +1896,12 @@ struct JITEngine::Impl {
             ctx->pending_meta_globals.clear();
 
             // CRITICAL: LLVM 23's LinkGraphLinkingLayer invokes Plugin::notifyEmitted(MR)
-            // BEFORE ExecutionSession::OL_notifyEmitted(MR, SymbolDependenceGroup), AND
-            // emits per-block SymbolDependenceGroups (plus zero-dependency Residual nodes
-            // for absolute canonical symbols). At this point, transitive dependencies of
-            // individual functions (e.g. split-LTO `#1` `_ZTV` vtables) may still be in
-            // linkPhase2/linkPhase3 with zeroed un-relocated memory!
-            // Therefore NEVER upgrade TrampolineTable slots from lazy_stub here (and NEVER
-            // batch-patch sibling slots when one function becomes Ready): each slot is
-            // upgraded strictly individually inside resolveLazySlot(slot_id) after
-            // lookupAll(body_sym) returns SymbolState::Ready for THAT specific body!
-            if (!ctx->pending_slot_updates.empty()) {
-              meta_fns.reserve(ctx->pending_slot_updates.size());
-              for (const auto& u : ctx->pending_slot_updates) {
-                meta_fns.push_back(
-                    {u.canon_name, u.slot, u.stub_addr, u.target_addr, u.tier});
-              }
-              ctx->pending_slot_updates.clear();
-            }
+            // BEFORE ExecutionSession::OL_notifyEmitted(MR, SymbolDependenceGroup).
+            // Transitive dependencies may still be in linkPhase2/linkPhase3, so never
+            // upgrade TrampolineTable slots from lazy_stub here: each slot is upgraded
+            // inside resolveLazySlot(slot_id) after lookupAll(body_sym) returns Ready!
+            meta_fns = std::move(ctx->pending_slot_updates);
+            ctx->pending_slot_updates.clear();
           }
           owner_->inflight_buffers_.erase(it);
         }
@@ -1594,18 +1931,18 @@ struct JITEngine::Impl {
             std::lock_guard<std::mutex> dlock(owner_->deferred_meta_mu_);
             auto dit = owner_->deferred_meta_.find(ctx->module_id);
             if (dit != owner_->deferred_meta_.end()) {
-              auto& bindings = dit->second.bindings;
-              bindings.reserve(bindings.size() + meta_fns.size() + meta_globals.size());
-              for (const auto& mf : meta_fns) {
-                bindings.push_back(
-                    {mf.canon_name, mf.slot, mf.stub_addr, mf.target_addr, mf.tier});
+              if (!meta_fns.empty()) {
+                auto& fb = dit->second.fn_bindings;
+                fb.reserve(fb.size() + meta_fns.size());
+                for (const auto& mf : meta_fns) {
+                  fb.push_back({mf.canon_name, mf.target_addr, mf.slot, mf.tier});
+                }
               }
-              for (const auto& g : meta_globals) {
-                bindings.push_back(
-                    {g.name, kInvalidSlotId, g.addr, g.addr, g.tier});
-                if (g.name.starts_with("__emutls_v.")) {
-                  bindings.push_back(
-                      {g.name.substr(11), kInvalidSlotId, g.addr, g.addr, g.tier});
+              if (!meta_globals.empty()) {
+                auto& gb = dit->second.global_bindings;
+                gb.reserve(gb.size() + meta_globals.size());
+                for (auto& g : meta_globals) {
+                  gb.push_back({std::move(g.name), g.addr, g.tier});
                 }
               }
               stashed = true;
@@ -1613,18 +1950,17 @@ struct JITEngine::Impl {
           }
           if (!stashed) {
             for (const auto& mf : meta_fns) {
+              std::string_view sv(mf.canon_name.data(), mf.canon_name.size());
               owner_->metadata_->updateSymbolBinding(
-                  mf.canon_name, mf.slot, mf.stub_addr, mf.target_addr, mf.tier, 1);
+                  sv, mf.slot, mf.stub_addr, mf.target_addr, mf.tier, 1);
             }
             for (const auto& g : meta_globals) {
+              std::string_view sv((*g.name).data(), (*g.name).size());
               owner_->metadata_->updateSymbolBinding(
-                  g.name, kInvalidSlotId, g.addr, g.addr, g.tier, 1);
-              // For EmulatedTLS control blocks `__emutls_v.<orig>`, also bind `<orig>`
-              // so MetadataStore::collectPreservedGlobals preserves thread_locals by
-              // their source symbol name!
-              if (g.name.starts_with("__emutls_v.")) {
+                  sv, kInvalidSlotId, g.addr, g.addr, g.tier, 1);
+              if (sv.starts_with("__emutls_v.")) {
                 owner_->metadata_->updateSymbolBinding(
-                    g.name.substr(11), kInvalidSlotId, g.addr, g.addr, g.tier, 1);
+                    sv.substr(11), kInvalidSlotId, g.addr, g.addr, g.tier, 1);
               }
             }
           }
@@ -1871,12 +2207,12 @@ struct JITEngine::Impl {
         std::lock_guard<std::mutex> lock(owner_->sym_claim_mu_);
         for (const auto& pl : pending_lazy) {
           llvm::StringRef sref(*pl.sym);
-          if (owner_->claimed_symbols_.count(sref)) continue;
+          if (owner_->isSymClaimedLocked(sref)) continue;
           void* stub_addr = owner_->createOrGetLazyFunctionStubLocked(
               std::string_view(sref.data(), sref.size()), pl.module_id);
           if (!stub_addr) continue;
-          owner_->claimed_symbols_.insert(sref);
-          owner_->lazy_stubbed_canonicals_.insert(sref);
+          owner_->claimSymLocked(sref);
+          owner_->markLazyStubLocked(sref);
           newly_claimed.push_back(pl.sym);
           newly_lazy.push_back(pl.sym);
           abs_syms[pl.sym] = llvm::orc::ExecutorSymbolDef(
@@ -1886,8 +2222,7 @@ struct JITEngine::Impl {
 
         for (const auto& pa : pending_abs) {
           llvm::StringRef sref(*pa.sym);
-          if (owner_->claimed_symbols_.count(sref)) continue;
-          owner_->claimed_symbols_.insert(sref);
+          if (!owner_->claimSymLocked(sref)) continue;
           newly_claimed.push_back(pa.sym);
           abs_syms[pa.sym] = llvm::orc::ExecutorSymbolDef(
               llvm::orc::ExecutorAddr::fromPtr(pa.addr),
@@ -1898,10 +2233,10 @@ struct JITEngine::Impl {
           if (auto err = JD.define(
                   llvm::orc::absoluteSymbols(std::move(abs_syms)))) {
             for (const auto& s : newly_claimed) {
-              owner_->claimed_symbols_.erase(*s);
+              owner_->unclaimSymLocked(*s);
             }
             for (const auto& s : newly_lazy) {
-              owner_->lazy_stubbed_canonicals_.erase(*s);
+              owner_->unmarkLazyStubLocked(*s);
             }
             return err;
           }
@@ -1954,17 +2289,109 @@ struct JITEngine::Impl {
     return true;
   }
 
+  static bool splitV1BodySuffix(llvm::StringRef name, llvm::StringRef* base_out) {
+    if (name.size() > 10 && name.ends_with("$llvmvm_v1")) {
+      *base_out = name.drop_back(10);
+      return true;
+    }
+    return false;
+  }
+
+  // Caller MUST hold `sym_claim_mu_`.
+  bool isSymClaimedLocked(llvm::StringRef name) const {
+    llvm::StringRef base;
+    if (splitV1BodySuffix(name, &base)) {
+      auto it = sym_table_.find(base);
+      return it != sym_table_.end() && (it->second.flags & kSymBodyClaimed) != 0;
+    }
+    auto it = sym_table_.find(name);
+    return it != sym_table_.end() && (it->second.flags & kSymClaimed) != 0;
+  }
+
+  bool claimSymLocked(llvm::StringRef name) {
+    llvm::StringRef base;
+    if (splitV1BodySuffix(name, &base)) {
+      auto& e = sym_table_[base];
+      if (e.flags & kSymBodyClaimed) return false;
+      e.flags |= kSymBodyClaimed;
+      return true;
+    }
+    auto& e = sym_table_[name];
+    if (e.flags & kSymClaimed) return false;
+    e.flags |= kSymClaimed;
+    return true;
+  }
+
+  void unclaimSymLocked(llvm::StringRef name) {
+    llvm::StringRef base;
+    if (splitV1BodySuffix(name, &base)) {
+      auto it = sym_table_.find(base);
+      if (it != sym_table_.end()) it->second.flags &= ~kSymBodyClaimed;
+      return;
+    }
+    auto it = sym_table_.find(name);
+    if (it != sym_table_.end()) it->second.flags &= ~kSymClaimed;
+  }
+
+  bool isLazyStubLocked(llvm::StringRef canon) const {
+    auto it = sym_table_.find(canon);
+    return it != sym_table_.end() && (it->second.flags & kSymLazyStub) != 0;
+  }
+
+  void markLazyStubLocked(llvm::StringRef canon) {
+    sym_table_[canon].flags |= kSymLazyStub;
+  }
+
+  void unmarkLazyStubLocked(llvm::StringRef canon) {
+    auto it = sym_table_.find(canon);
+    if (it != sym_table_.end()) it->second.flags &= ~kSymLazyStub;
+  }
+
+  llvm::StringRef setCanonTargetLocked(llvm::StringRef canon,
+                                       llvm::StringRef body,
+                                       ModuleId mid,
+                                       bool overwrite) {
+    auto [it, _] = sym_table_.try_emplace(canon);
+    auto& e = it->second;
+    if (overwrite || (e.flags & kSymHasCanonTarget) == 0) {
+      e.flags |= kSymHasCanonTarget;
+      e.module_id = mid;
+      if (body.size() == canon.size() + 10 && body.starts_with(canon) &&
+          body.ends_with("$llvmvm_v1")) {
+        e.alias_body_idx = kNoAliasBody;
+      } else {
+        e.alias_body_idx = static_cast<uint32_t>(alias_bodies_.size());
+        alias_bodies_.emplace_back(body.data(), body.size());
+      }
+    }
+    return it->getKey();
+  }
+
+  llvm::StringRef internSymKeyLocked(llvm::StringRef canon) {
+    return sym_table_.try_emplace(canon).first->getKey();
+  }
+
+  std::string getCanonBodyLocked(llvm::StringRef canon) const {
+    auto it = sym_table_.find(canon);
+    if (it != sym_table_.end() && (it->second.flags & kSymHasCanonTarget) &&
+        it->second.alias_body_idx != kNoAliasBody) {
+      return alias_bodies_[it->second.alias_body_idx];
+    }
+    return makeVersionedBodyName(std::string_view(canon.data(), canon.size()), 1);
+  }
+
   bool isSymbolClaimed(std::string_view name) const {
     std::lock_guard<std::mutex> lock(sym_claim_mu_);
-    return claimed_symbols_.count(llvm::StringRef(name.data(), name.size())) > 0;
+    return isSymClaimedLocked(llvm::StringRef(name.data(), name.size()));
   }
 
   bool findDeferredCanonStub(std::string_view name, ModuleId* mid_out) const {
     std::lock_guard<std::mutex> lock(sym_claim_mu_);
     llvm::StringRef sref(name.data(), name.size());
-    if (claimed_symbols_.count(sref)) return false;
-    auto it = canon_to_body_sym_.find(sref);
-    if (it == canon_to_body_sym_.end()) return false;
+    auto it = sym_table_.find(sref);
+    if (it == sym_table_.end()) return false;
+    if ((it->second.flags & kSymClaimed) != 0) return false;
+    if ((it->second.flags & kSymHasCanonTarget) == 0) return false;
     if (mid_out) *mid_out = it->second.module_id;
     return true;
   }
@@ -2019,6 +2446,47 @@ struct JITEngine::Impl {
         ms(prof_.resolve_lazy_ns), ms(prof_.lookup_orc_ns), ms(prof_.trygen_ns),
         ms(prof_.notify_emitted_ns),
         ms(prof_.meta_bind_ns), ms(prof_.hydrate_ns), ms(prof_.swap_total_ns));
+    if (std::strcmp(tag, "exit") == 0) {
+      struct mallinfo2 mi = ::mallinfo2();
+      size_t arena_used = arena_ ? arena_->jitBytesUsed() : 0;
+      size_t sym_n = 0, sym_str = 0, alias_n = 0, alias_str = 0;
+      {
+        std::lock_guard<std::mutex> lock(sym_claim_mu_);
+        sym_n = sym_table_.size();
+        for (const auto& kv : sym_table_) sym_str += kv.getKey().size();
+        alias_n = alias_bodies_.size();
+        for (const auto& s : alias_bodies_) alias_str += s.size();
+      }
+      size_t ls_n = 0;
+      {
+        std::lock_guard<std::mutex> lock(lazy_mu_);
+        ls_n = lazy_slots_.size();
+      }
+      size_t dm_n = 0, dm_fbind = 0, dm_gbind = 0, dm_str = 0;
+      {
+        std::lock_guard<std::mutex> lock(deferred_meta_mu_);
+        dm_n = deferred_meta_.size();
+        for (const auto& [k, v] : deferred_meta_) {
+          dm_str += k.size() + v.source_file.size() + v.cache_key.size();
+          dm_fbind += v.fn_bindings.size();
+          dm_gbind += v.global_bindings.size();
+        }
+      }
+      size_t slab_cnt = 0, slab_used = 0, slab_res = 0;
+      if (mem_mgr_) mem_mgr_->getSlabStats(slab_cnt, slab_used, slab_res);
+      std::fprintf(
+          stderr,
+          "[llvmvm:mem pid=%d] malloc(uord=%.1fMB ford=%.1fMB hblk=%.1fMB) "
+          "arena=%.1fMB slabs=%zu(used=%.1fMB res=%.1fMB) | "
+          "syms=%zu(str=%.1fMB) aliases=%zu(str=%.1fMB) "
+          "lslots=%zu defmeta=%zu(fn=%zu glob=%zu str=%.1fMB)\n",
+          static_cast<int>(::getpid()),
+          mi.uordblks / 1048576.0, mi.fordblks / 1048576.0, mi.hblkhd / 1048576.0,
+          arena_used / 1048576.0, slab_cnt, slab_used / 1048576.0,
+          slab_res / 1048576.0, sym_n, sym_str / 1048576.0, alias_n,
+          alias_str / 1048576.0, ls_n, dm_n, dm_fbind, dm_gbind,
+          dm_str / 1048576.0);
+    }
   }
 
   void maybeDumpProfile(uint64_t loaded_bc) const {
@@ -2046,15 +2514,18 @@ struct JITEngine::Impl {
     // while keeping the entry marked `hydrating = true`, guaranteeing registerModule()
     // strictly happens-before every updateSymbolBinding() call!
     while (true) {
-      std::vector<DeferredBinding> batch;
+      std::vector<DeferredFnBinding> fn_batch;
+      std::vector<DeferredGlobalBinding> glob_batch;
       bool done = false;
       {
         std::lock_guard<std::mutex> lock(deferred_meta_mu_);
         auto it = deferred_meta_.find(mod_id);
         if (it == deferred_meta_.end()) return;
-        if (!it->second.bindings.empty()) {
-          batch = std::move(it->second.bindings);
-          it->second.bindings.clear();
+        if (!it->second.fn_bindings.empty() || !it->second.global_bindings.empty()) {
+          fn_batch = std::move(it->second.fn_bindings);
+          it->second.fn_bindings.clear();
+          glob_batch = std::move(it->second.global_bindings);
+          it->second.global_bindings.clear();
         } else {
           const uint32_t sym_count = it->second.symbol_count;
           deferred_meta_.erase(it);
@@ -2070,9 +2541,22 @@ struct JITEngine::Impl {
         return;
       }
       if (metadata_) {
-        for (const auto& b : batch) {
+        for (const auto& b : fn_batch) {
+          void* stub_addr = (b.slot != kInvalidSlotId)
+                                ? trampolines_->getStubAddr(b.slot)
+                                : b.target_addr;
+          std::string_view sv(b.name.data(), b.name.size());
           metadata_->updateSymbolBinding(
-              b.name, b.slot, b.stub_addr, b.target_addr, b.tier, 1);
+              sv, b.slot, stub_addr, b.target_addr, b.tier, 1);
+        }
+        for (const auto& g : glob_batch) {
+          std::string_view sv((*g.name).data(), (*g.name).size());
+          metadata_->updateSymbolBinding(
+              sv, kInvalidSlotId, g.addr, g.addr, g.tier, 1);
+          if (sv.starts_with("__emutls_v.")) {
+            metadata_->updateSymbolBinding(
+                sv.substr(11), kInvalidSlotId, g.addr, g.addr, g.tier, 1);
+          }
         }
       }
     }
@@ -2649,19 +3133,19 @@ struct JITEngine::Impl {
           // without a lazy stub (e.g. a RuntimeShim like malloc/localtime or an earlier winner).
           bool all_canons_nonlazy_claimed = !canons.empty();
           for (const llvm::StringRef canon : canons) {
-            const bool has_lazy_stub = lazy_stubbed_canonicals_.count(canon) > 0;
-            if (has_lazy_stub || !claimed_symbols_.count(canon)) {
+            const bool has_lazy_stub = isLazyStubLocked(canon);
+            if (has_lazy_stub || !isSymClaimedLocked(canon)) {
               all_canons_nonlazy_claimed = false;
               break;
             }
           }
-          if (loses_to_manifest || claimed_symbols_.count(sname) ||
+          if (loses_to_manifest || isSymClaimedLocked(sname) ||
               all_canons_nonlazy_claimed) {
             // Losing weak/linkonce_odr copy: keep internal to avoid duplicate definition.
             Sym->setScope(llvm::jitlink::Scope::Local);
             continue;
           }
-          claimed_symbols_.insert(sname);
+          claimSymLocked(sname);
           newly_claimed.push_back(sptr);
           won_bodies.insert(sname);
           if (Sym->getScope() == llvm::jitlink::Scope::Hidden) {
@@ -2683,20 +3167,21 @@ struct JITEngine::Impl {
         // previously given a lazy function stub (no `foo$llvmvm_v1` was emitted by
         // HotswapRewritePass): rename the defined symbol to `foo$llvmvm_v1` so it never
         // collides with guest_jd_'s `foo -> StubAddr`, and upgrade the lazy slot in PostFixup!
-        if (lazy_stubbed_canonicals_.count(sname)) {
+        if (isLazyStubLocked(sname)) {
           std::string orig_name(sname.data(), sname.size());
           std::string body = makeVersionedBodyName(orig_name, 1);
-          if (!claimed_symbols_.count(body)) {
+          if (!isSymClaimedLocked(body)) {
             auto bptr = G->intern(body);
             Sym->setName(bptr);
             Sym->setScope(llvm::jitlink::Scope::Default);
             Sym->setLive(true);
-            claimed_symbols_.insert(body);
+            claimSymLocked(body);
             newly_claimed.push_back(bptr);
             won_bodies.insert(*bptr);
-            canon_to_body_sym_[orig_name] = {body, module_id};
+            llvm::StringRef stable_canon =
+                setCanonTargetLocked(orig_name, body, module_id, /*overwrite=*/true);
             active_bindings.push_back(
-                {std::move(orig_name), std::move(body), kInvalidSlotId, nullptr});
+                {stable_canon, std::move(body), kInvalidSlotId, nullptr});
             continue;
           }
           Sym->setScope(llvm::jitlink::Scope::Local);
@@ -2715,7 +3200,7 @@ struct JITEngine::Impl {
             if (mres->module_id != module_id) loses_to_manifest = true;
           }
         }
-        if (loses_to_manifest || claimed_symbols_.count(sname)) {
+        if (loses_to_manifest || isSymClaimedLocked(sname)) {
           // Redirect all references inside G to the already-winning external symbol!
           if (!ext_by_name.count(sname)) {
             G->makeExternal(*Sym);
@@ -2725,7 +3210,7 @@ struct JITEngine::Impl {
           }
           continue;
         }
-        claimed_symbols_.insert(sname);
+        claimSymLocked(sname);
         newly_claimed.push_back(sptr);
         if (Sym->getScope() == llvm::jitlink::Scope::Hidden) {
           Sym->setScope(llvm::jitlink::Scope::Default);
@@ -2748,23 +3233,24 @@ struct JITEngine::Impl {
         if (!won_bodies.count(body)) {
           // Cross-TU alias support (e.g. TU 1 won C2$llvmvm_v1, TU 2 defines alias C1 -> C2):
           // record canon -> body so any lazy stub for C1 resolves to TU 1's winning body!
-          if (claimed_symbols_.count(body)) {
-            canon_to_body_sym_.try_emplace(canon, CanonTarget{body, kInvalidModuleId});
+          if (isSymClaimedLocked(body)) {
+            (void)setCanonTargetLocked(canon, body, kInvalidModuleId, /*overwrite=*/false);
           }
           continue;
         }
-        canon_to_body_sym_[canon] = CanonTarget{body, module_id};
+        llvm::StringRef stable_canon =
+            setCanonTargetLocked(canon, body, module_id, /*overwrite=*/true);
 
         // If `canon` was ALREADY published into guest_jd_ as a lazy function stub,
         // do NOT re-export `canon` in G (would cause DuplicateDefinition!). Instead bind
         // any intra-G external ref locally to StubAddr and add (canon, body) to
         // active_bindings so PostFixupPasses upgrades the lazy slot via casTarget().
-        if (lazy_stubbed_canonicals_.count(canon)) {
+        if (isLazyStubLocked(canon)) {
           auto slot_opt = trampolines_->lookupSlot(canon);
           if (!slot_opt) continue;
           SlotId slot = *slot_opt;
           void* stub_addr = trampolines_->getStubAddr(slot);
-          active_bindings.push_back({canon, body, slot, stub_addr});
+          active_bindings.push_back({stable_canon, body, slot, stub_addr});
 
           auto eit = ext_by_name.find(canon);
           if (eit != ext_by_name.end()) {
@@ -2776,7 +3262,7 @@ struct JITEngine::Impl {
           continue;
         }
 
-        if (claimed_symbols_.count(canon)) continue;
+        if (isSymClaimedLocked(canon)) continue;
 
         auto eit = ext_by_name.find(canon);
         if (defer_canon_stubs) {
@@ -2790,7 +3276,7 @@ struct JITEngine::Impl {
           void* stub_addr = createOrGetLazyFunctionStubLocked(
               canon, module_id, canonical_mod_id, &slot);
           if (stub_addr) {
-            active_bindings.push_back({canon, body, slot, stub_addr});
+            active_bindings.push_back({stable_canon, body, slot, stub_addr});
             // Keep Scope::Local so `canon` stays out of MR->getSymbols() / WaitingOnGraph;
             // external callers obtain the same StubAddr on demand via ManifestDefGenerator.
             G->makeAbsolute(*eit->second,
@@ -2810,16 +3296,16 @@ struct JITEngine::Impl {
         if (!stub_addr) {
           auto slot_res = trampolines_->getOrCreateSlot(canon, nullptr);
           if (!slot_res.ok()) {
-            for (const auto& s : newly_claimed) claimed_symbols_.erase(*s);
+            for (const auto& s : newly_claimed) unclaimSymLocked(*s);
             return slot_res.error();
           }
           slot = slot_res.value();
           stub_addr = trampolines_->getStubAddr(slot);
         }
         auto cptr = G->intern(canon);
-        claimed_symbols_.insert(*cptr);
+        claimSymLocked(*cptr);
         newly_claimed.push_back(cptr);
-        active_bindings.push_back({canon, body, slot, stub_addr});
+        active_bindings.push_back({stable_canon, body, slot, stub_addr});
 
         if (eit != ext_by_name.end()) {
           // Convert existing external symbol in G to an exported absolute symbol pointing
@@ -2862,7 +3348,7 @@ struct JITEngine::Impl {
           std::lock_guard<std::mutex> plock(plugin_mu_);
           pending_graph_ctxs_.erase(graph_name);
         }
-        for (const auto& s : newly_claimed) claimed_symbols_.erase(*s);
+        for (const auto& s : newly_claimed) unclaimSymLocked(*s);
         return Error::make(ErrorCode::LinkError,
                            "ObjectLinkingLayer::add failed for '" +
                                canonical_mod_id + "': " +
@@ -2889,6 +3375,9 @@ struct JITEngine::Impl {
     void* stub_addr = trampolines_->getStubAddr(slot);
     if (slot_out) *slot_out = slot;
 
+    llvm::StringRef stable_key = internSymKeyLocked(
+        llvm::StringRef(canonical_name.data(), canonical_name.size()));
+    (void)canonical_mod_id;
     {
       std::lock_guard<std::mutex> lock(lazy_mu_);
       if (slot >= lazy_slots_.size()) {
@@ -2896,12 +3385,8 @@ struct JITEngine::Impl {
       }
       auto& entry = lazy_slots_[slot];
       if (entry.canonical_name.empty()) {
-        entry.canonical_name.assign(canonical_name);
+        entry.canonical_name = stable_key;
         entry.module_id = module_id;
-        entry.lazy_stub_addr = lazy_stub;
-      }
-      if (entry.canonical_mod_id.empty() && !canonical_mod_id.empty()) {
-        entry.canonical_mod_id.assign(canonical_mod_id);
       }
     }
     return stub_addr;
@@ -2936,10 +3421,11 @@ struct JITEngine::Impl {
       info = lazy_slots_[slot_id];
     }
 
+    std::string_view canon_sv(info.canonical_name.data(), info.canonical_name.size());
     if (info.module_id != kInvalidModuleId) {
       if (auto err = materializeModule(info.module_id); err) {
         std::cerr << "[llvmvm:lazy] FATAL: failed to materialize module "
-                  << info.module_id << " for '" << info.canonical_name
+                  << info.module_id << " for '" << canon_sv
                   << "': " << err.message << "\n";
         std::abort();
       }
@@ -2948,12 +3434,7 @@ struct JITEngine::Impl {
     std::string body_sym;
     {
       std::lock_guard<std::mutex> lock(sym_claim_mu_);
-      auto it = canon_to_body_sym_.find(info.canonical_name);
-      if (it != canon_to_body_sym_.end()) {
-        body_sym = it->second.body;
-      } else {
-        body_sym = makeVersionedBodyName(info.canonical_name, 1);
-      }
+      body_sym = getCanonBodyLocked(info.canonical_name);
     }
 
     SteadyClock::time_point orc_t0{};
@@ -2973,35 +3454,35 @@ struct JITEngine::Impl {
       }
       // Fallback: check external library pool (e.g. weak alias overridden externally).
       if (shims_) {
-        if (void* ext = shims_->externalLibs().resolveSymbol(info.canonical_name)) {
-          trampolines_->casTarget(slot_id, info.lazy_stub_addr, ext);
+        if (void* ext = shims_->externalLibs().resolveSymbol(canon_sv)) {
+          trampolines_->casTarget(slot_id, now, ext);
           void* live = trampolines_->getTarget(slot_id);
           return live ? live : ext;
         }
       }
       std::cerr << "[llvmvm:lazy] FATAL: failed to link lazy function '"
-                << info.canonical_name << "' (body '" << body_sym
+                << canon_sv << "' (body '" << body_sym
                 << "', module " << info.module_id << "): " << err_msg << "\n";
       std::abort();
     }
 
     // `lookupAll(body_sym)` returned SymbolState::Ready for THIS specific body symbol:
-    // ONLY upgrade `slot_id` itself (never sibling functions in the same LinkGraph, which
-    // have independent per-block SymbolDependenceGroups in LLVM 23!).
+    // ONLY upgrade `slot_id` itself.
     void* body_addr = sym_or_err->getAddress().toPtr<void*>();
     void* target = trampolines_->getTarget(slot_id);
     if (target == nullptr || trampolines_->isLazyStub(target)) {
       void* desired = body_addr;
-      if (tier0_provider_) {
-        std::string mod_canon = info.canonical_mod_id;
-        if (mod_canon.empty() && manifest_ &&
-            info.module_id != kInvalidModuleId) {
+      if (tier0_provider_ &&
+          (cfg_.tier_policy != TierPolicy::Tier1Only ||
+           !cfg_.interpret_filter_regex.empty())) {
+        std::string mod_canon;
+        if (manifest_ && info.module_id != kInvalidModuleId) {
           if (auto desc_opt = manifest_->getModule(info.module_id)) {
             mod_canon = desc_opt->canonical_id;
           }
         }
         if (!mod_canon.empty()) {
-          if (void* t0 = tier0_provider_(info.canonical_name, mod_canon)) {
+          if (void* t0 = tier0_provider_(canon_sv, mod_canon)) {
             desired = t0;
           }
         }
@@ -3538,23 +4019,25 @@ struct JITEngine::Impl {
         } else {
           auto slot_res = trampolines_->getOrCreateSlot(canon, nullptr);
           if (!slot_res.ok()) {
-            for (const auto& s : newly_claimed) claimed_symbols_.erase(s);
+            for (const auto& s : newly_claimed) unclaimSymLocked(s);
             add_err = slot_res.error();
             break;
           }
           slot = slot_res.value();
-          if (void* lazy_stub = trampolines_->getOrCreateLazyStub(slot)) {
-            std::lock_guard<std::mutex> llock(lazy_mu_);
-            if (slot >= lazy_slots_.size()) {
-              lazy_slots_.resize(static_cast<size_t>(slot) + 1);
+          if (trampolines_->getOrCreateLazyStub(slot)) {
+            llvm::StringRef stable_canon = setCanonTargetLocked(
+                canon, body, kInvalidModuleId, /*overwrite=*/false);
+            {
+              std::lock_guard<std::mutex> llock(lazy_mu_);
+              if (slot >= lazy_slots_.size()) {
+                lazy_slots_.resize(static_cast<size_t>(slot) + 1);
+              }
+              auto& entry = lazy_slots_[slot];
+              if (entry.canonical_name.empty()) {
+                entry.canonical_name = stable_canon;
+                entry.module_id = kInvalidModuleId;
+              }
             }
-            auto& entry = lazy_slots_[slot];
-            if (entry.canonical_name.empty()) {
-              entry.canonical_name = canon;
-              entry.module_id = kInvalidModuleId;
-              entry.lazy_stub_addr = lazy_stub;
-            }
-            canon_to_body_sym_.try_emplace(canon, CanonTarget{body, kInvalidModuleId});
             new_fn_canons.emplace_back(canon, body);
           }
           is_new_fn = true;
@@ -3565,14 +4048,14 @@ struct JITEngine::Impl {
         if (eit != ext_by_name.end()) {
           llvm::jitlink::Symbol* sym = eit->second;
           G->makeAbsolute(*sym, llvm::orc::ExecutorAddr::fromPtr(stub_addr));
-          if (is_new_fn && claimed_symbols_.insert(canon).second) {
+          if (is_new_fn && claimSymLocked(canon)) {
             newly_claimed.push_back(canon);
             sym->setScope(llvm::jitlink::Scope::Default);
             sym->setLinkage(llvm::jitlink::Linkage::Strong);
             sym->setLive(true);
           }
           ext_by_name.erase(eit);
-        } else if (is_new_fn && claimed_symbols_.insert(canon).second) {
+        } else if (is_new_fn && claimSymLocked(canon)) {
           newly_claimed.push_back(canon);
           G->addAbsoluteSymbol(G->intern(canon),
                                llvm::orc::ExecutorAddr::fromPtr(stub_addr), 0,
@@ -3594,7 +4077,7 @@ struct JITEngine::Impl {
             std::string final_name = sname;
             // Disambiguate duplicate `linkonce_odr` versioned body symbols across
             // distinct modules that are swapped at the same per-module generation.
-            if (claimed_symbols_.count(final_name)) {
+            if (isSymClaimedLocked(final_name)) {
               final_name =
                   sname + "$g" +
                   std::to_string(graph_seq_.fetch_add(1, std::memory_order_relaxed));
@@ -3606,12 +4089,12 @@ struct JITEngine::Impl {
               Sym->setScope(llvm::jitlink::Scope::Default);
             }
             probe_set.add(es_->intern(final_name));
-            if (claimed_symbols_.insert(final_name).second) {
+            if (claimSymLocked(final_name)) {
               newly_claimed.push_back(final_name);
             }
           } else if (sname.starts_with("DW.ref.")) {
             Sym->setScope(llvm::jitlink::Scope::Local);
-          } else if (claimed_symbols_.count(sname)) {
+          } else if (isSymClaimedLocked(sname)) {
             if (!ext_by_name.count(sname)) {
               G->makeExternal(*Sym);
               ext_by_name[*Sym->getName()] = Sym;
@@ -3622,7 +4105,7 @@ struct JITEngine::Impl {
             if (Sym->getScope() == llvm::jitlink::Scope::Hidden) {
               Sym->setScope(llvm::jitlink::Scope::Default);
             }
-            claimed_symbols_.insert(sname);
+            claimSymLocked(sname);
             newly_claimed.push_back(sname);
             probe_set.add(es_->intern(sname));
           }
@@ -3632,7 +4115,8 @@ struct JITEngine::Impl {
           for (const auto& [canon, body] : new_fn_canons) {
             auto rit = body_remap.find(body);
             if (rit != body_remap.end()) {
-              canon_to_body_sym_[canon] = CanonTarget{rit->second, kInvalidModuleId};
+              (void)setCanonTargetLocked(canon, rit->second, kInvalidModuleId,
+                                         /*overwrite=*/true);
             }
           }
         }
@@ -3647,7 +4131,7 @@ struct JITEngine::Impl {
             std::lock_guard<std::mutex> plock(plugin_mu_);
             pending_graph_ctxs_.erase(graph_name);
           }
-          for (const auto& s : newly_claimed) claimed_symbols_.erase(s);
+          for (const auto& s : newly_claimed) unclaimSymLocked(s);
           add_err = Error::make(
               ErrorCode::LinkError,
               "compileModuleForSwap: ObjectLinkingLayer::add failed: " +
@@ -3826,28 +4310,21 @@ struct JITEngine::Impl {
   std::unordered_map<ModuleId, ModuleSlotState> mod_states_;
 
   struct LazySlotInfo {
-    std::string canonical_name;
-    std::string canonical_mod_id;
+    llvm::StringRef canonical_name;  // Points into sym_table_ (stable forever).
     ModuleId module_id = kInvalidModuleId;
-    void* lazy_stub_addr = nullptr;
   };
 
-  std::mutex lazy_mu_;
+  mutable std::mutex lazy_mu_;
   std::vector<LazySlotInfo> lazy_slots_;
 
-  struct CanonTarget {
-    std::string body;
-    ModuleId module_id = kInvalidModuleId;
-  };
   mutable std::mutex sym_claim_mu_;
-  llvm::StringSet<> claimed_symbols_;
-  llvm::StringSet<> lazy_stubbed_canonicals_;
-  llvm::StringMap<CanonTarget> canon_to_body_sym_;
+  llvm::StringMap<SymEntry> sym_table_;
+  std::vector<std::string> alias_bodies_;
 
   std::unique_ptr<std::atomic<uint8_t>[]> mod_kind_cache_;
   size_t mod_kind_cache_size_ = 0;
 
-  std::mutex plugin_mu_;
+  mutable std::mutex plugin_mu_;
   std::unordered_map<std::string, std::shared_ptr<GraphLinkContext>> pending_graph_ctxs_;
   std::unordered_map<const llvm::orc::MaterializationResponsibility*,
                      std::shared_ptr<GraphLinkContext>>
@@ -3939,9 +4416,17 @@ JITEngine::~JITEngine() {
   g_active_jit_engine.compare_exchange_strong(expected, nullptr,
                                               std::memory_order_acq_rel);
   if (impl_ && impl_->es_) {
+    {
+      std::lock_guard<std::mutex> dlock(impl_->deferred_meta_mu_);
+      impl_->deferred_meta_.clear();
+    }
     impl_->mem_mgr_ = nullptr;
     if (auto err = impl_->es_->endSession()) {
       llvm::consumeError(std::move(err));
+    }
+    {
+      std::lock_guard<std::mutex> dlock(impl_->deferred_meta_mu_);
+      impl_->deferred_meta_.clear();
     }
   }
 }
@@ -4403,7 +4888,7 @@ Error JITEngine::defineAbsoluteSymbol(std::string_view name, void* addr) {
                        "defineAbsoluteSymbol('" + std::string(name) +
                            "') failed: " + llvmErrToString(std::move(err)));
   }
-  impl_->claimed_symbols_.insert(llvm::StringRef(name.data(), name.size()));
+  impl_->claimSymLocked(llvm::StringRef(name.data(), name.size()));
   return Error::success();
 }
 
