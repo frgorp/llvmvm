@@ -46,6 +46,23 @@ struct SwapCompileTimings {
   double total_ms = 0.0;
 };
 
+// Names of the modules and functions a previous run actually used. Names are stable across
+// rebuilds, so a slightly outdated warmset stays usable (unknown entries are skipped).
+struct WarmsetData {
+  std::vector<std::string> module_canonical_ids;
+  std::vector<std::string> resolved_symbols;
+};
+
+struct WarmsetPreloadStats {
+  size_t requested_modules = 0;
+  size_t matched_modules = 0;       // Requested modules present in the current manifest
+  size_t materialized_modules = 0;  // Matched modules whose LinkGraph was added
+  size_t linked_modules = 0;        // Loaded modules emitted to SymbolState::Ready
+  size_t upgraded_slots = 0;        // Trampoline slots now bypassing their lazy stub
+  size_t skipped_errors = 0;        // Modules/symbols skipped because they failed or vanished
+  double elapsed_ms = 0.0;
+};
+
 struct SwapCompileRequest {
   hotswap::SwapModuleInput input;
   GenerationId new_generation = 2;
@@ -125,6 +142,20 @@ class JITEngine {
   void hydrateModuleMetadata(std::string_view module_or_source);
   void hydrateAllMetadata();
   std::pair<size_t, size_t> deferredMetadataCounts() const;
+
+  // Captures the currently loaded modules and already-resolved lazy functions. Modules whose
+  // manifest file path satisfies `skip_file` (and their functions) are omitted.
+  WarmsetData exportWarmset(
+      const std::function<bool(std::string_view file_path)>& skip_file = {}) const;
+
+  // Loads, links, and relocates every known module in `ws` and points its trampoline slots
+  // directly at the linked bodies, so children forked afterwards share the result
+  // copy-on-write. Never runs guest constructors, never fails on stale entries, and joins all
+  // of its worker threads before returning. Call before fork() with no guest code running.
+  WarmsetPreloadStats preloadWarmset(const WarmsetData& ws);
+
+  // True if any source file loaded by preloadWarmset() changed or disappeared since.
+  bool hasStalePreloadedFiles() const;
 
   // Reclaims an orc::ResourceTracker handle once EpochReclaimer proves quiescence.
   void reclaimResource(hotswap::GenerationResourceHandle handle);

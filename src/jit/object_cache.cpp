@@ -116,6 +116,11 @@ std::string ObjectCache::computeKey(std::string_view bitcode_sha256,
   return sha256HexLocal(payload);
 }
 
+bool ObjectCache::contains(std::string_view cache_key) const {
+  return enabled_ && !cache_dir_.empty() && cache_key.size() >= 4 &&
+         ::access(objectPathForKey(cache_key).c_str(), R_OK) == 0;
+}
+
 std::optional<CachedObjectBundle> ObjectCache::lookup(
     std::string_view cache_key) const {
   if (!enabled_ || cache_dir_.empty() || cache_key.size() < 4) {

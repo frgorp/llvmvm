@@ -55,6 +55,9 @@ class ObjectCache {
                                 std::string_view target_cpu,
                                 uint8_t codegen_opt_level);
 
+  // True if `<key>.o` exists (store() publishes it last, after `<key>.meta`).
+  bool contains(std::string_view cache_key) const;
+
   // Returns CachedObjectBundle if both `<key>.o` and `<key>.meta` exist and parse cleanly.
   std::optional<CachedObjectBundle> lookup(std::string_view cache_key) const;
 

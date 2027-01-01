@@ -6,6 +6,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1639,6 +1640,17 @@ struct JITEngine::Impl {
     Error last_error;
     std::vector<std::pair<uint32_t, std::string>> bitcode_ctors;
     std::vector<std::pair<uint32_t, void (*)()>> native_ctors;
+    // Any symbol this module's LinkGraph defines in guest_jd_. Looking it up to Ready emits
+    // the whole graph. Null if every exported symbol lost to another module.
+    llvm::orc::SymbolStringPtr probe_sym;
+  };
+
+  struct PreloadedFileStamp {
+    std::string path;
+    int64_t mtime_sec = -1;
+    int64_t mtime_nsec = 0;
+    int64_t size = -1;
+    bool operator==(const PreloadedFileStamp&) const = default;
   };
 
   // Custom JITLink Plugin wiring:
@@ -2712,22 +2724,27 @@ struct JITEngine::Impl {
     }
   }
 
+  // File whose contents `desc` is read from (the member itself for thin archives).
+  std::string moduleSourceFile(const index::ModuleDescriptor& desc) const {
+    std::string path = resolveModulePath(desc);
+    if ((desc.flags & index::kModFlagIsArchiveMember) &&
+        (desc.flags & index::kModFlagIsThinArchive)) {
+      std::filesystem::path mp(desc.member_name);
+      if (!mp.is_absolute()) {
+        mp = std::filesystem::path(path).parent_path() / mp;
+      }
+      path = mp.string();
+    }
+    return path;
+  }
+
   // Checks that the on-disk `.o` / `.a` / thin-archive member predates the manifest
   // (using `<` so even modifications within the same coarse filesystem timer tick force
   // a fresh read & SHA-256 verification instead of serving a stale cached `.o`).
   bool isManifestShaFresh(const index::ModuleDescriptor& desc) const {
     if (manifest_mtime_ns_ <= 0) return true;
     ScopedProfileNs prof_stat(profile_enabled_, prof_.cache_stat_ns);
-    std::string target_path = resolveModulePath(desc);
-    if ((desc.flags & index::kModFlagIsArchiveMember) &&
-        (desc.flags & index::kModFlagIsThinArchive)) {
-      std::filesystem::path mp(desc.member_name);
-      if (!mp.is_absolute()) {
-        mp = std::filesystem::path(target_path).parent_path() / mp;
-      }
-      target_path = mp.string();
-    }
-    const int64_t file_mtime_ns = getFileMtimeNs(target_path);
+    const int64_t file_mtime_ns = getFileMtimeNs(moduleSourceFile(desc));
     if (file_mtime_ns < 0) return true;
     if (file_mtime_ns < manifest_mtime_ns_) return true;
     prof_.stale_rehash_count.fetch_add(1, std::memory_order_relaxed);
@@ -3076,6 +3093,7 @@ struct JITEngine::Impl {
       }
     }
 
+    llvm::orc::SymbolStringPtr probe_sym;
     std::vector<GraphLinkContext::PreboundTrampoline> active_bindings;
     std::vector<llvm::jitlink::Symbol*> defined_snapshot(
         G->defined_symbols().begin(), G->defined_symbols().end());
@@ -3355,8 +3373,13 @@ struct JITEngine::Impl {
                                canonical_mod_id + "': " +
                                llvmErrToString(std::move(add_res)));
       }
+      if (!newly_claimed.empty()) probe_sym = newly_claimed.front();
     }
 
+    if (probe_sym && module_id != kInvalidModuleId) {
+      std::lock_guard<std::mutex> lock(mod_mu_);
+      mod_states_[module_id].probe_sym = std::move(probe_sym);
+    }
     return Error::success();
   }
 
@@ -4238,6 +4261,406 @@ struct JITEngine::Impl {
     return artifact;
   }
 
+  // ==========================================================================
+  // Warmset preload
+  // ==========================================================================
+
+  static PreloadedFileStamp stampFile(std::string path) {
+    PreloadedFileStamp s;
+    struct stat st{};
+    if (::stat(path.c_str(), &st) == 0) {
+      s.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+      s.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+      s.size = static_cast<int64_t>(st.st_size);
+    }
+    s.path = std::move(path);
+    return s;
+  }
+
+  uint32_t preloadThreadCount(size_t work_items) const {
+    uint32_t n = cfg_.compile_threads;
+    if (n == 0) {
+      unsigned hw = std::thread::hardware_concurrency();
+      n = std::min<uint32_t>(32, hw ? hw : 4);
+    }
+    return static_cast<uint32_t>(
+        std::clamp<size_t>(work_items, 1, std::max<uint32_t>(1, n)));
+  }
+
+  // Runs fn(i) for i in [0, n) on up to `num_threads` threads and joins them all.
+  template <typename Fn>
+  static void parallelFor(size_t n, uint32_t num_threads, Fn&& fn) {
+    if (num_threads <= 1 || n <= 1) {
+      for (size_t i = 0; i < n; ++i) fn(i);
+      return;
+    }
+    std::atomic<size_t> next{0};
+    auto worker = [&]() {
+      for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < n;) fn(i);
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(num_threads);
+    for (uint32_t t = 0; t < num_threads; ++t) threads.emplace_back(worker);
+    for (auto& th : threads) th.join();
+  }
+
+  static size_t countProcessThreads() {
+    std::error_code ec;
+    size_t n = 0;
+    for (std::filesystem::directory_iterator it("/proc/self/task", ec), end;
+         !ec && it != end; it.increment(ec)) {
+      ++n;
+    }
+    return n;
+  }
+
+  // Looks up `syms` to SymbolState::Ready, emitting LinkGraphs as needed. ORC fails a whole
+  // lookup if any one symbol fails, so a failing batch is bisected to isolate it. Returns the
+  // number of symbols that could not be resolved.
+  size_t lookupBisecting(llvm::ArrayRef<llvm::orc::SymbolStringPtr> syms,
+                         llvm::orc::SymbolLookupFlags flags,
+                         llvm::orc::SymbolMap* out = nullptr) {
+    if (syms.empty()) return 0;
+    llvm::orc::SymbolLookupSet set;
+    for (const auto& s : syms) set.add(s, flags);
+    std::unique_lock<std::recursive_mutex> orc_lock(orc_lookup_mu_);
+    auto res = es_->lookup(
+        llvm::orc::JITDylibSearchOrder{
+            {guest_jd_, llvm::orc::JITDylibLookupFlags::MatchAllSymbols}},
+        std::move(set));
+    orc_lock.unlock();
+    if (res) {
+      const size_t missing = syms.size() - res->size();
+      if (out) {
+        for (auto& [name, def] : *res) (*out)[name] = def;
+      }
+      return missing;
+    }
+    if (syms.size() == 1) {
+      std::string msg = llvmErrToString(res.takeError());
+      if (cfg_.verbose) {
+        std::fprintf(stderr, "[llvmvm:warmset] skipping '%s': %s\n",
+                     (*syms[0]).str().c_str(), msg.c_str());
+      }
+      return 1;
+    }
+    llvm::consumeError(res.takeError());
+    const size_t half = syms.size() / 2;
+    return lookupBisecting(syms.take_front(half), flags, out) +
+           lookupBisecting(syms.drop_front(half), flags, out);
+  }
+
+  size_t lookupReadyInBatches(const std::vector<llvm::orc::SymbolStringPtr>& syms,
+                              llvm::orc::SymbolLookupFlags flags,
+                              size_t batch_size,
+                              llvm::orc::SymbolMap* out = nullptr) {
+    size_t failed = 0;
+    llvm::ArrayRef<llvm::orc::SymbolStringPtr> rest(syms);
+    while (!rest.empty()) {
+      const size_t n = std::min(batch_size, rest.size());
+      failed += lookupBisecting(rest.take_front(n), flags, out);
+      rest = rest.drop_front(n);
+    }
+    return failed;
+  }
+
+  // Points every lazy-stubbed slot of a loaded module at its linked body, exactly as
+  // resolveLazySlot() would on first call.
+  size_t upgradeLinkedLazySlots(size_t* errors) {
+    if (cfg_.tier_policy != TierPolicy::Tier1Only ||
+        !cfg_.interpret_filter_regex.empty()) {
+      return 0;  // Tier 0 closures are chosen per slot on first call.
+    }
+    std::vector<LazySlotInfo> slots;
+    {
+      std::lock_guard<std::mutex> lock(lazy_mu_);
+      slots = lazy_slots_;
+    }
+    std::unordered_set<ModuleId> loaded;
+    {
+      std::lock_guard<std::mutex> lock(mod_mu_);
+      for (const auto& [mid, st] : mod_states_) {
+        if (st.state == ModLoadState::Loaded) loaded.insert(mid);
+      }
+    }
+
+    std::vector<std::pair<SlotId, llvm::orc::SymbolStringPtr>> pending;
+    std::vector<llvm::orc::SymbolStringPtr> bodies;
+    llvm::DenseSet<llvm::orc::SymbolStringPtr> seen;
+    {
+      std::lock_guard<std::mutex> lock(sym_claim_mu_);
+      for (size_t i = 0; i < slots.size(); ++i) {
+        const auto& info = slots[i];
+        const SlotId slot = static_cast<SlotId>(i);
+        if (info.canonical_name.empty() || !loaded.count(info.module_id) ||
+            !trampolines_->isLazyStub(trampolines_->getTarget(slot))) {
+          continue;
+        }
+        std::string body = getCanonBodyLocked(info.canonical_name);
+        if (!isSymClaimedLocked(body)) continue;  // Not defined by any loaded graph.
+        auto sym = es_->intern(body);
+        if (seen.insert(sym).second) bodies.push_back(sym);
+        pending.emplace_back(slot, std::move(sym));
+      }
+    }
+
+    llvm::orc::SymbolMap ready;
+    *errors += lookupReadyInBatches(
+        bodies, llvm::orc::SymbolLookupFlags::WeaklyReferencedSymbol,
+        /*batch_size=*/4096, &ready);
+
+    size_t upgraded = 0;
+    for (const auto& [slot, sym] : pending) {
+      auto it = ready.find(sym);
+      if (it == ready.end()) continue;
+      void* stub = trampolines_->getTarget(slot);
+      if (trampolines_->isLazyStub(stub) &&
+          trampolines_->casTarget(slot, stub,
+                                  it->second.getAddress().toPtr<void*>())) {
+        ++upgraded;
+      }
+    }
+    return upgraded;
+  }
+
+  bool preloadModule(ModuleId mid) {
+    auto err = materializeModule(mid);
+    if (!err) return true;
+    if (cfg_.verbose) {
+      std::fprintf(stderr, "[llvmvm:warmset] skipping module %u: %s\n", mid,
+                   err.message.c_str());
+    }
+    if (err.code != ErrorCode::LinkError) {
+      // Possibly transient (e.g. mid-rebuild): let forked children retry on demand.
+      std::lock_guard<std::mutex> lock(mod_mu_);
+      auto& ms = mod_states_[mid];
+      ms.state = ModLoadState::NotLoaded;
+      ms.last_error = Error::success();
+    }
+    return false;
+  }
+
+  // True if `desc` needs no codegen: a native object, or bitcode already in the ObjectCache.
+  bool isCompiled(const index::ModuleDescriptor& desc) const {
+    if (desc.kind == index::ManifestModuleKind::NativeElf) return true;
+    const std::string& sha = desc.content_sha256_hex;
+    if (!cache_ || sha.find_first_not_of('0') == std::string::npos ||
+        !isManifestShaFresh(desc)) {
+      return false;
+    }
+    for (uint8_t opt : {cfg_.codegen_opt_level, cold_opt_level_}) {
+      if (cache_->contains(ObjectCache::computeKey(sha, desc.sub_module_index,
+                                                   target_cpu_, opt))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  WarmsetPreloadStats preloadWarmset(const WarmsetData& ws) {
+    const auto t0 = SteadyClock::now();
+    WarmsetPreloadStats st;
+    st.requested_modules = ws.module_canonical_ids.size();
+    if (!manifest_ || !manifest_->isOpen()) {
+      st.skipped_errors = st.requested_modules;
+      return st;
+    }
+    const size_t threads_before = countProcessThreads();
+    struct timespec start_ts{};
+    ::clock_gettime(CLOCK_REALTIME_COARSE, &start_ts);
+
+    // 1. Match canonical IDs and stamp their files BEFORE reading them, so a concurrent
+    //    rebuild can only make us report stale, never miss a change.
+    std::vector<ModuleId> mods;
+    llvm::StringMap<PreloadedFileStamp> stamps;
+    {
+      std::unordered_set<std::string_view> wanted(ws.module_canonical_ids.begin(),
+                                                  ws.module_canonical_ids.end());
+      st.requested_modules = wanted.size();
+      const uint32_t mc = manifest_->moduleCount();
+      for (ModuleId mid = 0; mid < mc && !wanted.empty(); ++mid) {
+        auto desc = manifest_->getModule(mid);
+        if (!desc || !wanted.erase(desc->canonical_id)) continue;
+        mods.push_back(mid);
+        std::string path = moduleSourceFile(*desc);
+        auto [it, inserted] = stamps.try_emplace(path);
+        if (inserted) it->second = stampFile(std::move(path));
+      }
+    }
+    st.matched_modules = mods.size();
+    st.skipped_errors += st.requested_modules - st.matched_modules;
+
+    // 2. Compile cache misses into the ObjectCache on all cores. Step 3 uses few threads.
+    if (cache_ && cache_->isEnabled()) {
+      parallelFor(mods.size(), preloadThreadCount(mods.size()), [&](size_t i) {
+        auto desc = manifest_->getModule(mods[i]);
+        if (desc && !isCompiled(*desc)) (void)compileOrLoadCachedBitcode(*desc);
+      });
+    }
+    const double compile_ms = elapsedMs(t0);
+
+    // 3. Load and link in small blocks. Each worker links the graphs it just parsed, so few
+    //    LinkGraphs (many times larger than the code they produce) are alive at once.
+    //    Linking is serialized, so more workers only add contention and malloc arenas.
+    constexpr size_t kBlock = 64;
+    constexpr uint32_t kMaxLinkWorkers = 4;
+    std::atomic<size_t> materialized{0};
+    parallelFor(
+        (mods.size() + kBlock - 1) / kBlock,
+        std::min(kMaxLinkWorkers, preloadThreadCount(mods.size())), [&](size_t b) {
+          const size_t end = std::min(mods.size(), (b + 1) * kBlock);
+          std::vector<llvm::orc::SymbolStringPtr> probes;
+          for (size_t i = b * kBlock; i < end; ++i) {
+            if (!preloadModule(mods[i])) continue;
+            materialized.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(mod_mu_);
+            if (const auto& p = mod_states_[mods[i]].probe_sym) probes.push_back(p);
+          }
+          lookupBisecting(probes, llvm::orc::SymbolLookupFlags::RequiredSymbol);
+        });
+    st.materialized_modules = materialized.load(std::memory_order_relaxed);
+    st.skipped_errors += st.matched_modules - st.materialized_modules;
+    drainPendingCustomSectionTriggers();
+    const double link_ms = elapsedMs(t0) - compile_ms;
+
+    // 4. Count what linked, including modules pulled in as dependencies.
+    std::vector<llvm::orc::SymbolStringPtr> probes;
+    {
+      std::lock_guard<std::mutex> lock(mod_mu_);
+      probes.reserve(mod_states_.size());
+      for (const auto& [mid, ms] : mod_states_) {
+        if (ms.state == ModLoadState::Loaded && ms.probe_sym) {
+          probes.push_back(ms.probe_sym);
+        }
+      }
+    }
+    const size_t link_failures = lookupReadyInBatches(
+        probes, llvm::orc::SymbolLookupFlags::RequiredSymbol, /*batch_size=*/256);
+    st.linked_modules = probes.size() - link_failures;
+    st.skipped_errors += link_failures;
+    drainPendingCustomSectionTriggers();
+
+    // 5. Create canonical stubs for recorded functions, then bypass all linked lazy stubs.
+    if (!ws.resolved_symbols.empty()) {
+      std::vector<llvm::orc::SymbolStringPtr> canon;
+      llvm::DenseSet<llvm::orc::SymbolStringPtr> seen;
+      canon.reserve(ws.resolved_symbols.size());
+      for (const auto& name : ws.resolved_symbols) {
+        if (name.empty()) continue;
+        auto sym = es_->intern(name);
+        if (seen.insert(sym).second) canon.push_back(std::move(sym));
+      }
+      st.skipped_errors += lookupReadyInBatches(
+          canon, llvm::orc::SymbolLookupFlags::WeaklyReferencedSymbol,
+          /*batch_size=*/4096);
+      drainPendingCustomSectionTriggers();
+    }
+    st.upgraded_slots = upgradeLinkedLazySlots(&st.skipped_errors);
+
+    // 6. Linking may have pulled in modules outside the warmset. Their files were stamped only
+    //    now, so treat any modified since we started as already stale.
+    bool stale = false;
+    {
+      std::vector<ModuleId> loaded;
+      {
+        std::lock_guard<std::mutex> lock(mod_mu_);
+        for (const auto& [mid, ms] : mod_states_) {
+          if (ms.state == ModLoadState::Loaded) loaded.push_back(mid);
+        }
+      }
+      for (ModuleId mid : loaded) {
+        auto desc = manifest_->getModule(mid);
+        if (!desc) continue;
+        std::string path = moduleSourceFile(*desc);
+        auto [it, inserted] = stamps.try_emplace(path);
+        if (!inserted) continue;
+        it->second = stampFile(std::move(path));
+        const auto& s = it->second;
+        stale |= s.size < 0 ||
+                 std::pair(s.mtime_sec, s.mtime_nsec) >=
+                     std::pair<int64_t, int64_t>(start_ts.tv_sec, start_ts.tv_nsec);
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(preload_mu_);
+      preload_raced_with_writer_ |= stale;
+      preloaded_files_.reserve(preloaded_files_.size() + stamps.size());
+      for (auto& kv : stamps) preloaded_files_.push_back(std::move(kv.second));
+    }
+
+    // pthread_join() returns slightly before the kernel drops the thread from
+    // /proc/self/task, which callers check before fork().
+    for (int i = 0; i < 1000 && countProcessThreads() > threads_before; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    st.elapsed_ms = elapsedMs(t0);
+    if (profile_enabled_ || cfg_.verbose) {
+      std::fprintf(stderr,
+                   "[llvmvm:warmset pid=%d] requested=%zu matched=%zu materialized=%zu "
+                   "linked=%zu slots=%zu skipped=%zu total=%.1fms (compile=%.1f link=%.1f)\n",
+                   static_cast<int>(::getpid()), st.requested_modules,
+                   st.matched_modules, st.materialized_modules, st.linked_modules,
+                   st.upgraded_slots, st.skipped_errors, st.elapsed_ms, compile_ms, link_ms);
+    }
+    return st;
+  }
+
+  bool hasStalePreloadedFiles() const {
+    std::lock_guard<std::mutex> lock(preload_mu_);
+    if (preload_raced_with_writer_) return true;
+    const size_t n = preloaded_files_.size();
+    constexpr size_t kBlock = 256;
+    std::atomic<bool> stale{false};
+    parallelFor((n + kBlock - 1) / kBlock, n >= 1024 ? 8 : 1, [&](size_t b) {
+      const size_t end = std::min(n, (b + 1) * kBlock);
+      for (size_t i = b * kBlock;
+           i < end && !stale.load(std::memory_order_relaxed); ++i) {
+        const auto& old = preloaded_files_[i];
+        if (old.size < 0 || !(stampFile(old.path) == old)) {
+          stale.store(true, std::memory_order_relaxed);
+        }
+      }
+    });
+    return stale.load(std::memory_order_relaxed);
+  }
+
+  WarmsetData exportWarmset(
+      const std::function<bool(std::string_view)>& skip_file) const {
+    WarmsetData ws;
+    if (!manifest_ || !manifest_->isOpen()) return ws;
+    std::vector<ModuleId> loaded;
+    {
+      std::lock_guard<std::mutex> lock(mod_mu_);
+      for (const auto& [mid, ms] : mod_states_) {
+        if (ms.state == ModLoadState::Loaded) loaded.push_back(mid);
+      }
+    }
+    std::unordered_set<ModuleId> exported;
+    for (ModuleId mid : loaded) {
+      auto desc = manifest_->getModule(mid);
+      if (!desc || (skip_file && skip_file(desc->file_path))) continue;
+      exported.insert(mid);
+      ws.module_canonical_ids.push_back(std::move(desc->canonical_id));
+    }
+    {
+      std::lock_guard<std::mutex> lock(lazy_mu_);
+      for (size_t i = 0; i < lazy_slots_.size(); ++i) {
+        const auto& info = lazy_slots_[i];
+        if (info.canonical_name.empty() || !exported.count(info.module_id)) continue;
+        void* target = trampolines_->getTarget(static_cast<SlotId>(i));
+        if (target && !trampolines_->isLazyStub(target)) {
+          ws.resolved_symbols.push_back(info.canonical_name.str());
+        }
+      }
+    }
+    for (auto* v : {&ws.module_canonical_ids, &ws.resolved_symbols}) {
+      std::sort(v->begin(), v->end());
+      v->erase(std::unique(v->begin(), v->end()), v->end());
+    }
+    return ws;
+  }
+
   std::unordered_set<std::string> snapshotInitializedGlobals(
       const std::string& mod_id,
       const std::unordered_map<std::string, void*>& preserved_globals) {
@@ -4365,6 +4788,11 @@ struct JITEngine::Impl {
   std::atomic<size_t> deferred_meta_symbols_{0};
   std::mutex deferred_cb_mu_;
   std::function<void(size_t, size_t)> deferred_count_cb_;
+
+  // Warmset preload state
+  mutable std::mutex preload_mu_;
+  std::vector<PreloadedFileStamp> preloaded_files_;
+  bool preload_raced_with_writer_ = false;
 
   // Manifest freshness, cold-miss opt level & profiling
   uint8_t cold_opt_level_ = 0;
@@ -4878,6 +5306,22 @@ void JITEngine::hydrateAllMetadata() {
 std::pair<size_t, size_t> JITEngine::deferredMetadataCounts() const {
   return {impl_->deferred_meta_modules_.load(std::memory_order_acquire),
           impl_->deferred_meta_symbols_.load(std::memory_order_acquire)};
+}
+
+WarmsetData JITEngine::exportWarmset(
+    const std::function<bool(std::string_view file_path)>& skip_file) const {
+  if (!impl_->initialized_) return {};
+  return impl_->exportWarmset(skip_file);
+}
+
+WarmsetPreloadStats JITEngine::preloadWarmset(const WarmsetData& ws) {
+  if (!impl_->initialized_) return {};
+  Impl::ForkReadGuard fork_guard(impl_->fork_mu_);
+  return impl_->preloadWarmset(ws);
+}
+
+bool JITEngine::hasStalePreloadedFiles() const {
+  return impl_->hasStalePreloadedFiles();
 }
 
 void JITEngine::reclaimResource(hotswap::GenerationResourceHandle handle) {
