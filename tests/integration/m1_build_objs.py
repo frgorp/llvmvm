@@ -40,6 +40,8 @@ def assert_no_link_or_stray_wrappers(out_dir: Path, step: str, allow_wrapper: bo
     if not allow_wrapper:
         strays = sorted(p.name for p in out_dir.glob("llvmvm_nolink_*.ninja"))
         assert not strays, f"[{step}] stray temporary ninja wrapper(s) left behind: {strays}"
+        tmp_dirs = sorted(p.name for p in out_dir.glob(".llvmvm_tmp_*"))
+        assert not tmp_dirs, f"[{step}] stray temporary shadow dir(s) left behind: {tmp_dirs}"
 
 
 def run_ctl(
@@ -470,8 +472,10 @@ build app_alias: phony phony/app/my_app
         print("8. Error paths OK (0 stray wrappers on compile failure)")
 
         test_auto_regen(bins, ninja_bin, base_env)
+        test_skip_host_generators(bins, ninja_bin, base_env)
+        test_symbolize_cli_errors(bins, base_env)
 
-        print("PASS: m1_build_objs (all 8 builder scenarios + 3 auto-regen scenarios verified)")
+        print("PASS: m1_build_objs (8 builder + 3 auto-regen + 4 skip-host-gen + symbolize CLI checks)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -748,6 +752,321 @@ os.utime(out / "build.ninja", None)
         print("9c. Included-rule auto-regen + text-mode output OK")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_skip_host_generators(bins: tc.BuildBins, ninja_bin: str, base_env: dict[str, str]) -> None:
+    """Tests `build-objs --skip-host-generators` across direct, schema, missing, and 2-level subninja layouts."""
+    gcc_flag = f"--gcc-install-dir={tc.GCC_INSTALL_DIR}" if tc.GCC_INSTALL_DIR else ""
+    py = sys.executable
+
+    def read_int(p: Path) -> int:
+        return int(p.read_text().strip()) if p.exists() else 0
+
+    # --- 10a/10b/10c: Direct link edge in build.ninja ---
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m1_skip_gen_direct_"))
+    try:
+        src = tmp / "src"
+        out = tmp / "out"
+        src.mkdir()
+        (out / "obj").mkdir(parents=True)
+        (out / "gen").mkdir(parents=True)
+
+        common_h = src / "common.h"
+        schema_txt = src / "schema.txt"
+        tc.write_text(common_h, "#pragma once\ninline constexpr int kCommon = 1;\n")
+        tc.write_text(schema_txt, "42\n")
+        tc.write_text(
+            src / "host_gen.cc",
+            '#include <cstdio>\n#include <fstream>\n#include "common.h"\n'
+            'int main(int argc, char** argv) {\n'
+            '  std::ifstream in(argv[1]); int v = 0; in >> v;\n'
+            '  std::ofstream out(argv[2]);\n'
+            '  out << "#pragma once\\ninline constexpr int kGen = " << (v + kCommon) << ";\\n";\n'
+            '  return 0;\n'
+            '}\n',
+        )
+        tc.write_text(
+            src / "main.cc",
+            '#include "common.h"\n#include "generated.h"\n'
+            'extern "C" int entry() { return kCommon + kGen; }\n',
+        )
+
+        link_wrapper = tmp / "link_host_gen.py"
+        tc.write_text(
+            link_wrapper,
+            """import pathlib, subprocess, sys
+out_bin, count_path, *cmd = sys.argv[1:]
+cp = pathlib.Path(count_path)
+n = int(cp.read_text().strip()) if cp.exists() else 0
+cp.write_text(f"{n + 1}\\n")
+subprocess.check_call(cmd + ["-o", out_bin])
+""",
+        )
+        action_wrapper = tmp / "run_host_gen.py"
+        tc.write_text(
+            action_wrapper,
+            """import os, pathlib, subprocess, sys
+gen_bin, schema_path, out_hdr, count_path = sys.argv[1:]
+cp = pathlib.Path(count_path)
+n = int(cp.read_text().strip()) if cp.exists() else 0
+cp.write_text(f"{n + 1}\\n")
+subprocess.check_call([os.path.join(".", gen_bin), schema_path, out_hdr])
+""",
+        )
+        gen_link_cnt = out / "gen_link_count.txt"
+        gen_act_cnt = out / "gen_act_count.txt"
+
+        tc.write_text(
+            out / "build.ninja",
+            f"rule cxx_host\n"
+            f"  command = {tc.CLANGXX} {gcc_flag} -std=c++23 -O0 -MD -MF $out.d -I../src -c $in -o $out\n"
+            f"  depfile = $out.d\n"
+            f"  deps = gcc\n"
+            f"rule cxx_target\n"
+            f"  command = {tc.CLANGXX} {gcc_flag} -std=c++23 -O0 -MD -MF $out.d -I../src -Igen -c $in -o $out\n"
+            f"  depfile = $out.d\n"
+            f"  deps = gcc\n"
+            f"rule link\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(link_wrapper))} $out {shlex.quote(str(gen_link_cnt))} {tc.CLANGXX} {gcc_flag} $in\n"
+            f"rule run_gen\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(action_wrapper))} $in $out {shlex.quote(str(gen_act_cnt))}\n"
+            f"rule final_link\n"
+            f"  command = touch LINK_WAS_RUN && exit 99\n"
+            f"build obj/host_gen.o: cxx_host ../src/host_gen.cc\n"
+            f"build ./host_gen: link obj/host_gen.o\n"
+            f"  output_dir = .\n"
+            f"build gen/generated.h: run_gen ./host_gen ../src/schema.txt\n"
+            f"build obj/main.o: cxx_target ../src/main.cc | gen/generated.h\n"
+            f"build ./my_app: final_link obj/main.o\n",
+        )
+        # Note: final_link isn't named "link", so give my_app a real `link` edge after testing?
+        # Wait: update build.ninja so my_app itself uses `rule link` (ensuring target is never skipped).
+        tc.write_text(
+            out / "build.ninja",
+            (out / "build.ninja").read_text().replace(
+                "build ./my_app: final_link obj/main.o",
+                "build ./my_app: link obj/main.o",
+            ),
+        )
+
+        # Initial build via build-objs --skip-host-generators when host_gen does NOT exist (10c).
+        r0 = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "my_app", "--skip-host-generators", "--no-regen", "--json"],
+            env=base_env,
+        )
+        j0 = json.loads(r0.stdout)
+        assert j0["ok"] is True and j0["skipped_host_generators"] == 0, j0
+        assert j0["skipped_host_generator_names"] == [], j0
+        assert (out / "host_gen").is_file() and (out / "gen/generated.h").is_file()
+        assert read_int(gen_link_cnt) == 1 and read_int(gen_act_cnt) == 1
+        assert_no_link_or_stray_wrappers(out, "skip-gen-missing")
+
+        # 10a: Edit shared header common.h while host_gen already exists.
+        # With --skip-host-generators, host_gen must NOT relink, yet obj/main.o MUST recompile.
+        mt_main_before = (out / "obj/main.o").stat().st_mtime_ns
+        mt_gen_before = (out / "host_gen").stat().st_mtime_ns
+        tc.write_text(common_h, "#pragma once\ninline constexpr int kCommon = 2;\n")
+        ensure_newer_present(common_h, max(mt_main_before, mt_gen_before))
+
+        r_dry = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "my_app", "--skip-host-generators", "--no-regen", "--dry-run", "--json"],
+            env=base_env,
+        )
+        j_dry = json.loads(r_dry.stdout)
+        assert j_dry["skipped_host_generators"] == 1 and "host_gen" in j_dry["skipped_host_generator_names"], j_dry
+        assert_no_link_or_stray_wrappers(out, "skip-gen-dry")
+
+        r1 = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "my_app", "--skip-host-generators", "--no-regen", "--json"],
+            env=base_env,
+        )
+        j1 = json.loads(r1.stdout)
+        assert j1["ok"] is True and j1["skipped_host_generators"] == 1, j1
+        assert j1["skipped_host_generator_names"] == ["host_gen"], j1
+        assert read_int(gen_link_cnt) == 1, "host_gen should NOT have relinked with --skip-host-generators"
+        assert (out / "host_gen").stat().st_mtime_ns == mt_gen_before
+        assert (out / "obj/main.o").stat().st_mtime_ns > mt_main_before, "obj/main.o should have recompiled"
+        assert_no_link_or_stray_wrappers(out, "skip-gen-header")
+
+        # 10b: Edit schema.txt while host_gen exists -> generator binary NOT relinked,
+        # yet action STILL runs and regenerates gen/generated.h, and obj/main.o recompiles.
+        mt_hdr_before = (out / "gen/generated.h").stat().st_mtime_ns
+        mt_main_before2 = (out / "obj/main.o").stat().st_mtime_ns
+        tc.write_text(schema_txt, "99\n")
+        ensure_newer_present(schema_txt, mt_hdr_before)
+        r2 = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "my_app", "--skip-host-generators", "--no-regen", "--json"],
+            env=base_env,
+        )
+        j2 = json.loads(r2.stdout)
+        assert j2["ok"] is True and j2["skipped_host_generators"] == 1, j2
+        assert read_int(gen_link_cnt) == 1, "host_gen should NOT have relinked on schema edit"
+        assert read_int(gen_act_cnt) == 2, "generator action MUST still run on schema edit"
+        assert "kGen = 100" in (out / "gen/generated.h").read_text(), (out / "gen/generated.h").read_text()
+        assert (out / "obj/main.o").stat().st_mtime_ns > mt_main_before2
+        assert_no_link_or_stray_wrappers(out, "skip-gen-schema")
+
+        # Without --skip-host-generators, host_gen DOES relink due to edited common.h.
+        r3 = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "my_app", "--no-regen", "--json"],
+            env=base_env,
+        )
+        j3 = json.loads(r3.stdout)
+        assert j3["ok"] is True and j3["skipped_host_generators"] == 0, j3
+        assert read_int(gen_link_cnt) == 2, "full build-objs should relink host_gen"
+        assert_no_link_or_stray_wrappers(out, "skip-gen-full")
+        print("10a/b/c. Direct --skip-host-generators OK (header skip, schema action runs, missing builds, full relinks)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # --- 10d: 2-level subninja layout (build.ninja -> toolchain.ninja -> obj/tools/.../*.ninja) ---
+    # Also checks: solink (.so with +x) is never skipped, missing generator still builds,
+    # and the requested --target is never skipped even if its binary already exists on disk.
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m1_skip_gen_nested_"))
+    try:
+        src = tmp / "src"
+        out = tmp / "out"
+        src.mkdir()
+        (out / "obj/tools/sub_gen").mkdir(parents=True)
+        (out / "obj/tools/fresh_gen").mkdir(parents=True)
+        (out / "obj/app").mkdir(parents=True)
+        (out / "gen").mkdir(parents=True)
+
+        hdr = src / "shared.h"
+        tc.write_text(hdr, "#pragma once\ninline constexpr int kS = 5;\n")
+        tc.write_text(
+            src / "sub_gen.cc",
+            '#include <fstream>\n#include "shared.h"\n'
+            'int main(int argc, char** argv) { std::ofstream(argv[1]) << "#pragma once\\ninline constexpr int kSub = " << kS << ";\\n"; return 0; }\n',
+        )
+        tc.write_text(
+            src / "fresh_gen.cc",
+            '#include <fstream>\n#include "shared.h"\n'
+            'int main(int argc, char** argv) { std::ofstream(argv[1]) << "#pragma once\\ninline constexpr int kFresh = " << kS << ";\\n"; return 0; }\n',
+        )
+        tc.write_text(
+            src / "libhelper.cc",
+            '#include "shared.h"\nextern "C" __attribute__((visibility("default"))) int helper_val() { return kS; }\n',
+        )
+        tc.write_text(
+            src / "main.cc",
+            '#include "shared.h"\n#include "sub.h"\n#include "fresh.h"\n'
+            'extern "C" int helper_val();\n'
+            'int main() { return kS + kSub + kFresh + helper_val(); }\n',
+        )
+
+        sub_cnt = out / "sub_link_cnt.txt"
+        fresh_cnt = out / "fresh_link_cnt.txt"
+        so_cnt = out / "so_link_cnt.txt"
+        lw = tmp / "lw.py"
+        tc.write_text(
+            lw,
+            """import pathlib, subprocess, sys
+out_bin, cp, *cmd = sys.argv[1:]
+p = pathlib.Path(cp)
+p.write_text(f"{(int(p.read_text().strip()) if p.exists() else 0) + 1}\\n")
+subprocess.check_call(cmd + ["-o", out_bin])
+""",
+        )
+        tc.write_text(
+            out / "obj/tools/sub_gen/sub_gen.ninja",
+            "build obj/tools/sub_gen/sub_gen.o: cxx ../src/sub_gen.cc\n"
+            f"build ./sub_gen: host_link obj/tools/sub_gen/sub_gen.o\n"
+            f"  cnt = {shlex.quote(str(sub_cnt))}\n",
+        )
+        tc.write_text(
+            out / "obj/tools/fresh_gen/fresh_gen.ninja",
+            "build obj/tools/fresh_gen/fresh_gen.o: cxx ../src/fresh_gen.cc\n"
+            f"build ./fresh_gen: host_link obj/tools/fresh_gen/fresh_gen.o\n"
+            f"  cnt = {shlex.quote(str(fresh_cnt))}\n",
+        )
+        tc.write_text(
+            out / "obj/app/my_app.ninja",
+            "build obj/app/libhelper.o: cxx ../src/libhelper.cc\n"
+            f"build ./libhelper.so: app_solink obj/app/libhelper.o\n"
+            f"  cnt = {shlex.quote(str(so_cnt))}\n"
+            "build gen/sub.h: run_gen ./sub_gen\n"
+            "build gen/fresh.h: run_gen ./fresh_gen\n"
+            "build obj/app/main.o: cxx ../src/main.cc | gen/sub.h gen/fresh.h\n"
+            "build ./my_app: app_link obj/app/main.o | ./libhelper.so\n",
+        )
+        tc.write_text(
+            out / "toolchain.ninja",
+            "subninja obj/tools/sub_gen/sub_gen.ninja\n"
+            "subninja obj/tools/fresh_gen/fresh_gen.ninja\n"
+            "subninja obj/app/my_app.ninja\n",
+        )
+        tc.write_text(
+            out / "build.ninja",
+            f"rule cxx\n"
+            f"  command = {tc.CLANGXX} {gcc_flag} -std=c++23 -fPIC -O0 -MD -MF $out.d -I../src -Igen -c $in -o $out\n"
+            f"  depfile = $out.d\n"
+            f"  deps = gcc\n"
+            f"rule host_link\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(lw))} $out $cnt {tc.CLANGXX} {gcc_flag} $in\n"
+            f"rule app_solink\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(lw))} $out $cnt {tc.CLANGXX} {gcc_flag} -shared $in\n"
+            f"rule run_gen\n"
+            f"  command = ./$in $out\n"
+            f"rule app_link\n"
+            f"  command = touch LINK_WAS_RUN && exit 99\n"
+            f"subninja toolchain.ninja\n",
+        )
+        # Pre-build ONLY sub_gen and libhelper.so (leave fresh_gen missing).
+        tc.run_cmd([ninja_bin, "-C", str(out), "sub_gen", "libhelper.so"])
+        assert read_int(sub_cnt) == 1 and read_int(so_cnt) == 1 and read_int(fresh_cnt) == 0
+        # Ensure libhelper.so is executable so solink exclusion is actually exercised.
+        (out / "libhelper.so").chmod(0o755)
+
+        # Edit shared.h so sub_gen, libhelper.so, fresh_gen, and main.o are all dirty.
+        mt_sub_exe = (out / "sub_gen").stat().st_mtime_ns
+        mt_so = (out / "libhelper.so").stat().st_mtime_ns
+        tc.write_text(hdr, "#pragma once\ninline constexpr int kS = 7;\n")
+        ensure_newer_present(hdr, max(mt_sub_exe, mt_so))
+
+        r = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "my_app", "--skip-host-generators", "--no-regen", "--json"],
+            env=base_env,
+        )
+        j = json.loads(r.stdout)
+        assert j["ok"] is True, j
+        assert j["skipped_host_generators"] == 1 and j["skipped_host_generator_names"] == ["sub_gen"], j
+        assert read_int(sub_cnt) == 1, "sub_gen in 2-level subninja should have been skipped"
+        assert read_int(fresh_cnt) == 1, "missing fresh_gen must still build"
+        assert read_int(so_cnt) == 2, "solink (.so) must NOT be skipped"
+        assert (out / "sub_gen").stat().st_mtime_ns == mt_sub_exe
+        assert (out / "fresh_gen").is_file() and (out / "obj/app/main.o").is_file()
+        assert_no_link_or_stray_wrappers(out, "skip-gen-nested")
+        print("10d. 2-level subninja --skip-host-generators OK (skips existing exe, keeps solink & missing exe)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_symbolize_cli_errors(bins: tc.BuildBins, base_env: dict[str, str]) -> None:
+    """Quick CLI validation checks for `llvmvm-ctl symbolize` argument parsing."""
+    for bad_args, needle in [
+        ([], "requires <pid>"),
+        (["1234"], "at least one address"),
+        (["notapid", "0x1000"], "invalid pid"),
+        (["1234", "0xZZZZ"], "invalid address"),
+        (["1234", "-5"], "unknown option '-5'"),
+        (["1234", "0x"], "invalid address"),
+    ]:
+        res = subprocess.run(
+            [str(bins.llvmvm_ctl), "symbolize", *bad_args],
+            env=base_env,
+            text=True,
+            capture_output=True,
+        )
+        assert res.returncode != 0, f"expected failure for symbolize {bad_args}"
+        assert needle in res.stderr, f"expected {needle!r} in stderr, got: {res.stderr!r}"
+    print("10e. `llvmvm-ctl symbolize` CLI validation OK")
 
 
 if __name__ == "__main__":
