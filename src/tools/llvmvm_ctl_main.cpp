@@ -66,6 +66,17 @@ void printUsage() {
       << "       [--allow-state-reset] [--force-breaking] [--json] <file.o|file.bc|file.ll> [...]\n"
       << "      Atomically swap one or more bitcode modules into matching live processes.\n"
       << "      Repeat --module once per input file to pin explicit module IDs.\n\n"
+      << "  compile [--out-dir <out/LlvmVm>] [--in-place | --out-obj-dir <dir>]\n"
+      << "       [--local | --ninja | --build-cmd <cmd>] [--jobs <N> | -j <N>]\n"
+      << "       [--opt=<0|1|2|3>] [--no-debug | --keep-debug] [--keep-plugins]\n"
+      << "       [--keep-split-lto | --no-split-lto] [--keep-sanitizers] [--keep-warnings]\n"
+      << "       [--pch | --no-pch] [--pch-dir <dir>] [--extra-flag <flag>] [--json] <file.cc> [...]\n"
+      << "      Recompile one or more TUs concurrently without connecting to a live process (for\n"
+      << "      one-shot test binaries or staged swaps). Reuses the Ninja rule cache and auto-preamble\n"
+      << "      PCH cache. Defaults to --in-place (atomic temp+rename over each Ninja target .o inside\n"
+      << "      <out-dir>) and preserves -fsplit-lto-unit so multi-submodule (#0/#1) manifests remain\n"
+      << "      valid on restart; pass --no-split-lto to strip it, or --out-obj-dir <dir> to emit\n"
+      << "      objects under a separate directory (preserving relative object paths).\n\n"
       << "  compile-and-swap [--pid <pid> | --role <role|all>] [--session <id>]\n"
       << "       [--out-dir <out/LlvmVm>] [--module <id> ...] [--sub-module <N>] [--tier <0|1>]\n"
       << "       [--local | --ninja | --build-cmd <cmd>] [--jobs <N> | -j <N>]\n"
@@ -2100,6 +2111,511 @@ int cmdSwap(const std::vector<std::string>& args) {
   return executeSwapAgainstTargets(targets, inputs, rpc_opts, filter.json_output);
 }
 
+// Parses flags shared by `compile` and `compile-and-swap`.
+// Returns: 1 if consumed, 0 if unrecognized, -1 on invalid value (error printed to stderr).
+int parseCommonCompileFlag(const std::vector<std::string>& args,
+                           size_t& i,
+                           FastCompileOptions& comp_opts,
+                           bool* user_set_split_lto = nullptr) {
+  int tmp_int = 0;
+  const std::string& a = args[i];
+  if (a == "--local") {
+    comp_opts.mode = BuildMode::Local;
+    return 1;
+  }
+  if (a == "--ninja") {
+    comp_opts.mode = BuildMode::Ninja;
+    return 1;
+  }
+  if (a == "--build-cmd" && i + 1 < args.size()) {
+    comp_opts.mode = BuildMode::CustomCmd;
+    comp_opts.build_cmd = args[++i];
+    return 1;
+  }
+  if (parseKeyValIntFlag(args, i, "--jobs", tmp_int) ||
+      parseKeyValIntFlag(args, i, "-j", tmp_int)) {
+    if (tmp_int > 0) comp_opts.jobs = static_cast<size_t>(tmp_int);
+    return 1;
+  }
+  if (a.size() > 2 && a.starts_with("-j") && parseIntOpt(a.substr(2), tmp_int)) {
+    if (tmp_int > 0) comp_opts.jobs = static_cast<size_t>(tmp_int);
+    return 1;
+  }
+  if (parseKeyValIntFlag(args, i, "--opt", tmp_int)) {
+    if (tmp_int < 0 || tmp_int > 3) {
+      std::cerr << "Error: --opt must be 0, 1, 2, or 3.\n";
+      return -1;
+    }
+    comp_opts.opt_level = tmp_int;
+    return 1;
+  }
+  if (a == "--no-debug") {
+    comp_opts.strip_debug = true;
+    return 1;
+  }
+  if (a == "--keep-debug") {
+    comp_opts.strip_debug = false;
+    return 1;
+  }
+  if (a == "--keep-plugins") {
+    comp_opts.strip_plugins = false;
+    return 1;
+  }
+  if (a == "--no-split-lto") {
+    comp_opts.strip_split_lto = true;
+    if (user_set_split_lto) *user_set_split_lto = true;
+    return 1;
+  }
+  if (a == "--keep-split-lto") {
+    comp_opts.strip_split_lto = false;
+    if (user_set_split_lto) *user_set_split_lto = true;
+    return 1;
+  }
+  if (a == "--keep-sanitizers") {
+    comp_opts.strip_sanitizers = false;
+    return 1;
+  }
+  if (a == "--keep-warnings") {
+    comp_opts.suppress_warnings = false;
+    return 1;
+  }
+  if (a == "--pch") {
+    comp_opts.use_pch = true;
+    return 1;
+  }
+  if (a == "--no-pch") {
+    comp_opts.use_pch = false;
+    return 1;
+  }
+  if (a == "--pch-dir" && i + 1 < args.size()) {
+    comp_opts.pch_dir = args[++i];
+    return 1;
+  }
+  if (a == "--extra-flag" && i + 1 < args.size()) {
+    comp_opts.extra_flags.push_back(args[++i]);
+    return 1;
+  }
+  return 0;
+}
+
+enum class CompileDestMode {
+  TempSnapshot = 0,  // /tmp/llvmvm-hotswap-<uid>/... (for live compile-and-swap)
+  InPlace = 1,       // Atomic same-dir temp+rename over <out_dir>/<orig_out_obj>
+  OutObjDir = 2,     // Atomic same-dir temp+rename under --out-obj-dir
+};
+
+struct BatchCompileResult {
+  bool ok = false;
+  std::string mode_name;
+  std::string abs_out_dir;
+  double compile_ms = 0.0;
+  std::string error_message;
+  std::vector<NinjaCompileSpec> specs;
+  std::vector<std::string> output_objs;
+  json::Value files_json = json::Value::array();
+};
+
+bool isSafeRelativeSubpath(const fs::path& p) {
+  if (p.empty() || p.is_absolute()) return false;
+  for (const auto& part : p) {
+    if (part == "..") return false;
+  }
+  return true;
+}
+
+BatchCompileResult compileBatch(const fs::path& out_dir,
+                                const std::vector<std::string>& source_files,
+                                const FastCompileOptions& comp_opts,
+                                CompileDestMode dest_mode,
+                                const fs::path& out_obj_dir,
+                                bool quiet_stdout) {
+  BatchCompileResult out;
+  out.mode_name = (comp_opts.mode == BuildMode::Ninja)
+                      ? "ninja"
+                      : ((comp_opts.mode == BuildMode::CustomCmd) ? "build-cmd" : "local");
+
+  NinjaRuleCache cache;
+  if (Error init_err = cache.init(out_dir); !init_err.ok()) {
+    out.error_message = init_err.message;
+    return out;
+  }
+  out.abs_out_dir = cache.abs_out.string();
+
+  const std::string tmp_dir =
+      "/tmp/llvmvm-hotswap-" + std::to_string(static_cast<unsigned long>(getuid()));
+  std::error_code ec;
+  fs::create_directories(tmp_dir, ec);
+  const auto ts = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+
+  fs::path abs_out_obj_dir;
+  if (dest_mode == CompileDestMode::OutObjDir) {
+    abs_out_obj_dir = fs::absolute(out_obj_dir, ec).lexically_normal();
+    fs::create_directories(abs_out_obj_dir, ec);
+    if (ec) {
+      out.error_message = "failed to create --out-obj-dir '" + abs_out_obj_dir.string() +
+                          "': " + ec.message();
+      return out;
+    }
+  }
+
+  const size_t n = source_files.size();
+  out.specs.resize(n);
+  out.output_objs.resize(n);
+  std::vector<std::string> stage_objs(n);
+  const bool use_atomic_rename = (dest_mode != CompileDestMode::TempSnapshot);
+
+  for (size_t i = 0; i < n; ++i) {
+    std::string stem = fs::path(source_files[i]).stem().string();
+    std::string temp_snap = tmp_dir + "/" + stem + "-" + std::to_string(getpid()) + "-" +
+                            std::to_string(ts) + "-" + std::to_string(i) + ".o";
+    auto spec_res = findCompileCommand(cache, source_files[i], temp_snap);
+    if (!spec_res.ok()) {
+      out.error_message = spec_res.error().message;
+      return out;
+    }
+    out.specs[i] = std::move(spec_res.value());
+
+    if (dest_mode == CompileDestMode::TempSnapshot) {
+      out.output_objs[i] = temp_snap;
+      stage_objs[i] = temp_snap;
+    } else if (dest_mode == CompileDestMode::InPlace) {
+      if (out.specs[i].orig_out_obj.empty()) {
+        out.error_message = "could not determine object output path for '" + source_files[i] + "'";
+        return out;
+      }
+      fs::path target(out.specs[i].orig_out_obj);
+      if (target.is_relative()) target = cache.abs_out / target;
+      target = target.lexically_normal();
+      fs::create_directories(target.parent_path(), ec);
+      out.output_objs[i] = target.string();
+      // Place staging file in the exact same directory so rename() is atomic (no EXDEV).
+      stage_objs[i] = out.output_objs[i] + ".llvmvm-tmp." + std::to_string(getpid()) + "." +
+                      std::to_string(i);
+    } else {
+      fs::path rel_out(out.specs[i].orig_out_obj);
+      fs::path target;
+      if (isSafeRelativeSubpath(rel_out)) {
+        target = abs_out_obj_dir / rel_out;
+      } else {
+        target = abs_out_obj_dir /
+                 (n == 1 ? (stem + ".o") : (stem + "-" + std::to_string(i) + ".o"));
+      }
+      target = target.lexically_normal();
+      fs::create_directories(target.parent_path(), ec);
+      out.output_objs[i] = target.string();
+      stage_objs[i] = out.output_objs[i] + ".llvmvm-tmp." + std::to_string(getpid()) + "." +
+                      std::to_string(i);
+    }
+  }
+
+  auto cleanupStaged = [&]() {
+    if (!use_atomic_rename) return;
+    std::error_code e2;
+    for (const auto& s : stage_objs) {
+      if (!s.empty()) fs::remove(s, e2);
+    }
+  };
+
+  const auto t_compile_start = std::chrono::steady_clock::now();
+
+  if (comp_opts.mode == BuildMode::Local) {
+    const fs::path pch_dir = resolvePchCacheDir(comp_opts);
+    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t nthreads =
+        std::min<size_t>(n, comp_opts.jobs > 0 ? comp_opts.jobs : hw);
+
+    if (!quiet_stdout) {
+      std::cout << "Recompiling " << n << " file(s) locally (jobs=" << nthreads
+                << ", pch=" << (comp_opts.use_pch ? "on" : "off")
+                << ", split-lto=" << (comp_opts.strip_split_lto ? "off" : "keep") << ")...\n";
+    }
+
+    std::vector<SingleCompileResult> comp_results(n);
+    if (nthreads > 1) {
+      std::atomic<size_t> next_idx{0};
+      std::vector<std::thread> workers;
+      workers.reserve(nthreads);
+      for (size_t t = 0; t < nthreads; ++t) {
+        workers.emplace_back([&]() {
+          while (true) {
+            size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= n) break;
+            comp_results[idx] = compileOneLocal(
+                out.specs[idx], source_files[idx], stage_objs[idx], tmp_dir, pch_dir, comp_opts);
+          }
+        });
+      }
+      for (auto& w : workers) w.join();
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        comp_results[i] = compileOneLocal(
+            out.specs[i], source_files[i], stage_objs[i], tmp_dir, pch_dir, comp_opts);
+      }
+    }
+
+    out.compile_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t_compile_start)
+                         .count();
+
+    bool any_failed = false;
+    std::string first_err;
+    std::unordered_set<std::string> protected_pchs;
+    for (size_t i = 0; i < n; ++i) {
+      const auto& cr = comp_results[i];
+      if (!cr.pch_path_used.empty()) protected_pchs.insert(cr.pch_path_used);
+      if (!cr.ok) {
+        any_failed = true;
+        std::string msg = "Compilation of '" + source_files[i] + "' failed (exit " +
+                          std::to_string(cr.exit_code) + "):\n" + cr.output;
+        if (first_err.empty()) first_err = msg;
+        if (!quiet_stdout) std::cerr << msg << "\n";
+      } else if (!quiet_stdout) {
+        std::cout << "  [ok] " << source_files[i] << " (" << std::fixed << std::setprecision(1)
+                  << cr.compile_ms << " ms, " << (cr.bitcode_bytes / 1024) << " KB, pch="
+                  << cr.pch_status << ")\n";
+      }
+      json::Value fj = json::Value::object();
+      fj["source"] = source_files[i];
+      if (!out.specs[i].orig_out_obj.empty()) fj["target"] = out.specs[i].orig_out_obj;
+      fj["output_path"] = out.output_objs[i];
+      fj["bitcode_path"] = out.output_objs[i];
+      fj["ok"] = cr.ok;
+      fj["compile_ms"] = std::round(cr.compile_ms * 100.0) / 100.0;
+      fj["bitcode_bytes"] = cr.bitcode_bytes;
+      fj["pch"] = cr.pch_status;
+      out.files_json.asArrayMut().push_back(std::move(fj));
+    }
+
+    if (comp_opts.use_pch && !protected_pchs.empty()) {
+      evictPchCacheIfNeeded(pch_dir, protected_pchs);
+    }
+
+    if (any_failed) {
+      cleanupStaged();
+      out.error_message = std::move(first_err);
+      return out;
+    }
+
+    // Only publish staged objects after every file in the batch succeeds.
+    if (use_atomic_rename) {
+      for (size_t i = 0; i < n; ++i) {
+        std::error_code e2;
+        fs::rename(stage_objs[i], out.output_objs[i], e2);
+        if (e2) {
+          cleanupStaged();
+          out.error_message = "failed to publish object '" + out.output_objs[i] + "': " +
+                              e2.message();
+          return out;
+        }
+      }
+    }
+
+    out.compile_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t_compile_start)
+                         .count();
+    out.ok = true;
+    return out;
+  }
+
+  // External build mode: --ninja or --build-cmd (object targets only, never linking binary).
+  std::vector<std::string> quoted_targets;
+  quoted_targets.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    if (out.specs[i].orig_out_obj.empty()) {
+      out.error_message = "could not determine object output path for '" + source_files[i] + "'";
+      return out;
+    }
+    quoted_targets.push_back(shellQuote(out.specs[i].orig_out_obj));
+  }
+  const std::string targets_str = joinShellTokens(quoted_targets);
+  const std::string& out_dir_str = out.abs_out_dir;
+
+  std::string cmd;
+  std::string run_cwd = out_dir_str;
+  if (comp_opts.mode == BuildMode::Ninja) {
+    std::string tool = "ninja";
+    if (auto an = findExecutableOnPath("autoninja")) tool = *an;
+    else if (auto nj = findExecutableOnPath("ninja")) tool = *nj;
+    cmd = shellQuote(tool) + " -C " + shellQuote(out_dir_str);
+    if (comp_opts.jobs > 0) cmd += " -j " + std::to_string(comp_opts.jobs);
+    cmd += " " + targets_str;
+    run_cwd.clear();  // -C already targets out_dir
+  } else {
+    cmd = comp_opts.build_cmd;
+    cmd = replaceAll(cmd, "{out_dir}", shellQuote(out_dir_str));
+    if (cmd.find("{targets}") != std::string::npos) {
+      cmd = replaceAll(cmd, "{targets}", targets_str);
+    } else {
+      cmd += " " + targets_str;
+    }
+  }
+
+  if (!quiet_stdout) {
+    std::cout << "Building " << n << " object target(s) via " << out.mode_name << "...\n";
+  }
+  std::string build_out;
+  int rc = runShellCommandInDir(run_cwd, cmd, build_out);
+  out.compile_ms = std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t_compile_start)
+                       .count();
+  if (rc != 0) {
+    out.error_message = out.mode_name + " build failed (exit " + std::to_string(rc) + "):\n" +
+                        build_out;
+    return out;
+  }
+
+  for (size_t i = 0; i < n; ++i) {
+    fs::path built_obj = cache.abs_out / out.specs[i].orig_out_obj;
+    std::error_code e2;
+    if (dest_mode == CompileDestMode::InPlace) {
+      if (!fs::exists(built_obj, e2)) {
+        out.error_message = "expected built object not found: '" + built_obj.string() + "'";
+        return out;
+      }
+    } else if (dest_mode == CompileDestMode::OutObjDir) {
+      fs::copy_file(built_obj, stage_objs[i], fs::copy_options::overwrite_existing, e2);
+      if (e2) {
+        cleanupStaged();
+        out.error_message = "failed to copy built object '" + built_obj.string() + "': " +
+                            e2.message();
+        return out;
+      }
+      fs::rename(stage_objs[i], out.output_objs[i], e2);
+      if (e2) {
+        cleanupStaged();
+        out.error_message = "failed to publish object '" + out.output_objs[i] + "': " +
+                            e2.message();
+        return out;
+      }
+    } else {
+      // Snapshot into temp dir so subsequent rebuilds cannot clobber live files during swap.
+      fs::copy_file(built_obj, out.output_objs[i], fs::copy_options::overwrite_existing, e2);
+      if (e2) {
+        out.error_message = "failed to snapshot built object '" + built_obj.string() + "': " +
+                            e2.message();
+        return out;
+      }
+    }
+    uint64_t sz = fs::file_size(out.output_objs[i], e2);
+    json::Value fj = json::Value::object();
+    fj["source"] = source_files[i];
+    fj["target"] = out.specs[i].orig_out_obj;
+    fj["output_path"] = out.output_objs[i];
+    fj["bitcode_path"] = out.output_objs[i];
+    fj["ok"] = true;
+    fj["bitcode_bytes"] = sz;
+    out.files_json.asArrayMut().push_back(std::move(fj));
+  }
+
+  out.compile_ms = std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t_compile_start)
+                       .count();
+  out.ok = true;
+  return out;
+}
+
+int cmdCompile(const std::vector<std::string>& args) {
+  FastCompileOptions comp_opts;
+  std::string out_dir_opt;
+  std::string out_obj_dir;
+  bool in_place = true;
+  bool explicit_in_place = false;
+  bool explicit_out_obj_dir = false;
+  bool user_set_split_lto = false;
+  bool json_output = false;
+  std::vector<std::string> source_files;
+
+  for (size_t i = 0; i < args.size(); ++i) {
+    const std::string& a = args[i];
+    if (a == "--out-dir" && i + 1 < args.size()) {
+      out_dir_opt = args[++i];
+    } else if (a.starts_with("--out-dir=")) {
+      out_dir_opt = a.substr(10);
+    } else if (a == "--in-place") {
+      in_place = true;
+      explicit_in_place = true;
+    } else if (a == "--out-obj-dir" && i + 1 < args.size()) {
+      out_obj_dir = args[++i];
+      in_place = false;
+      explicit_out_obj_dir = true;
+    } else if (a.starts_with("--out-obj-dir=")) {
+      out_obj_dir = a.substr(14);
+      in_place = false;
+      explicit_out_obj_dir = true;
+    } else if (a == "--json") {
+      json_output = true;
+    } else if (a == "-h" || a == "--help") {
+      printUsage();
+      return 0;
+    } else {
+      int rc = parseCommonCompileFlag(args, i, comp_opts, &user_set_split_lto);
+      if (rc < 0) return 1;
+      if (rc > 0) continue;
+      if (!a.starts_with("-")) source_files.push_back(a);
+    }
+  }
+
+  auto emitJsonError = [&](const std::string& msg, double compile_ms = 0.0) {
+    if (json_output) {
+      json::Value obj = json::Value::object();
+      obj["ok"] = false;
+      obj["in_place"] = in_place;
+      obj["compile_ms"] = std::round(compile_ms * 100.0) / 100.0;
+      obj["error"] = msg;
+      std::cout << json::dump(obj, 2) << "\n";
+    } else {
+      std::cerr << "Error: " << msg << "\n";
+    }
+  };
+
+  if (explicit_in_place && explicit_out_obj_dir) {
+    emitJsonError("--in-place and --out-obj-dir are mutually exclusive.");
+    return 1;
+  }
+  if (source_files.empty()) {
+    emitJsonError("compile requires at least one source file path.");
+    return 1;
+  }
+
+  // When replacing an object in place for next-boot execution, preserve -fsplit-lto-unit by
+  // default so manifests referencing both foo.o#0 and foo.o#1 keep both sub-modules intact.
+  if (in_place && !user_set_split_lto) {
+    comp_opts.strip_split_lto = false;
+  }
+
+  const fs::path out_dir = out_dir_opt.empty() ? fs::path("out/LlvmVm") : fs::path(out_dir_opt);
+  const CompileDestMode dest_mode =
+      in_place ? CompileDestMode::InPlace : CompileDestMode::OutObjDir;
+
+  auto res = compileBatch(out_dir, source_files, comp_opts, dest_mode, out_obj_dir, json_output);
+  if (!res.ok) {
+    if (json_output) emitJsonError(res.error_message, res.compile_ms);
+    else if (comp_opts.mode != BuildMode::Local) std::cerr << res.error_message << "\n";
+    else if (!res.error_message.starts_with("Compilation of '")) {
+      std::cerr << "Error: " << res.error_message << "\n";
+    }
+    return 1;
+  }
+
+  if (json_output) {
+    json::Value obj = json::Value::object();
+    obj["ok"] = true;
+    obj["mode"] = res.mode_name;
+    obj["in_place"] = in_place;
+    obj["out_dir"] = res.abs_out_dir;
+    obj["compile_ms"] = std::round(res.compile_ms * 100.0) / 100.0;
+    obj["files"] = std::move(res.files_json);
+    std::cout << json::dump(obj, 2) << "\n";
+  } else {
+    std::cout << "Compiled " << source_files.size() << " file(s) in " << std::fixed
+              << std::setprecision(1) << res.compile_ms << " ms ("
+              << (in_place ? "updated in place" : ("written to " + out_obj_dir)) << ").\n";
+  }
+  return 0;
+}
+
 int executeCompileAndSwap(const TargetFilter& filter,
                           const std::string& out_dir_opt,
                           const std::vector<std::string>& source_files,
@@ -2112,7 +2628,7 @@ int executeCompileAndSwap(const TargetFilter& filter,
     if (filter.json_output) {
       json::Value obj = json::Value::object();
       obj["ok"] = false;
-      obj["compile_ms"] = compile_ms;
+      obj["compile_ms"] = std::round(compile_ms * 100.0) / 100.0;
       obj["error"] = msg;
       std::cout << json::dump(obj, 2) << "\n";
     } else {
@@ -2153,214 +2669,35 @@ int executeCompileAndSwap(const TargetFilter& filter,
     if (out_dir.empty()) out_dir = "out/LlvmVm";
   }
 
-  NinjaRuleCache cache;
-  if (Error init_err = cache.init(out_dir); !init_err.ok()) {
-    emitJsonError(init_err.message);
+  auto batch = compileBatch(out_dir, source_files, comp_opts, CompileDestMode::TempSnapshot, {},
+                            filter.json_output);
+  if (!batch.ok) {
+    if (filter.json_output) emitJsonError(batch.error_message, batch.compile_ms);
+    else if (comp_opts.mode != BuildMode::Local) std::cerr << batch.error_message << "\n";
+    else if (!batch.error_message.starts_with("Compilation of '")) {
+      std::cerr << "Error: " << batch.error_message << "\n";
+    }
     return 1;
   }
 
-  // Write recompiled bitcode .o snapshots to a private temp directory so live mmap'd .o
-  // files inside out_dir are never overwritten in place.
-  const std::string tmp_dir =
-      "/tmp/llvmvm-hotswap-" + std::to_string(static_cast<unsigned long>(getuid()));
-  std::error_code ec;
-  fs::create_directories(tmp_dir, ec);
-  const auto ts = std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::steady_clock::now().time_since_epoch())
-                      .count();
-
   const size_t n = source_files.size();
-  std::vector<NinjaCompileSpec> specs(n);
-  std::vector<std::string> temp_objs(n);
-  for (size_t i = 0; i < n; ++i) {
-    std::string stem = fs::path(source_files[i]).stem().string();
-    temp_objs[i] = tmp_dir + "/" + stem + "-" + std::to_string(getpid()) + "-" +
-                   std::to_string(ts) + "-" + std::to_string(i) + ".o";
-    auto spec_res = findCompileCommand(cache, source_files[i], temp_objs[i]);
-    if (!spec_res.ok()) {
-      emitJsonError(spec_res.error().message);
-      return 1;
-    }
-    specs[i] = std::move(spec_res.value());
+  if (!filter.json_output) {
+    std::cout << "Compiled " << n << " file(s) in " << std::fixed << std::setprecision(1)
+              << batch.compile_ms << " ms. Broadcasting atomic swap to " << targets.size()
+              << " process(es)...\n";
   }
-
-  const char* mode_name = (comp_opts.mode == BuildMode::Ninja)
-                              ? "ninja"
-                              : ((comp_opts.mode == BuildMode::CustomCmd) ? "build-cmd" : "local");
-  const auto t_compile_start = std::chrono::steady_clock::now();
-  json::Value files_json = json::Value::array();
-
-  if (comp_opts.mode == BuildMode::Local) {
-    const fs::path pch_dir = resolvePchCacheDir(comp_opts);
-    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
-    const size_t nthreads =
-        std::min<size_t>(n, comp_opts.jobs > 0 ? comp_opts.jobs : hw);
-
-    if (!filter.json_output) {
-      std::cout << "Recompiling " << n << " file(s) locally (jobs=" << nthreads
-                << ", pch=" << (comp_opts.use_pch ? "on" : "off") << ")...\n";
-    }
-
-    std::vector<SingleCompileResult> comp_results(n);
-    if (nthreads > 1) {
-      std::atomic<size_t> next_idx{0};
-      std::vector<std::thread> workers;
-      workers.reserve(nthreads);
-      for (size_t t = 0; t < nthreads; ++t) {
-        workers.emplace_back([&]() {
-          while (true) {
-            size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= n) break;
-            comp_results[idx] = compileOneLocal(
-                specs[idx], source_files[idx], temp_objs[idx], tmp_dir, pch_dir, comp_opts);
-          }
-        });
-      }
-      for (auto& w : workers) w.join();
-    } else {
-      for (size_t i = 0; i < n; ++i) {
-        comp_results[i] = compileOneLocal(
-            specs[i], source_files[i], temp_objs[i], tmp_dir, pch_dir, comp_opts);
-      }
-    }
-
-    const double total_compile_ms = std::chrono::duration<double, std::milli>(
-                                        std::chrono::steady_clock::now() - t_compile_start)
-                                        .count();
-
-    bool any_failed = false;
-    std::string first_err;
-    std::unordered_set<std::string> protected_pchs;
-    for (size_t i = 0; i < n; ++i) {
-      const auto& cr = comp_results[i];
-      if (!cr.pch_path_used.empty()) protected_pchs.insert(cr.pch_path_used);
-      if (!cr.ok) {
-        any_failed = true;
-        std::string msg = "Compilation of '" + source_files[i] + "' failed (exit " +
-                          std::to_string(cr.exit_code) + "):\n" + cr.output;
-        if (first_err.empty()) first_err = msg;
-        if (!filter.json_output) std::cerr << msg << "\n";
-      } else if (!filter.json_output) {
-        std::cout << "  [ok] " << source_files[i] << " (" << std::fixed << std::setprecision(1)
-                  << cr.compile_ms << " ms, " << (cr.bitcode_bytes / 1024) << " KB, pch="
-                  << cr.pch_status << ")\n";
-      }
-      json::Value fj = json::Value::object();
-      fj["source"] = source_files[i];
-      fj["ok"] = cr.ok;
-      fj["compile_ms"] = std::round(cr.compile_ms * 100.0) / 100.0;
-      fj["bitcode_bytes"] = cr.bitcode_bytes;
-      fj["pch"] = cr.pch_status;
-      fj["bitcode_path"] = cr.bitcode_path;
-      files_json.asArrayMut().push_back(std::move(fj));
-    }
-
-    if (comp_opts.use_pch && !protected_pchs.empty()) {
-      evictPchCacheIfNeeded(pch_dir, protected_pchs);
-    }
-
-    if (any_failed) {
-      if (filter.json_output) emitJsonError(first_err, total_compile_ms);
-      return 1;
-    }
-    if (!filter.json_output) {
-      std::cout << "Compiled " << n << " file(s) in " << std::fixed << std::setprecision(1)
-                << total_compile_ms << " ms. Broadcasting atomic swap to " << targets.size()
-                << " process(es)...\n";
-    }
-  } else {
-    // External build mode: --ninja or --build-cmd (object targets only, never linking binary).
-    std::vector<std::string> quoted_targets;
-    quoted_targets.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-      if (specs[i].orig_out_obj.empty()) {
-        emitJsonError("could not determine object output path for '" + source_files[i] + "'");
-        return 1;
-      }
-      quoted_targets.push_back(shellQuote(specs[i].orig_out_obj));
-    }
-    const std::string targets_str = joinShellTokens(quoted_targets);
-    const std::string out_dir_str = cache.abs_out.string();
-
-    std::string cmd;
-    std::string run_cwd = out_dir_str;
-    if (comp_opts.mode == BuildMode::Ninja) {
-      std::string tool = "ninja";
-      if (auto an = findExecutableOnPath("autoninja")) tool = *an;
-      else if (auto nj = findExecutableOnPath("ninja")) tool = *nj;
-      cmd = shellQuote(tool) + " -C " + shellQuote(out_dir_str);
-      if (comp_opts.jobs > 0) cmd += " -j " + std::to_string(comp_opts.jobs);
-      cmd += " " + targets_str;
-      run_cwd.clear();  // -C already targets out_dir
-    } else {
-      cmd = comp_opts.build_cmd;
-      cmd = replaceAll(cmd, "{out_dir}", shellQuote(out_dir_str));
-      if (cmd.find("{targets}") != std::string::npos) {
-        cmd = replaceAll(cmd, "{targets}", targets_str);
-      } else {
-        cmd += " " + targets_str;
-      }
-    }
-
-    if (!filter.json_output) {
-      std::cout << "Building " << n << " object target(s) via " << mode_name << "...\n";
-    }
-    std::string build_out;
-    int rc = runShellCommandInDir(run_cwd, cmd, build_out);
-    const double total_compile_ms = std::chrono::duration<double, std::milli>(
-                                        std::chrono::steady_clock::now() - t_compile_start)
-                                        .count();
-    if (rc != 0) {
-      std::string msg = std::string(mode_name) + " build failed (exit " + std::to_string(rc) +
-                        "):\n" + build_out;
-      if (filter.json_output) emitJsonError(msg, total_compile_ms);
-      else std::cerr << msg << "\n";
-      return 1;
-    }
-
-    // Snapshot updated objects into temp_objs so subsequent rebuilds cannot clobber live files.
-    for (size_t i = 0; i < n; ++i) {
-      fs::path built_obj = cache.abs_out / specs[i].orig_out_obj;
-      std::error_code e2;
-      fs::copy_file(built_obj, temp_objs[i], fs::copy_options::overwrite_existing, e2);
-      if (e2) {
-        emitJsonError("failed to snapshot built object '" + built_obj.string() + "': " +
-                          e2.message(),
-                      total_compile_ms);
-        return 1;
-      }
-      uint64_t sz = fs::file_size(temp_objs[i], e2);
-      json::Value fj = json::Value::object();
-      fj["source"] = source_files[i];
-      fj["target"] = specs[i].orig_out_obj;
-      fj["ok"] = true;
-      fj["bitcode_bytes"] = sz;
-      fj["bitcode_path"] = temp_objs[i];
-      files_json.asArrayMut().push_back(std::move(fj));
-    }
-
-    if (!filter.json_output) {
-      std::cout << "Built " << n << " target(s) in " << std::fixed << std::setprecision(1)
-                << total_compile_ms << " ms. Broadcasting atomic swap to " << targets.size()
-                << " process(es)...\n";
-    }
-  }
-
-  const double compile_ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - t_compile_start)
-                                .count();
 
   std::vector<SwapModuleInput> inputs;
   inputs.reserve(n);
   for (size_t i = 0; i < n; ++i) {
     SwapModuleInput in;
-    in.bitcode_path = temp_objs[i];
+    in.bitcode_path = batch.output_objs[i];
     in.sub_module_index = sub_mod;
     in.pin_sub_module = pin_sub_mod;
     if (!module_id_overrides.empty()) {
       in.module_id = module_id_overrides[i];
-    } else if (!specs[i].orig_out_obj.empty()) {
-      in.module_id = specs[i].orig_out_obj + "#" + std::to_string(sub_mod);
+    } else if (!batch.specs[i].orig_out_obj.empty()) {
+      in.module_id = batch.specs[i].orig_out_obj + "#" + std::to_string(sub_mod);
     }
     inputs.push_back(std::move(in));
   }
@@ -2371,9 +2708,9 @@ int executeCompileAndSwap(const TargetFilter& filter,
   if (filter.json_output) {
     json::Value out = json::Value::object();
     out["ok"] = swap_ok;
-    out["mode"] = mode_name;
-    out["compile_ms"] = std::round(compile_ms * 100.0) / 100.0;
-    out["files"] = std::move(files_json);
+    out["mode"] = batch.mode_name;
+    out["compile_ms"] = std::round(batch.compile_ms * 100.0) / 100.0;
+    out["files"] = std::move(batch.files_json);
     out["results"] = std::move(results_arr);
     std::cout << json::dump(out, 2) << "\n";
   }
@@ -2398,6 +2735,7 @@ int cmdCompileAndSwap(const std::vector<std::string>& args) {
     else if (a == "--session" && i + 1 < args.size()) filter.session = args[++i];
     else if (a == "--control-dir" && i + 1 < args.size()) filter.control_dir = args[++i];
     else if (a == "--out-dir" && i + 1 < args.size()) out_dir = args[++i];
+    else if (a.starts_with("--out-dir=")) out_dir = a.substr(10);
     else if (a == "--module" && i + 1 < args.size()) module_ids.push_back(args[++i]);
     else if (a == "--sub-module" && i + 1 < args.size()) {
       sub_mod = static_cast<uint32_t>(std::stoul(args[++i]));
@@ -2413,53 +2751,16 @@ int cmdCompileAndSwap(const std::vector<std::string>& args) {
       rpc_opts.allow_state_reset = true;
     } else if (a == "--force-breaking") {
       rpc_opts.force_breaking = true;
-    } else if (a == "--local") {
-      comp_opts.mode = BuildMode::Local;
-    } else if (a == "--ninja") {
-      comp_opts.mode = BuildMode::Ninja;
-    } else if (a == "--build-cmd" && i + 1 < args.size()) {
-      comp_opts.mode = BuildMode::CustomCmd;
-      comp_opts.build_cmd = args[++i];
-    } else if (parseKeyValIntFlag(args, i, "--jobs", tmp_int) ||
-               parseKeyValIntFlag(args, i, "-j", tmp_int)) {
-      if (tmp_int > 0) comp_opts.jobs = static_cast<size_t>(tmp_int);
-    } else if (a.size() > 2 && a.starts_with("-j") && parseIntOpt(a.substr(2), tmp_int)) {
-      if (tmp_int > 0) comp_opts.jobs = static_cast<size_t>(tmp_int);
-    } else if (parseKeyValIntFlag(args, i, "--opt", tmp_int)) {
-      if (tmp_int < 0 || tmp_int > 3) {
-        std::cerr << "Error: --opt must be 0, 1, 2, or 3.\n";
-        return 1;
-      }
-      comp_opts.opt_level = tmp_int;
-    } else if (a == "--no-debug") {
-      comp_opts.strip_debug = true;
-    } else if (a == "--keep-debug") {
-      comp_opts.strip_debug = false;
-    } else if (a == "--keep-plugins") {
-      comp_opts.strip_plugins = false;
-    } else if (a == "--no-split-lto") {
-      comp_opts.strip_split_lto = true;
-    } else if (a == "--keep-split-lto") {
-      comp_opts.strip_split_lto = false;
-    } else if (a == "--keep-sanitizers") {
-      comp_opts.strip_sanitizers = false;
-    } else if (a == "--keep-warnings") {
-      comp_opts.suppress_warnings = false;
-    } else if (a == "--pch") {
-      comp_opts.use_pch = true;
-    } else if (a == "--no-pch") {
-      comp_opts.use_pch = false;
-    } else if (a == "--pch-dir" && i + 1 < args.size()) {
-      comp_opts.pch_dir = args[++i];
-    } else if (a == "--extra-flag" && i + 1 < args.size()) {
-      comp_opts.extra_flags.push_back(args[++i]);
     } else if (a == "--json") {
       filter.json_output = true;
     } else if (a == "-h" || a == "--help") {
       printUsage();
       return 0;
-    } else if (!a.starts_with("-")) {
-      source_files.push_back(a);
+    } else {
+      int rc = parseCommonCompileFlag(args, i, comp_opts);
+      if (rc < 0) return 1;
+      if (rc > 0) continue;
+      if (!a.starts_with("-")) source_files.push_back(a);
     }
   }
 
@@ -2818,6 +3119,7 @@ int main(int argc, char** argv) {
   if (cmd == "ps") return cmdPs(args);
   if (cmd == "inspect") return cmdInspect(args);
   if (cmd == "swap") return cmdSwap(args);
+  if (cmd == "compile") return cmdCompile(args);
   if (cmd == "compile-and-swap") return cmdCompileAndSwap(args);
   if (cmd == "rollback") return cmdRollback(args);
   if (cmd == "tier") return cmdTier(args);

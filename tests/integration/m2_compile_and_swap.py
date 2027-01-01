@@ -40,6 +40,208 @@ def find_ninja_dir() -> str | None:
     return str(Path(found).parent) if found else None
 
 
+def count_bitcode_modules(obj_path: Path) -> int:
+    """Counts top-level MODULE_BLOCK records in an LLVM bitcode file (2 for split-LTO)."""
+    if not Path(tc.LLVM_BCANALYZER).is_file():
+        return -1
+    out = tc.run_cmd([tc.LLVM_BCANALYZER, "--dump", str(obj_path)]).stdout
+    return out.count("<MODULE_BLOCK ")
+
+
+def test_standalone_compile(bins: tc.BuildBins, ninja_dir: str | None) -> None:
+    """Tests `llvmvm-ctl compile` (default --in-place preserving split-LTO #0/#1, PCH hit, --out-obj-dir, atomic failure)."""
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m2_ctl_compile_"))
+    try:
+        src_dir = tmp / "src"
+        out_dir = tmp / "out"
+        pch_dir = tmp / "pch"
+        stage_dir = tmp / "staged"
+        cache_dir = tmp / "objcache"
+        src_dir.mkdir()
+        (out_dir / "obj").mkdir(parents=True)
+
+        defs_h = src_dir / "poly.h"
+        tc.write_text(
+            defs_h,
+            r"""#pragma once
+struct Poly {
+  virtual ~Poly() = default;
+  virtual const char* tag() const;
+  virtual int value() const;
+};
+Poly* make_poly();
+""",
+        )
+
+        poly_cc = src_dir / "poly.cc"
+        def write_poly(tag: str, val: int) -> None:
+            tc.write_text(
+                poly_cc,
+                f"""// Preamble for PCH
+#include <cstdint>
+#include "poly.h"
+const char* Poly::tag() const {{ return "{tag}"; }}
+int Poly::value() const {{ return {val}; }}
+Poly* make_poly() {{ return new Poly(); }}
+""",
+            )
+
+        write_poly("POLY_V1", 10)
+        main_cc = src_dir / "main.cc"
+        tc.write_text(
+            main_cc,
+            r"""#include "poly.h"
+#include <cstdio>
+#include <memory>
+int main() {
+  std::unique_ptr<Poly> p(make_poly());
+  std::printf("%s:%d\n", p->tag(), p->value());
+  return 0;
+}
+""",
+        )
+
+        gcc_flag = f"--gcc-install-dir={tc.GCC_INSTALL_DIR}" if tc.GCC_INSTALL_DIR else ""
+        cflags = (
+            f"{gcc_flag} -std=c++23 -fPIC -O2 -flto=thin -fsplit-lto-unit "
+            f"-fwhole-program-vtables -fvisibility=hidden -g1 "
+            f"-fno-exceptions -fno-rtti -I../src"
+        )
+        tc.write_text(
+            out_dir / "build.ninja",
+            f"""rule cxx
+  command = {tc.CLANGXX} -MMD -MF $out.d {cflags} -c $in -o $out
+  depfile = $out.d
+  deps = gcc
+
+build obj/main.o: cxx ../src/main.cc
+build obj/poly.o: cxx ../src/poly.cc
+""",
+        )
+
+        env = {}
+        if ninja_dir:
+            env["PATH"] = ninja_dir + os.pathsep + os.environ.get("PATH", "")
+
+        # 1. Cold `llvmvm-ctl compile` (default --in-place, no live process needed!)
+        r_cold = tc.run_cmd(
+            [
+                str(bins.llvmvm_ctl), "compile",
+                "--out-dir", str(out_dir), "--pch-dir", str(pch_dir), "--json",
+                str(main_cc), str(poly_cc),
+            ],
+            env=env,
+        )
+        j_cold = json.loads(r_cold.stdout)
+        assert j_cold.get("ok") is True and j_cold.get("in_place") is True, j_cold
+        poly_o = out_dir / "obj/poly.o"
+        main_o = out_dir / "obj/main.o"
+        assert poly_o.is_file() and main_o.is_file()
+        n_mods_v1 = count_bitcode_modules(poly_o)
+        if n_mods_v1 != -1:
+            assert n_mods_v1 == 2, f"Expected split-LTO 2 sub-modules on --in-place, got {n_mods_v1}"
+
+        # 2. Index with llvmvm-index & run one-shot llvmvm (populates ObjectCache)
+        manifest = out_dir / "poly.llvmvm.manifest"
+        tc.run_cmd(
+            [
+                str(bins.llvmvm_index), "-o", str(manifest),
+                "--base-dir", str(out_dir), "obj/main.o", "obj/poly.o", "-lstdc++",
+            ],
+            cwd=out_dir,
+        )
+        # Ensure initial .o timestamps are strictly older than manifest, and manifest is older than now
+        now_ns = time.time_ns()
+        os.utime(poly_o, ns=(now_ns - 4_000_000_000, now_ns - 4_000_000_000))
+        os.utime(main_o, ns=(now_ns - 4_000_000_000, now_ns - 4_000_000_000))
+        os.utime(manifest, ns=(now_ns - 2_000_000_000, now_ns - 2_000_000_000))
+
+        _, _, run_env = tc.make_session_env(tmp, session_id="compile-v1")
+        out1 = tc.run_cmd(
+            [str(bins.llvmvm), "run", "--tier=1", f"--cache-dir={cache_dir}", str(manifest)],
+            env=run_env,
+        ).stdout.strip()
+        assert out1 == "POLY_V1:10", f"Expected POLY_V1:10, got {out1!r}"
+
+        # 3. Edit poly.cc -> `llvmvm-ctl compile` (warm PCH hit, atomic inode replace, still 2 sub-modules!)
+        ino_before = poly_o.stat().st_ino
+        write_poly("POLY_V2", 42)
+        r_warm = tc.run_cmd(
+            [
+                str(bins.llvmvm_ctl), "compile",
+                "--out-dir", str(out_dir), "--pch-dir", str(pch_dir), "--json",
+                str(poly_cc),
+            ],
+            env=env,
+        )
+        j_warm = json.loads(r_warm.stdout)
+        assert j_warm.get("ok") is True and j_warm["files"][0].get("pch") == "hit", j_warm
+        assert poly_o.stat().st_ino != ino_before, "Expected atomic rename to replace inode"
+        n_mods_v2 = count_bitcode_modules(poly_o)
+        if n_mods_v2 != -1:
+            assert n_mods_v2 == 2, f"Expected split-LTO preserved (2 sub-modules) after warm --in-place, got {n_mods_v2}"
+
+        # Re-run one-shot llvmvm WITHOUT re-indexing! Stale ObjectCache must pick up POLY_V2:42!
+        _, _, run_env2 = tc.make_session_env(tmp, session_id="compile-v2")
+        out2 = tc.run_cmd(
+            [str(bins.llvmvm), "run", "--tier=1", f"--cache-dir={cache_dir}", str(manifest)],
+            env=run_env2,
+        ).stdout.strip()
+        assert out2 == "POLY_V2:42", f"Expected POLY_V2:42 after --in-place without re-index, got {out2!r}"
+
+        # 4. --out-obj-dir leaves obj/poly.o untouched and strips split-LTO by default (1 sub-module)
+        st_before = poly_o.stat()
+        r_stage = tc.run_cmd(
+            [
+                str(bins.llvmvm_ctl), "compile",
+                "--out-dir", str(out_dir), "--out-obj-dir", str(stage_dir),
+                "--pch-dir", str(pch_dir), "--json",
+                str(poly_cc),
+            ],
+            env=env,
+        )
+        j_stage = json.loads(r_stage.stdout)
+        assert j_stage.get("ok") is True and j_stage.get("in_place") is False, j_stage
+        assert poly_o.stat().st_ino == st_before.st_ino and poly_o.stat().st_mtime_ns == st_before.st_mtime_ns
+        staged_o = Path(j_stage["files"][0]["output_path"])
+        assert staged_o.is_file()
+        n_mods_stage = count_bitcode_modules(staged_o)
+        if n_mods_stage != -1:
+            assert n_mods_stage == 1, f"Expected 1 sub-module for --out-obj-dir default, got {n_mods_stage}"
+
+        # 5. Failed 2-file batch leaves existing .o untouched and emits 0 stray *.llvmvm-tmp.* files
+        main_ino_before = main_o.stat().st_ino
+        tc.write_text(poly_cc, '#include "poly.h"\nint broken = ;\n')
+        r_fail = tc.run_cmd(
+            [
+                str(bins.llvmvm_ctl), "compile",
+                "--out-dir", str(out_dir), "--no-pch",
+                str(main_cc), str(poly_cc),
+            ],
+            env=env,
+            check=False,
+        )
+        assert r_fail.returncode != 0, "Expected syntax error batch to fail"
+        assert main_o.stat().st_ino == main_ino_before, "Failed batch partially overwrote main.o!"
+        strays = list((out_dir / "obj").glob("*.llvmvm-tmp.*"))
+        assert not strays, f"Leftover temp files after failed batch: {strays}"
+
+        # 6. Mutual exclusion: --in-place and --out-obj-dir rejected
+        r_mutex = tc.run_cmd(
+            [
+                str(bins.llvmvm_ctl), "compile",
+                "--out-dir", str(out_dir), "--in-place", "--out-obj-dir", str(stage_dir),
+                str(main_cc),
+            ],
+            env=env,
+            check=False,
+        )
+        assert r_mutex.returncode != 0, "Expected --in-place + --out-obj-dir to be rejected"
+        print("PASS: standalone `llvmvm-ctl compile` (split-LTO --in-place, warm PCH, --out-obj-dir, atomic failure, mutex OK)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     bins = tc.locate_build_bins(tc.parse_build_dir_arg(sys.argv[1:]))
     tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m2_compile_and_swap_"))
@@ -291,7 +493,8 @@ exec "{Path(ninja_dir) / 'ninja'}" -C "$out" "$@"
         proc.send_signal(signal.SIGTERM)
         out, err = proc.communicate(timeout=10)
         assert proc.returncode == 0, f"Process exited rc={proc.returncode}\nstderr={err}"
-        print("PASS: m2_compile_and_swap (parallel 3-file, PCH cold/warm/header-invalidation, --opt=0 --no-pch, --build-cmd, --ninja OK)")
+        test_standalone_compile(bins, ninja_dir)
+        print("PASS: m2_compile_and_swap (parallel 3-file, PCH cold/warm/header-invalidation, --opt=0 --no-pch, --build-cmd, --ninja, standalone compile OK)")
         return 0
     finally:
         if proc is not None and proc.poll() is None:
