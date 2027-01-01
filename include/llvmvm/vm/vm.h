@@ -48,6 +48,12 @@ class LLVMVM : public hotswap::ISwapBackend {
   // Cleanly runs guest __cxa_atexit handlers, stops control server, and releases resources.
   void shutdown();
 
+  // Pre-main() test zygote warmset support:
+  Result<jit::WarmsetPreloadStats> preloadWarmsetFile(const std::string& path);
+  Error saveWarmsetFile(const std::string& path, size_t min_bitcode_modules = 1000) const;
+  bool isWarmsetStale() const;
+  void resetForForkedChild(std::vector<std::string> guest_argv, ProcessRole role);
+
   // ISwapBackend implementation (invoked by HotswapManager / ControlServer):
   Result<hotswap::ModuleMetadataExtract> inspectCandidateBitcode(
       const hotswap::SwapModuleInput& input) override;
@@ -97,6 +103,10 @@ class LLVMVM : public hotswap::ISwapBackend {
   VMConfig cfg_;
   bool initialized_ = false;
   std::string temp_manifest_path_;  // Auto-generated manifest when invoked on raw .bc/.ll files
+  bool manifest_stat_valid_ = false;
+  int64_t manifest_mtime_sec_ = 0;
+  int64_t manifest_mtime_nsec_ = 0;
+  int64_t manifest_file_size_ = 0;
 
   std::optional<std::regex> interpret_filter_re_;
 

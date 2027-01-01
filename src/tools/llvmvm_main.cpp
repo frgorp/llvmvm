@@ -1,14 +1,19 @@
-// `llvmvm` CLI & auto-discovering `chrome-vm` launcher.
+// `llvmvm` CLI, pre-main() test zygote server, & auto-discovering launcher.
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <iostream>
 #include <limits.h>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
+#include "llvmvm/vm/test_zygote.h"
 #include "llvmvm/vm/vm.h"
 
 namespace {
@@ -30,10 +35,16 @@ void printUsage(const char* prog) {
   std::cerr
       << "Usage:\n"
       << "  " << prog << " run [options] <manifest.llvmvm.manifest | inputs...> [-- guest_args...]\n"
+      << "  " << prog << " zygote --manifest <m> --socket <sock> [--warmset <ws>]\n"
+      << "             [--virtual-exe <p>] [--parent-pid <pid>] [--idle-timeout <sec>]\n"
+      << "             [--exit-on-stale] [vm_options...]\n"
       << "  " << prog << " version | --help\n"
       << "\nAuto-discovering Launcher Mode:\n"
       << "  If <self_exe>.llvmvm.manifest exists next to this binary (e.g. out/LlvmVm/chrome-vm),\n"
       << "  all arguments are passed directly to the guest and role/session are auto-detected.\n"
+      << "  Set LLVMVM_TEST_ZYGOTE=0 to disable automatic test zygote spawning/connection,\n"
+      << "  LLVMVM_WARMSET_PATH=<path> to override <manifest>.warmset, or\n"
+      << "  LLVMVM_RECORD_WARMSET=<path> to record a warmset on exit.\n"
       << "\nOptions:\n"
       << "  --manifest <path>           Load pre-built binary *.llvmvm.manifest\n"
       << "  --tier=<0|1|auto>           Execution tier (default: 1)\n"
@@ -117,6 +128,136 @@ void applyEnvOverrides(llvmvm::VMConfig& cfg) {
   }
 }
 
+void terminateAndReapZygote(pid_t& zygote_pid, const std::string& sock_path) {
+  if (zygote_pid > 0) {
+    (void)kill(zygote_pid, SIGTERM);
+    bool exited = false;
+    for (int i = 0; i < 50; ++i) {
+      int st = 0;
+      pid_t r = waitpid(zygote_pid, &st, WNOHANG);
+      if (r == zygote_pid || (r < 0 && errno == ECHILD)) {
+        exited = true;
+        break;
+      }
+      usleep(20000);
+    }
+    if (!exited) {
+      (void)kill(zygote_pid, SIGKILL);
+      int st = 0;
+      while (waitpid(zygote_pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+    zygote_pid = -1;
+  }
+  if (!sock_path.empty()) {
+    unlink(sock_path.c_str());
+  }
+}
+
+int runZygoteSubcommand(int argc, char** argv, llvmvm::VMConfig base_cfg) {
+  llvmvm::TestZygoteServerOptions opts;
+  opts.vm_cfg = std::move(base_cfg);
+  opts.vm_cfg.enable_control_server = false;
+  opts.vm_cfg.role = llvmvm::ProcessRole::Standalone;
+
+  for (int i = 2; i < argc; ++i) {
+    std::string_view arg(argv[i]);
+    auto requireVal = [&](std::string_view flag, std::string_view& out_val) -> bool {
+      if (i + 1 >= argc) {
+        std::cerr << "[llvmvm:zygote] error: missing value for " << flag << "\n";
+        return false;
+      }
+      out_val = argv[++i];
+      return true;
+    };
+
+    if (arg == "-h" || arg == "--help") {
+      printUsage(argv[0]);
+      return 0;
+    } else if (arg == "--manifest") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.vm_cfg.manifest_path = std::string(v);
+    } else if (arg.starts_with("--manifest=")) {
+      opts.vm_cfg.manifest_path = std::string(arg.substr(11));
+    } else if (arg == "--socket") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.socket_path = std::string(v);
+    } else if (arg.starts_with("--socket=")) {
+      opts.socket_path = std::string(arg.substr(9));
+    } else if (arg == "--warmset") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.warmset_path = std::string(v);
+    } else if (arg.starts_with("--warmset=")) {
+      opts.warmset_path = std::string(arg.substr(10));
+    } else if (arg == "--virtual-exe") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.vm_cfg.virtual_exe_path = std::string(v);
+    } else if (arg.starts_with("--virtual-exe=")) {
+      opts.vm_cfg.virtual_exe_path = std::string(arg.substr(14));
+    } else if (arg == "--parent-pid") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.parent_pid = static_cast<pid_t>(std::strtol(std::string(v).c_str(), nullptr, 10));
+    } else if (arg.starts_with("--parent-pid=")) {
+      opts.parent_pid = static_cast<pid_t>(
+          std::strtol(std::string(arg.substr(13)).c_str(), nullptr, 10));
+    } else if (arg == "--idle-timeout") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.idle_timeout_sec = static_cast<int>(std::strtol(std::string(v).c_str(), nullptr, 10));
+    } else if (arg.starts_with("--idle-timeout=")) {
+      opts.idle_timeout_sec = static_cast<int>(
+          std::strtol(std::string(arg.substr(15)).c_str(), nullptr, 10));
+    } else if (arg == "--exit-on-stale") {
+      opts.exit_on_stale = true;
+    } else if (arg == "--cache-dir") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.vm_cfg.object_cache_dir = std::string(v);
+    } else if (arg.starts_with("--cache-dir=")) {
+      opts.vm_cfg.object_cache_dir = std::string(arg.substr(12));
+    } else if (arg == "--no-cache") {
+      opts.vm_cfg.enable_object_cache = false;
+    } else if (arg == "-j" || arg == "--threads") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.vm_cfg.compile_threads =
+          static_cast<uint32_t>(std::strtoul(std::string(v).c_str(), nullptr, 10));
+    } else if (arg.starts_with("--threads=")) {
+      opts.vm_cfg.compile_threads =
+          static_cast<uint32_t>(std::strtoul(std::string(arg.substr(10)).c_str(), nullptr, 10));
+    } else if (arg.starts_with("--opt=")) {
+      opts.vm_cfg.codegen_opt_level =
+          static_cast<uint8_t>(std::strtoul(std::string(arg.substr(6)).c_str(), nullptr, 10));
+    } else if (arg == "--entry") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.vm_cfg.entry_symbol = std::string(v);
+    } else if (arg.starts_with("--entry=")) {
+      opts.vm_cfg.entry_symbol = std::string(arg.substr(8));
+    } else if (arg == "-v" || arg == "--verbose") {
+      opts.vm_cfg.verbose = true;
+    } else {
+      std::cerr << "[llvmvm:zygote] unknown option: " << arg << "\n";
+      return 2;
+    }
+  }
+
+  if (opts.vm_cfg.manifest_path.empty() || opts.socket_path.empty()) {
+    std::cerr << "[llvmvm:zygote] error: --manifest and --socket are required\n";
+    return 2;
+  }
+
+  const int rc = llvmvm::runTestZygoteServer(opts);
+  std::cout.flush();
+  std::cerr.flush();
+  std::fflush(nullptr);
+  _exit(rc);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -125,6 +266,7 @@ int main(int argc, char** argv) {
 
   const bool first_is_cli_cmd =
       argc >= 2 && (std::string_view(argv[1]) == "run" ||
+                    std::string_view(argv[1]) == "zygote" ||
                     std::string_view(argv[1]) == "version" ||
                     std::string_view(argv[1]) == "--help" ||
                     std::string_view(argv[1]) == "-h");
@@ -135,6 +277,48 @@ int main(int argc, char** argv) {
   // Auto-discovering launcher mode (e.g. out/LlvmVm/chrome-vm + chrome-vm.llvmvm.manifest).
   if (!auto_manifest.empty() && !first_is_cli_cmd &&
       std::filesystem::exists(auto_manifest)) {
+    bool has_single_process_tests = false;
+    bool has_gtest_list_tests = false;
+    bool has_gtest_filter = false;
+    bool has_test_launcher_jobs = false;
+    bool has_type_flag = false;
+    for (int i = 1; i < argc; ++i) {
+      std::string_view a(argv[i]);
+      if (a == "--single-process-tests") has_single_process_tests = true;
+      else if (a == "--gtest_list_tests") has_gtest_list_tests = true;
+      else if (a == "--gtest_filter" || a.starts_with("--gtest_filter=")) has_gtest_filter = true;
+      else if (a == "--test-launcher-jobs" || a.starts_with("--test-launcher-jobs="))
+        has_test_launcher_jobs = true;
+      else if (a.starts_with("--type=")) has_type_flag = true;
+    }
+
+    const char* tz_env = std::getenv("LLVMVM_TEST_ZYGOTE");
+    const bool tz_disabled = (tz_env && std::string_view(tz_env) == "0");
+    const bool tz_forced = (tz_env && std::string_view(tz_env) == "1");
+    const char* tz_sock_env = std::getenv("LLVMVM_TEST_ZYGOTE_SOCK");
+    const std::string tz_sock = (tz_sock_env && *tz_sock_env) ? std::string(tz_sock_env) : "";
+    const char* ws_env = std::getenv("LLVMVM_WARMSET_PATH");
+    const std::string warmset_path =
+        (ws_env && *ws_env) ? std::string(ws_env) : (auto_manifest + ".warmset");
+
+    // 1. Thin client fast path (before VM initialization!): delegate --single-process-tests
+    //    child to the pre-linked test zygote via SCM_RIGHTS.
+    if (!tz_disabled && !tz_sock.empty() && has_single_process_tests &&
+        !has_type_flag && !has_gtest_list_tests) {
+      auto cres = llvmvm::runTestZygoteClient(tz_sock, argc, argv);
+      if (cres.delegated) {
+        if (cres.signaled && cres.signal_num > 0) {
+          struct rlimit rl {0, 0};
+          (void)setrlimit(RLIMIT_CORE, &rl);
+          std::signal(cres.signal_num, SIG_DFL);
+          (void)raise(cres.signal_num);
+          _exit(128 + cres.signal_num);
+        }
+        _exit(cres.exit_code);
+      }
+      // On stale warmset or unreachable zygote, fall through to normal local execution.
+    }
+
     cfg.manifest_path = auto_manifest;
     cfg.virtual_exe_path = self_exe;
     cfg.guest_argv.reserve(static_cast<size_t>(argc));
@@ -143,13 +327,119 @@ int main(int argc, char** argv) {
     }
     cfg.role = llvmvm::detectProcessRole(cfg.guest_argv, /*is_chrome_launcher=*/true);
 
+    // 2. Parent auto-zygote spawner: launch `self_exe zygote` in parallel with parent init
+    //    whenever a recorded warmset exists for multi-process gtest runs.
+    pid_t spawned_zygote_pid = -1;
+    std::string spawned_zygote_sock;
+    std::error_code ws_ec;
+    const bool should_spawn_zygote =
+        !tz_disabled && tz_sock.empty() && !has_single_process_tests &&
+        !has_gtest_list_tests && !has_type_flag &&
+        (has_gtest_filter || has_test_launcher_jobs || tz_forced) &&
+        std::filesystem::exists(warmset_path, ws_ec);
+
+    if (should_spawn_zygote) {
+      if (cfg.enable_object_cache) {
+        std::string cache_dir = cfg.object_cache_dir.empty() ? llvmvm::defaultObjectCacheDir()
+                                                             : cfg.object_cache_dir;
+        if (!cache_dir.empty()) {
+          setenv("LLVMVM_CACHE_DIR", cache_dir.c_str(), 0);
+        }
+      }
+      const pid_t parent_pid = getpid();
+      spawned_zygote_sock =
+          "/tmp/llvmvm-tz-" + std::to_string(static_cast<long>(parent_pid)) + ".sock";
+      unlink(spawned_zygote_sock.c_str());
+
+      pid_t zpid = fork();
+      if (zpid == 0) {
+        // Keep auto-spawned zygote off parent's stdin/stdout pipes so test output stays clean.
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+          (void)dup2(devnull, STDIN_FILENO);
+          (void)dup2(devnull, STDOUT_FILENO);
+          if (devnull > STDERR_FILENO) close(devnull);
+        }
+        std::string ppid_str = std::to_string(static_cast<long>(parent_pid));
+        std::vector<std::string> zargs = {
+            self_exe,
+            "zygote",
+            "--manifest",
+            auto_manifest,
+            "--socket",
+            spawned_zygote_sock,
+            "--warmset",
+            warmset_path,
+            "--virtual-exe",
+            self_exe,
+            "--parent-pid",
+            ppid_str,
+            "--exit-on-stale",
+        };
+        if (cfg.verbose) zargs.push_back("--verbose");
+        std::vector<char*> zargv;
+        zargv.reserve(zargs.size() + 1);
+        for (auto& a : zargs) zargv.push_back(a.data());
+        zargv.push_back(nullptr);
+        execv(self_exe.c_str(), zargv.data());
+        _exit(127);
+      } else if (zpid > 0) {
+        spawned_zygote_pid = zpid;
+        setenv("LLVMVM_TEST_ZYGOTE_SOCK", spawned_zygote_sock.c_str(), 1);
+      } else {
+        spawned_zygote_sock.clear();
+      }
+    }
+
+    const llvmvm::ProcessRole launcher_role = cfg.role;
+    const bool verbose_flag = cfg.verbose;
     llvmvm::LLVMVM vm(std::move(cfg));
+
+    if (spawned_zygote_pid > 0) {
+      // Overlap parent VM initialization with zygote warmset preloading.
+      if (auto init_err = vm.initialize(); init_err) {
+        terminateAndReapZygote(spawned_zygote_pid, spawned_zygote_sock);
+        std::cerr << "[llvmvm] fatal: " << init_err.message << "\n";
+        return 127;
+      }
+      if (!llvmvm::waitForTestZygoteReady(spawned_zygote_pid, spawned_zygote_sock, 120000)) {
+        if (verbose_flag) {
+          std::cerr << "[llvmvm] warning: test zygote failed to become ready; "
+                       "proceeding without zygote\n";
+        }
+        unsetenv("LLVMVM_TEST_ZYGOTE_SOCK");
+        terminateAndReapZygote(spawned_zygote_pid, spawned_zygote_sock);
+      }
+    }
+
     auto res = vm.runMain(argc, argv);
+    terminateAndReapZygote(spawned_zygote_pid, spawned_zygote_sock);
     if (!res.ok()) {
       std::cerr << "[llvmvm] fatal: " << res.error().message << "\n";
       return 127;
     }
     const int rc = res.value();
+
+    // 3. Auto-record `.warmset` on clean exit for future multi-process runs.
+    const bool is_subproc_role = (launcher_role == llvmvm::ProcessRole::Zygote ||
+                                  launcher_role == llvmvm::ProcessRole::Renderer ||
+                                  launcher_role == llvmvm::ProcessRole::Gpu ||
+                                  launcher_role == llvmvm::ProcessRole::Utility);
+    if (rc == 0 && !is_subproc_role) {
+      if (const char* rec_env = std::getenv("LLVMVM_RECORD_WARMSET"); rec_env && *rec_env) {
+        if (auto werr = vm.saveWarmsetFile(rec_env, /*min_bitcode_modules=*/1);
+            werr && verbose_flag) {
+          std::cerr << "[llvmvm] warning: saveWarmsetFile failed: " << werr.message << "\n";
+        }
+      } else if (has_single_process_tests && !tz_disabled && tz_sock.empty() &&
+                 !std::filesystem::exists(warmset_path, ws_ec)) {
+        if (auto werr = vm.saveWarmsetFile(warmset_path, /*min_bitcode_modules=*/1000);
+            werr && verbose_flag) {
+          std::cerr << "[llvmvm] warning: auto-record warmset failed: " << werr.message << "\n";
+        }
+      }
+    }
+
     vm.shutdown();
     std::cout.flush();
     std::cerr.flush();
@@ -165,6 +455,9 @@ int main(int argc, char** argv) {
   if (std::string_view(argv[1]) == "version") {
     std::cout << "llvmvm 0.1.0 (LLVM 23 / x86_64)\n";
     return 0;
+  }
+  if (std::string_view(argv[1]) == "zygote") {
+    return runZygoteSubcommand(argc, argv, std::move(cfg));
   }
 
   int arg_start = 1;
@@ -342,11 +635,20 @@ int main(int argc, char** argv) {
     cfg.role = llvmvm::detectProcessRole(cfg.guest_argv, false);
   }
 
+  const bool verbose_flag = cfg.verbose;
   llvmvm::LLVMVM vm(std::move(cfg));
   auto res = vm.runMain(argc, argv);
   if (!res.ok()) {
     std::cerr << "[llvmvm] error: " << res.error().message << "\n";
     return 127;
+  }
+  if (res.value() == 0) {
+    if (const char* rec_env = std::getenv("LLVMVM_RECORD_WARMSET"); rec_env && *rec_env) {
+      if (auto werr = vm.saveWarmsetFile(rec_env, /*min_bitcode_modules=*/1);
+          werr && verbose_flag) {
+        std::cerr << "[llvmvm] warning: saveWarmsetFile failed: " << werr.message << "\n";
+      }
+    }
   }
   return res.value();
 }

@@ -10,8 +10,10 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "llvmvm/core/logging.h"
@@ -454,8 +456,22 @@ Error LLVMVM::initialize() {
 Error LLVMVM::prepareManifest() {
   manifest_ = std::make_unique<index::ManifestReader>();
 
+  auto recordManifestStat = [&]() {
+    manifest_stat_valid_ = false;
+    if (cfg_.manifest_path.empty()) return;
+    struct stat st {};
+    if (stat(cfg_.manifest_path.c_str(), &st) == 0) {
+      manifest_stat_valid_ = true;
+      manifest_mtime_sec_ = static_cast<int64_t>(st.st_mtim.tv_sec);
+      manifest_mtime_nsec_ = static_cast<int64_t>(st.st_mtim.tv_nsec);
+      manifest_file_size_ = static_cast<int64_t>(st.st_size);
+    }
+  };
+
   if (!cfg_.manifest_path.empty()) {
-    return manifest_->open(cfg_.manifest_path);
+    if (auto err = manifest_->open(cfg_.manifest_path); err) return err;
+    recordManifestStat();
+    return Error::success();
   }
 
   if (cfg_.input_files.empty()) {
@@ -499,7 +515,9 @@ Error LLVMVM::prepareManifest() {
     return stats_res.error();
   }
   cfg_.manifest_path = temp_manifest_path_;
-  return manifest_->open(temp_manifest_path_);
+  if (auto err = manifest_->open(temp_manifest_path_); err) return err;
+  recordManifestStat();
+  return Error::success();
 }
 
 Error LLVMVM::loadExternalLibraries() {
@@ -870,6 +888,127 @@ void LLVMVM::shutdown() {
     g_active_vm = nullptr;
   }
   initialized_ = false;
+}
+
+Result<jit::WarmsetPreloadStats> LLVMVM::preloadWarmsetFile(const std::string& path) {
+  if (!initialized_) {
+    if (auto err = initialize(); err) return err;
+  }
+  std::ifstream in(path);
+  if (!in) {
+    return Error::make(ErrorCode::IOError,
+                       "failed to open warmset file '" + path + "'");
+  }
+
+  jit::WarmsetData ws;
+  std::string line;
+  bool saw_header = false;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#') continue;
+    if (!saw_header) {
+      if (line != "LLVMWS01") {
+        return Error::make(ErrorCode::ParseError,
+                           "invalid warmset header in '" + path + "' (expected LLVMWS01)");
+      }
+      saw_header = true;
+      continue;
+    }
+    if (line.starts_with("M ") && line.size() > 2) {
+      ws.module_canonical_ids.emplace_back(line.substr(2));
+    } else if (line.starts_with("S ") && line.size() > 2) {
+      ws.resolved_symbols.emplace_back(line.substr(2));
+    }
+  }
+  if (!saw_header) {
+    return Error::make(ErrorCode::ParseError, "empty warmset file '" + path + "'");
+  }
+  return jit_->preloadWarmset(ws);
+}
+
+Error LLVMVM::saveWarmsetFile(const std::string& path, size_t min_bitcode_modules) const {
+  if (!initialized_ || !jit_) {
+    return Error::make(ErrorCode::InternalError, "cannot save warmset before VM initialize");
+  }
+  jit::WarmsetData ws = jit_->exportWarmset(
+      [](std::string_view file_path) { return isTestRegistrationFile(file_path); });
+  if (ws.module_canonical_ids.size() < min_bitcode_modules) {
+    if (cfg_.verbose) {
+      std::cerr << "[llvmvm] skipping warmset save (" << ws.module_canonical_ids.size()
+                << " < " << min_bitcode_modules << " modules)\n";
+    }
+    return Error::success();
+  }
+
+  std::filesystem::path out_p(path);
+  std::error_code ec;
+  if (!out_p.parent_path().empty()) {
+    std::filesystem::create_directories(out_p.parent_path(), ec);
+  }
+  const std::string tmp_path = path + ".tmp." + std::to_string(static_cast<long>(getpid()));
+  {
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      return Error::make(ErrorCode::IOError,
+                         "failed to create temporary warmset file '" + tmp_path + "'");
+    }
+    out << "LLVMWS01\n";
+    for (const auto& id : ws.module_canonical_ids) {
+      out << "M " << id << "\n";
+    }
+    for (const auto& sym : ws.resolved_symbols) {
+      out << "S " << sym << "\n";
+    }
+    out.flush();
+    if (!out.good()) {
+      out.close();
+      std::filesystem::remove(tmp_path, ec);
+      return Error::make(ErrorCode::IOError,
+                         "failed writing temporary warmset file '" + tmp_path + "'");
+    }
+  }
+  std::filesystem::rename(tmp_path, path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp_path, ec);
+    return Error::make(ErrorCode::IOError,
+                       "failed to atomically rename warmset file to '" + path +
+                           "': " + ec.message());
+  }
+  if (cfg_.verbose) {
+    std::cerr << "[llvmvm] saved warmset '" << path << "' ("
+              << ws.module_canonical_ids.size() << " modules, "
+              << ws.resolved_symbols.size() << " symbols)\n";
+  }
+  return Error::success();
+}
+
+bool LLVMVM::isWarmsetStale() const {
+  if (manifest_stat_valid_ && !cfg_.manifest_path.empty()) {
+    struct stat st {};
+    if (stat(cfg_.manifest_path.c_str(), &st) != 0) return true;
+    if (static_cast<int64_t>(st.st_mtim.tv_sec) != manifest_mtime_sec_ ||
+        static_cast<int64_t>(st.st_mtim.tv_nsec) != manifest_mtime_nsec_ ||
+        static_cast<int64_t>(st.st_size) != manifest_file_size_) {
+      return true;
+    }
+  }
+  if (jit_ && jit_->hasStalePreloadedFiles()) {
+    return true;
+  }
+  return false;
+}
+
+void LLVMVM::resetForForkedChild(std::vector<std::string> guest_argv, ProcessRole role) {
+  cfg_.guest_argv = std::move(guest_argv);
+  cfg_.role = role;
+  if (const char* env_sess = std::getenv("LLVMVM_SESSION"); env_sess && *env_sess) {
+    cfg_.session_id = env_sess;
+  }
+  if (cfg_.enable_object_cache && !cfg_.object_cache_dir.empty()) {
+    setenv("LLVMVM_CACHE_DIR", cfg_.object_cache_dir.c_str(), 0);
+  }
+  init_runner_ = std::make_unique<jit::InitRunner>();
+  g_active_vm = this;
 }
 
 std::string LLVMVM::resolveModuleIdForSwap(
