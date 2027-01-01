@@ -469,8 +469,283 @@ build app_alias: phony phony/app/my_app
         assert_no_link_or_stray_wrappers(out_dir, "step8-compile-fail")
         print("8. Error paths OK (0 stray wrappers on compile failure)")
 
-        print("PASS: m1_build_objs (all 8 no-link incremental Ninja builder scenarios verified)")
+        test_auto_regen(bins, ninja_bin, base_env)
+
+        print("PASS: m1_build_objs (all 8 builder scenarios + 3 auto-regen scenarios verified)")
         return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_auto_regen(bins: tc.BuildBins, ninja_bin: str, base_env: dict[str, str]) -> None:
+    """Tests automatic build.ninja regeneration before link-edge discovery."""
+    gcc_flag = f"--gcc-install-dir={tc.GCC_INSTALL_DIR}" if tc.GCC_INSTALL_DIR else ""
+    bc_flags = (
+        f"{gcc_flag} -std=c++23 -fPIC -O2 -flto=thin -fsplit-lto-unit "
+        f"-fwhole-program-vtables -g1 -I../src"
+    )
+    py = sys.executable
+
+    # --- 9a. Direct generator rule: delete/add .cc, --dry-run, --no-regen, failing generator ---
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m1_regen_direct_"))
+    try:
+        src = tmp / "src"
+        out = tmp / "out"
+        cache = tmp / "objcache"
+        src.mkdir()
+        (out / "obj").mkdir(parents=True)
+        count_file = out / "regen_count.txt"
+        count_file.write_text("0\n")
+        fail_marker = out / "FAIL_GEN"
+        build_gen = src / "BUILD.gen"
+
+        tc.write_text(src / "kept.cc", 'extern "C" int kept() { return 10; }\n')
+        tc.write_text(src / "deleted.cc", 'extern "C" int extra() { return 5; }\n')
+        tc.write_text(
+            src / "main.cc",
+            '#include <cstdio>\nextern "C" int kept();\nextern "C" int extra();\n'
+            'int main() { std::printf("res=%d\\n", kept() + extra()); return 0; }\n',
+        )
+        tc.write_text(build_gen, "main.cc\nkept.cc\ndeleted.cc\n")
+
+        gen_py = tmp / "gen.py"
+        tc.write_text(
+            gen_py,
+            f"""import pathlib, sys
+out = pathlib.Path(".")
+cf = out / "regen_count.txt"
+n = int(cf.read_text().strip()) + 1
+cf.write_text(f"{{n}}\\n")
+if (out / "FAIL_GEN").exists():
+    sys.stderr.write("simulated generator failure\\n")
+    sys.exit(42)
+srcs = [s.strip() for s in pathlib.Path("../src/BUILD.gen").read_text().splitlines() if s.strip()]
+lines = [
+    "rule gen",
+    f"  command = {shlex.quote(py)} {shlex.quote(str(gen_py))}",
+    "  generator = 1",
+    "rule cxx_bc",
+    f"  command = {tc.CLANGXX} {bc_flags} -c $in -o $out",
+    "rule link",
+    "  command = touch LINK_WAS_RUN && exit 99",
+    "build build.ninja: gen ../src/BUILD.gen",
+]
+objs = []
+for s in srcs:
+    o = f"obj/{{pathlib.Path(s).stem}}.o"
+    objs.append(o)
+    lines.append(f"build {{o}}: cxx_bc ../src/{{s}}")
+lines.append("build ./my_app: link " + " ".join(objs))
+lines.append("  libs = -lstdc++")
+(out / "build.ninja").write_text("\\n".join(lines) + "\\n")
+""",
+        )
+        tc.run_cmd([py, str(gen_py)], cwd=out)
+        assert int(count_file.read_text().strip()) == 1
+        ensure_newer_present(out / "build.ninja", build_gen.stat().st_mtime_ns)
+
+        manifest = tmp / "regen.llvmvm.manifest"
+        r1 = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "my_app", "--reindex", "--manifest", str(manifest), "--json"],
+            env=base_env,
+        )
+        j1 = json.loads(r1.stdout)
+        assert j1["ok"] is True and j1["regenerated_ninja"] is False and j1["would_regenerate"] is False, j1
+        assert int(count_file.read_text().strip()) == 1
+        assert run_guest(bins, manifest, cache, out, tmp, "r1") == "res=15"
+
+        # Modify BUILD.gen: delete deleted.cc from disk and graph, add added.cc.
+        mt_ninja = (out / "build.ninja").stat().st_mtime_ns
+        (src / "deleted.cc").unlink()
+        tc.write_text(src / "added.cc", 'extern "C" int extra() { return 40; }\n')
+        tc.write_text(build_gen, "main.cc\nkept.cc\nadded.cc\n")
+        ensure_newer_present(build_gen, mt_ninja)
+
+        # --dry-run reports would_regenerate without mutating build.ninja.
+        r_dry = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "my_app", "--dry-run", "--json"],
+            env=base_env,
+        )
+        j_dry = json.loads(r_dry.stdout)
+        assert j_dry["ok"] is True and j_dry["would_regenerate"] is True and j_dry["regenerated_ninja"] is False, j_dry
+        assert int(count_file.read_text().strip()) == 1
+        assert not (out / "obj/added.o").exists()
+
+        # --no-regen skips regeneration and fails because stale build.ninja still asks for deleted.cc.
+        r_nr = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "my_app", "--no-regen", "--json"],
+            env=base_env,
+            expect_ok=False,
+        )
+        j_nr = json.loads(r_nr.stdout)
+        assert j_nr["ok"] is False, j_nr
+        assert int(count_file.read_text().strip()) == 1
+
+        # Real run regenerates before parsing link edges, builds added.o, and runs res=50.
+        r2 = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "my_app", "--reindex", "--manifest", str(manifest), "--json"],
+            env=base_env,
+        )
+        j2 = json.loads(r2.stdout)
+        assert j2["ok"] is True and j2["regenerated_ninja"] is True and j2["would_regenerate"] is False, j2
+        assert j2["regen_ms"] >= 0.0 and j2["regen_check_ms"] >= 0.0, j2
+        assert int(count_file.read_text().strip()) == 2
+        assert (out / "obj/added.o").is_file()
+        assert_no_link_or_stray_wrappers(out, "regen-direct-r2")
+        assert run_guest(bins, manifest, cache, out, tmp, "r2") == "res=50"
+
+        # Subsequent clean run does not regenerate.
+        r3 = run_ctl(bins, ["--out-dir", str(out), "--target", "my_app", "--json"], env=base_env)
+        j3 = json.loads(r3.stdout)
+        assert j3["ok"] is True and j3["regenerated_ninja"] is False, j3
+        assert int(count_file.read_text().strip()) == 2
+
+        # Failing generator aborts cleanly without invoking build command.
+        build_ran = out / "BUILD_RAN"
+        sentinel = tmp / "sentinel.sh"
+        tc.write_text(sentinel, f"#!/bin/sh\ntouch {shlex.quote(str(build_ran))}\nexit 0\n")
+        sentinel.chmod(0o755)
+        fail_marker.write_text("1\n")
+        mt_ninja2 = (out / "build.ninja").stat().st_mtime_ns
+        ensure_newer_present(build_gen, mt_ninja2)
+        r_fail = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "my_app", f"--build-cmd={sentinel}", "--json"],
+            env=base_env,
+            expect_ok=False,
+        )
+        j_fail = json.loads(r_fail.stdout)
+        assert j_fail["ok"] is False and "regeneration failed" in j_fail["error"], j_fail
+        assert int(count_file.read_text().strip()) == 3
+        assert not build_ran.exists(), "build command should not run when regeneration fails!"
+        assert_no_link_or_stray_wrappers(out, "regen-direct-fail")
+        print("9a. Direct auto-regen OK (delete/add .cc, --dry-run, --no-regen, clean skip, fail abort)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # --- 9b. GN-style phony build.ninja.stamp + depfile (>=1024 entries -> parallel fstatat path) ---
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m1_regen_gn_"))
+    try:
+        src = tmp / "src"
+        out = tmp / "out"
+        gni_dir = src / "gni"
+        gni_dir.mkdir(parents=True)
+        out.mkdir()
+        num_gni = 1050
+        for i in range(num_gni):
+            (gni_dir / f"d_{i:04d}.gni").write_text("")
+        extra_gni = src / "extra.gni"
+        extra_gni.write_text("# v1\n")
+        count_file = out / "regen_count.txt"
+        count_file.write_text("0\n")
+
+        gen_gn = tmp / "gen_gn.py"
+        tc.write_text(
+            gen_gn,
+            f"""import pathlib
+out = pathlib.Path(".")
+cf = out / "regen_count.txt"
+cf.write_text(f"{{int(cf.read_text().strip()) + 1}}\\n")
+deps = [f"../src/gni/d_{{i:04d}}.gni" for i in range({num_gni})] + ["../src/extra.gni"]
+(out / "build.ninja.d").write_text("build.ninja.stamp: " + " ".join(deps) + "\\n")
+(out / "build.ninja").write_text(
+    "rule gen\\n"
+    "  command = {shlex.quote(py)} {shlex.quote(str(gen_gn))}\\n"
+    "  generator = 1\\n"
+    "rule stamp\\n"
+    "  command = touch $out\\n"
+    "rule link\\n"
+    "  command = touch LINK_WAS_RUN && exit 99\\n"
+    "build build.ninja: phony build.ninja.stamp\\n"
+    "build build.ninja.stamp: gen\\n"
+    "  depfile = build.ninja.d\\n"
+    "build obj.stamp: stamp\\n"
+    "build ./my_app: link obj.stamp\\n"
+)
+(out / "build.ninja.stamp").write_text("ok\\n")
+""",
+        )
+        tc.run_cmd([py, str(gen_gn)], cwd=out)
+        ensure_newer_present(out / "build.ninja.stamp", extra_gni.stat().st_mtime_ns)
+
+        j1 = json.loads(run_ctl(bins, ["--out-dir", str(out), "--target", "my_app", "--json"], env=base_env).stdout)
+        assert j1["regenerated_ninja"] is False and int(count_file.read_text().strip()) == 1, j1
+
+        # Modify depfile-only extra.gni at the tail of 1050 deps -> triggers regen.
+        mt_stamp = (out / "build.ninja.stamp").stat().st_mtime_ns
+        extra_gni.write_text("# v2\n")
+        ensure_newer_present(extra_gni, mt_stamp)
+        j2 = json.loads(run_ctl(bins, ["--out-dir", str(out), "--target", "my_app", "--json"], env=base_env).stdout)
+        assert j2["regenerated_ninja"] is True and int(count_file.read_text().strip()) == 2, j2
+
+        # Delete build.ninja.d -> triggers regen and restores depfile.
+        (out / "build.ninja.d").unlink()
+        j3 = json.loads(run_ctl(bins, ["--out-dir", str(out), "--target", "my_app", "--json"], env=base_env).stdout)
+        assert j3["regenerated_ninja"] is True and int(count_file.read_text().strip()) == 3, j3
+        assert (out / "build.ninja.d").is_file()
+
+        j4 = json.loads(run_ctl(bins, ["--out-dir", str(out), "--target", "my_app", "--json"], env=base_env).stdout)
+        assert j4["regenerated_ninja"] is False and int(count_file.read_text().strip()) == 3, j4
+        assert_no_link_or_stray_wrappers(out, "regen-gn")
+        print(f"9b. Stamp+depfile auto-regen OK ({num_gni + 1} deps parallel scan, tail edit, missing depfile)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # --- 9c. Include-file generator rule (CMake-style rules.ninja + implicit CMakeLists.txt) + text mode ---
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m1_regen_inc_"))
+    try:
+        src = tmp / "src"
+        out = tmp / "out"
+        src.mkdir()
+        out.mkdir()
+        cml = src / "CMakeLists.txt"
+        cml.write_text("# v1\n")
+        count_file = out / "regen_count.txt"
+        count_file.write_text("0\n")
+        gen_inc = tmp / "gen_inc.py"
+        tc.write_text(
+            gen_inc,
+            """import os, pathlib
+out = pathlib.Path(".")
+cf = out / "regen_count.txt"
+cf.write_text(f"{int(cf.read_text().strip()) + 1}\\n")
+os.utime(out / "build.ninja", None)
+""",
+        )
+        tc.write_text(
+            out / "rules.ninja",
+            f"rule RERUN_GEN\n  command = {shlex.quote(py)} {shlex.quote(str(gen_inc))}\n  generator = 1\n"
+            "rule stamp\n  command = touch $out\n"
+            "rule link\n  command = touch LINK_WAS_RUN && exit 99\n",
+        )
+        tc.write_text(
+            out / "build.ninja",
+            "include rules.ninja\n"
+            "build obj.stamp: stamp\n"
+            "build ./my_app: link obj.stamp\n"
+            "build build.ninja: RERUN_GEN | ../src/CMakeLists.txt\n",
+        )
+        ensure_newer_present(out / "build.ninja", cml.stat().st_mtime_ns)
+
+        j1 = json.loads(run_ctl(bins, ["--out-dir", str(out), "--target", "my_app", "--json"], env=base_env).stdout)
+        assert j1["regenerated_ninja"] is False and int(count_file.read_text().strip()) == 0, j1
+
+        mt_bn = (out / "build.ninja").stat().st_mtime_ns
+        cml.write_text("# v2\n")
+        ensure_newer_present(cml, mt_bn)
+        r_txt = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "my_app", f"--build-cmd={shlex.quote(ninja_bin)}"],
+            env=base_env,
+        )
+        assert "(regen in " in r_txt.stdout, r_txt.stdout
+        assert int(count_file.read_text().strip()) == 1
+        assert_no_link_or_stray_wrappers(out, "regen-include")
+        print("9c. Included-rule auto-regen + text-mode output OK")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -68,16 +68,19 @@ void printUsage() {
       << "      Repeat --module once per input file to pin explicit module IDs.\n\n"
       << "  build-objs [--out-dir <out/LlvmVm>] --target <name>\n"
       << "       [--reindex [--full-reindex]] [--manifest <path>] [--build-cmd <cmd>]\n"
-      << "       [--jobs <N> | -j <N>] [--no-order-only] [--dry-run | -n] [--keep-ninja-file] [--json]\n"
+      << "       [--jobs <N> | -j <N>] [--no-order-only] [--no-regen] [--dry-run | -n]\n"
+      << "       [--keep-ninja-file] [--json]\n"
       << "      Rebuild ONLY the dirty link-step inputs (.o, .a, .rlib, .so, and order-only data deps)\n"
-      << "      of a Ninja target, skipping the final LINK step (useful after header edits). Uses\n"
-      << "      $LLVMVM_BUILD_CMD (when --build-cmd is omitted), else $NINJA, else `autoninja` if on\n"
-      << "      PATH, else `ninja`, via a temporary `subninja build.ninja` wrapper with chunked phony\n"
-      << "      targets (avoids OS argv length limits on large targets). With --build-cmd (or\n"
-      << "      --build-cmd=CMD), {out_dir}, {ninja_file}, and {targets} are substituted (otherwise\n"
-      << "      `-f <wrapper> <phony>` is appended with cwd=<out-dir>). With --reindex, runs\n"
-      << "      `llvmvm-index --incremental --ninja-dir <out-dir> --target <name> -o <manifest>`\n"
-      << "      afterwards (pass --full-reindex to omit --incremental).\n\n"
+      << "      of a Ninja target, skipping the final LINK step (useful after header edits). Before\n"
+      << "      parsing link edges, checks `build.ninja`'s generator rule/depfile (unless --no-regen)\n"
+      << "      and regenerates `build.ninja` automatically when build files change (e.g. BUILD.gn or\n"
+      << "      CMakeLists.txt). Uses $LLVMVM_BUILD_CMD (when --build-cmd is omitted), else $NINJA,\n"
+      << "      else `autoninja` if on PATH, else `ninja`, via a temporary `subninja build.ninja`\n"
+      << "      wrapper with chunked phony targets (avoids OS argv length limits on large targets).\n"
+      << "      With --build-cmd (or --build-cmd=CMD), {out_dir}, {ninja_file}, and {targets} are\n"
+      << "      substituted (otherwise `-f <wrapper> <phony>` is appended with cwd=<out-dir>). With\n"
+      << "      --reindex, runs `llvmvm-index --incremental --ninja-dir <out-dir> --target <name>\n"
+      << "      -o <manifest>` afterwards (pass --full-reindex to omit --incremental).\n\n"
       << "  compile [--out-dir <out/LlvmVm>] [--in-place | --out-obj-dir <dir>]\n"
       << "       [--local | --ninja | --build-cmd <cmd>] [--jobs <N> | -j <N>]\n"
       << "       [--opt=<0|1|2|3>] [--no-debug | --keep-debug] [--keep-plugins]\n"
@@ -1909,6 +1912,378 @@ std::string resolveNinjaTool() {
   return "ninja";
 }
 
+struct NinjaGenRuleInfo {
+  std::string command;
+  std::string depfile;
+  bool has_rspfile = false;
+};
+
+struct NinjaGenEdgeInfo {
+  std::string output;
+  std::string rule;
+  std::vector<std::string> explicit_inputs;
+  std::vector<std::string> implicit_inputs;
+  std::vector<std::string> order_only_inputs;
+  std::unordered_map<std::string, std::string> edge_vars;
+};
+
+struct NinjaRegenPlan {
+  std::string output;
+  std::string depfile;
+  std::string command;
+  std::string description;
+  bool fallback_to_ninja = false;
+  std::vector<std::string> inputs;       // explicit + implicit (checked for existence & mtime)
+  std::vector<std::string> order_only;   // checked for existence only
+};
+
+void parseRulesDetailedFromNinja(const fs::path& ninja_file,
+                                 std::unordered_map<std::string, NinjaGenRuleInfo>& rules,
+                                 std::unordered_map<std::string, std::string>& global_vars) {
+  std::vector<std::string> lines;
+  if (!readNinjaLogicalLines(ninja_file, lines)) return;
+  std::string cur_rule;
+  for (const auto& line : lines) {
+    if (line.empty() || line[0] == '#') continue;
+    if (line.starts_with("rule ")) {
+      cur_rule = trim(std::string_view(line).substr(5));
+      continue;
+    }
+    if ((line[0] == ' ' || line[0] == '\t') && !cur_rule.empty()) {
+      std::string t = trim(line);
+      size_t eq = t.find('=');
+      if (eq != std::string::npos) {
+        std::string k = trim(std::string_view(t).substr(0, eq));
+        std::string v = trim(std::string_view(t).substr(eq + 1));
+        if (k == "command") rules[cur_rule].command = std::move(v);
+        else if (k == "depfile") rules[cur_rule].depfile = std::move(v);
+        else if (k == "rspfile") rules[cur_rule].has_rspfile = true;
+      }
+      continue;
+    }
+    cur_rule.clear();
+    if (!line.starts_with("build ") && !line.starts_with("subninja ") &&
+        !line.starts_with("include ") && !line.starts_with("pool ") &&
+        !line.starts_with("default ")) {
+      size_t eq = line.find('=');
+      if (eq != std::string::npos) {
+        std::string k = trim(std::string_view(line).substr(0, eq));
+        std::string v = trim(std::string_view(line).substr(eq + 1));
+        if (!k.empty()) global_vars[k] = std::move(v);
+      }
+    }
+  }
+}
+
+// Streams `build.ninja` to locate the generator edge for `build.ninja` (following a `phony`
+// alias such as `build build.ninja: phony build.ninja.stamp`). Stops as soon as the edge and
+// its rule are resolved (e.g. line ~20 for GN, avoiding reading multi-MB build.ninja files).
+std::optional<NinjaRegenPlan> findNinjaRegenPlan(const fs::path& abs_out) {
+  std::ifstream in(abs_out / "build.ninja");
+  if (!in) return std::nullopt;
+
+  std::unordered_map<std::string, NinjaGenRuleInfo> rules;
+  std::unordered_map<std::string, std::string> rule_descs;
+  std::unordered_map<std::string, std::string> global_vars;
+  std::unordered_map<std::string, NinjaGenEdgeInfo> tracked_edges;
+  std::vector<std::string> includes;
+
+  std::string cur_rule;
+  std::string cur_edge_key;
+  std::string watched_stamp = "build.ninja.stamp";
+
+  auto resolveFinalEdge = [&]() -> const NinjaGenEdgeInfo* {
+    auto it = tracked_edges.find("build.ninja");
+    if (it == tracked_edges.end()) return nullptr;
+    const NinjaGenEdgeInfo* e = &it->second;
+    if (e->rule == "phony" && !e->explicit_inputs.empty()) {
+      std::string next = stripDotSlash(e->explicit_inputs.front());
+      watched_stamp = next;
+      auto it2 = tracked_edges.find(next);
+      if (it2 == tracked_edges.end()) return nullptr;
+      e = &it2->second;
+    }
+    return (e->rule != "phony") ? e : nullptr;
+  };
+
+  auto hasCompletePlan = [&]() -> bool {
+    const NinjaGenEdgeInfo* e = resolveFinalEdge();
+    if (!e) return false;
+    auto rit = rules.find(e->rule);
+    return rit != rules.end() && !rit->second.command.empty();
+  };
+
+  std::string raw;
+  std::string cur;
+  bool continuing = false;
+  while (std::getline(in, raw)) {
+    if (!raw.empty() && raw.back() == '\r') raw.pop_back();
+    if (continuing) {
+      size_t first = 0;
+      while (first < raw.size() && (raw[first] == ' ' || raw[first] == '\t')) ++first;
+      cur.append(raw.data() + first, raw.size() - first);
+    } else {
+      cur = std::move(raw);
+    }
+    size_t td = 0;
+    for (size_t k = cur.size(); k > 0 && cur[k - 1] == '$'; --k) ++td;
+    if ((td % 2) == 1) {
+      cur.pop_back();
+      continuing = true;
+      continue;
+    }
+    continuing = false;
+
+    const std::string& line = cur;
+    if (line.empty() || line[0] == '#') continue;
+
+    if (line[0] == ' ' || line[0] == '\t') {
+      std::string t = trim(line);
+      size_t eq = t.find('=');
+      if (eq != std::string::npos) {
+        std::string k = trim(std::string_view(t).substr(0, eq));
+        std::string v = trim(std::string_view(t).substr(eq + 1));
+        if (!cur_rule.empty()) {
+          if (k == "command") rules[cur_rule].command = std::move(v);
+          else if (k == "depfile") rules[cur_rule].depfile = std::move(v);
+          else if (k == "description") rule_descs[cur_rule] = std::move(v);
+          else if (k == "rspfile") rules[cur_rule].has_rspfile = true;
+        } else if (!cur_edge_key.empty()) {
+          tracked_edges[cur_edge_key].edge_vars[k] = std::move(v);
+        }
+      }
+      continue;
+    }
+
+    // Finished previous indented rule/edge block — check if we already have everything!
+    if (!cur_rule.empty() || !cur_edge_key.empty()) {
+      cur_rule.clear();
+      cur_edge_key.clear();
+      if (hasCompletePlan()) break;
+    }
+
+    if (line.starts_with("rule ")) {
+      cur_rule = trim(std::string_view(line).substr(5));
+      continue;
+    }
+    if (line.starts_with("include ")) {
+      std::string inc = unescapeNinjaToken(trim(std::string_view(line).substr(8)));
+      if (!inc.empty()) includes.push_back(std::move(inc));
+      continue;
+    }
+    if (line.starts_with("build ")) {
+      // Fast pre-check before tokenizing huge unrelated build lines.
+      size_t colon = findUnescapedColon(line, 6);
+      if (colon == std::string_view::npos) continue;
+      std::string_view lhs = std::string_view(line).substr(6, colon - 6);
+      std::string matched_key;
+      for (const auto& lt : splitNinjaRawTokens(lhs)) {
+        if (lt == "|") break;
+        std::string clean = stripDotSlash(unescapeNinjaToken(lt));
+        if (clean == "build.ninja" || clean == watched_stamp ||
+            clean.starts_with("build.ninja.")) {
+          matched_key = std::move(clean);
+          break;
+        }
+      }
+      if (matched_key.empty()) continue;
+
+      std::string_view rhs = std::string_view(line).substr(colon + 1);
+      while (!rhs.empty() && (rhs.front() == ' ' || rhs.front() == '\t')) rhs.remove_prefix(1);
+      size_t rule_end = 0;
+      while (rule_end < rhs.size() && rhs[rule_end] != ' ' && rhs[rule_end] != '\t') ++rule_end;
+      std::string rule(rhs.substr(0, rule_end));
+      std::string_view deps_sv = rhs.substr(rule_end);
+
+      NinjaGenEdgeInfo ei;
+      ei.output = matched_key;
+      ei.rule = std::move(rule);
+      int section = 0;
+      for (const auto& dt : splitNinjaRawTokens(deps_sv)) {
+        if (dt == "|") { section = 1; continue; }
+        if (dt == "||") { section = 2; continue; }
+        if (dt == "|@") { section = 3; continue; }
+        std::string u = unescapeNinjaToken(dt);
+        if (section == 0) ei.explicit_inputs.push_back(std::move(u));
+        else if (section == 1) ei.implicit_inputs.push_back(std::move(u));
+        else if (section == 2) ei.order_only_inputs.push_back(std::move(u));
+      }
+      if (matched_key == "build.ninja" && ei.rule == "phony" && !ei.explicit_inputs.empty()) {
+        watched_stamp = stripDotSlash(ei.explicit_inputs.front());
+      }
+      tracked_edges[matched_key] = std::move(ei);
+      cur_edge_key = matched_key;
+      continue;
+    }
+    if (!line.starts_with("subninja ") && !line.starts_with("pool ") &&
+        !line.starts_with("default ")) {
+      size_t eq = line.find('=');
+      if (eq != std::string::npos) {
+        std::string k = trim(std::string_view(line).substr(0, eq));
+        std::string v = trim(std::string_view(line).substr(eq + 1));
+        if (!k.empty()) global_vars[k] = std::move(v);
+      }
+    }
+  }
+
+  const NinjaGenEdgeInfo* final_edge = resolveFinalEdge();
+  if (!final_edge) return std::nullopt;
+
+  // If the rule came from an `include` file (e.g. CMakeFiles/rules.ninja), load it now.
+  if (!rules.contains(final_edge->rule) || rules[final_edge->rule].command.empty()) {
+    std::error_code ec;
+    for (const auto& inc : includes) {
+      fs::path inc_p = fs::path(inc).is_absolute() ? fs::path(inc) : (abs_out / inc);
+      if (fs::exists(inc_p, ec)) {
+        parseRulesDetailedFromNinja(inc_p, rules, global_vars);
+      }
+    }
+  }
+
+  NinjaRegenPlan plan;
+  plan.output = final_edge->output;
+  plan.inputs = final_edge->explicit_inputs;
+  plan.inputs.insert(plan.inputs.end(), final_edge->implicit_inputs.begin(),
+                     final_edge->implicit_inputs.end());
+  plan.order_only = final_edge->order_only_inputs;
+
+  std::unordered_map<std::string, std::string> ev = final_edge->edge_vars;
+  ev["out"] = final_edge->output;
+  {
+    std::string in_joined;
+    for (size_t i = 0; i < final_edge->explicit_inputs.size(); ++i) {
+      if (i > 0) in_joined.push_back(' ');
+      in_joined.append(final_edge->explicit_inputs[i]);
+    }
+    ev["in"] = std::move(in_joined);
+  }
+  const std::unordered_map<std::string, std::string> empty_file_vars;
+
+  auto rit = rules.find(final_edge->rule);
+  std::string raw_depfile;
+  if (auto dit = ev.find("depfile"); dit != ev.end()) {
+    raw_depfile = dit->second;
+  } else if (rit != rules.end()) {
+    raw_depfile = rit->second.depfile;
+  }
+  if (!raw_depfile.empty()) {
+    plan.depfile = expandNinjaExpr(raw_depfile, ev, empty_file_vars, global_vars);
+  }
+  if (auto dsit = rule_descs.find(final_edge->rule); dsit != rule_descs.end()) {
+    plan.description = dsit->second;
+  }
+
+  if (rit == rules.end() || rit->second.command.empty() || rit->second.has_rspfile) {
+    plan.fallback_to_ninja = true;
+  } else {
+    plan.command = expandNinjaExpr(rit->second.command, ev, empty_file_vars, global_vars);
+  }
+  return plan;
+}
+
+struct RegenStatus {
+  bool stale = false;
+  std::string reason;
+  double check_ms = 0.0;
+};
+
+RegenStatus checkNinjaRegenNeeded(const fs::path& abs_out, const NinjaRegenPlan& plan) {
+  RegenStatus st;
+  const auto t0 = std::chrono::steady_clock::now();
+  auto done = [&]() {
+    st.check_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return st;
+  };
+
+  int64_t out_mtime = 0;
+  fs::path out_p = fs::path(plan.output).is_absolute() ? fs::path(plan.output)
+                                                       : (abs_out / plan.output);
+  if (!getFileMtimeNs(out_p, out_mtime)) {
+    st.stale = true;
+    st.reason = "missing output: " + plan.output;
+    return done();
+  }
+
+  std::vector<std::string> all_deps = plan.inputs;
+  if (!plan.depfile.empty()) {
+    fs::path dep_p = fs::path(plan.depfile).is_absolute() ? fs::path(plan.depfile)
+                                                          : (abs_out / plan.depfile);
+    std::vector<std::string> df_deps;
+    if (!parseDepfile(dep_p, df_deps)) {
+      st.stale = true;
+      st.reason = "missing/unreadable depfile: " + plan.depfile;
+      return done();
+    }
+    all_deps.reserve(all_deps.size() + df_deps.size());
+    for (auto& d : df_deps) all_deps.push_back(std::move(d));
+  }
+
+  int dirfd = open(abs_out.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dirfd < 0) return done();
+
+  auto checkRange = [&](size_t begin, size_t end, std::atomic<bool>& found,
+                        std::mutex& rmu, std::string& reason_out) {
+    struct stat sb {};
+    for (size_t i = begin; i < end; ++i) {
+      if ((i & 63) == 0 && found.load(std::memory_order_relaxed)) return;
+      const std::string& dep = all_deps[i];
+      if (fstatat(dirfd, dep.c_str(), &sb, 0) != 0) {
+        if (!found.exchange(true, std::memory_order_acq_rel)) {
+          std::lock_guard<std::mutex> lk(rmu);
+          reason_out = "missing: " + dep;
+        }
+        return;
+      }
+      int64_t m = static_cast<int64_t>(sb.st_mtim.tv_sec) * 1000000000LL +
+                  static_cast<int64_t>(sb.st_mtim.tv_nsec);
+      if (m > out_mtime) {
+        if (!found.exchange(true, std::memory_order_acq_rel)) {
+          std::lock_guard<std::mutex> lk(rmu);
+          reason_out = "modified: " + dep;
+        }
+        return;
+      }
+    }
+  };
+
+  std::atomic<bool> found{false};
+  std::mutex rmu;
+  if (all_deps.size() >= 1024) {
+    const size_t nthreads =
+        std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency()));
+    const size_t chunk = (all_deps.size() + nthreads - 1) / nthreads;
+    std::vector<std::thread> workers;
+    workers.reserve(nthreads);
+    for (size_t t = 0; t < nthreads; ++t) {
+      size_t b = t * chunk;
+      if (b >= all_deps.size()) break;
+      size_t e = std::min(all_deps.size(), b + chunk);
+      workers.emplace_back(checkRange, b, e, std::ref(found), std::ref(rmu), std::ref(st.reason));
+    }
+    for (auto& w : workers) w.join();
+  } else {
+    checkRange(0, all_deps.size(), found, rmu, st.reason);
+  }
+
+  if (!found.load(std::memory_order_acquire)) {
+    struct stat sb {};
+    for (const auto& oo : plan.order_only) {
+      if (fstatat(dirfd, oo.c_str(), &sb, 0) != 0) {
+        st.stale = true;
+        st.reason = "missing order-only: " + oo;
+        close(dirfd);
+        return done();
+      }
+    }
+  } else {
+    st.stale = true;
+  }
+
+  close(dirfd);
+  return done();
+}
+
 int cmdBuildObjs(const std::vector<std::string>& args) {
   std::string out_dir_opt = "out/LlvmVm";
   std::string target;
@@ -1917,6 +2292,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   bool reindex = false;
   bool full_reindex = false;
   bool include_order_only = true;
+  bool auto_regen = true;
   bool dry_run = false;
   bool keep_ninja_file = false;
   bool json_output = false;
@@ -1936,6 +2312,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     else if (a == "--reindex") reindex = true;
     else if (a == "--full-reindex") { reindex = true; full_reindex = true; }
     else if (a == "--no-order-only") include_order_only = false;
+    else if (a == "--no-regen") auto_regen = false;
     else if (a == "--dry-run" || a == "-n") dry_run = true;
     else if (a == "--keep-ninja-file") keep_ninja_file = true;
     else if (a == "--json") json_output = true;
@@ -1971,6 +2348,77 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   std::error_code ec;
   fs::path abs_out = fs::weakly_canonical(out_dir_opt, ec);
   if (ec) abs_out = fs::absolute(out_dir_opt, ec);
+
+  if (!fs::exists(abs_out / "build.ninja", ec)) {
+    return emitError("build.ninja not found in '" + abs_out.string() + "'");
+  }
+
+  // Auto-regenerate `build.ninja` before parsing link edges, because Ninja's built-in
+  // generator check is skipped when `build.ninja` is loaded via `subninja` inside a wrapper.
+  bool regenerated_ninja = false;
+  bool would_regenerate = false;
+  double regen_ms = 0.0;
+  double regen_check_ms = 0.0;
+  if (auto_regen) {
+    if (auto plan = findNinjaRegenPlan(abs_out)) {
+      RegenStatus rst = checkNinjaRegenNeeded(abs_out, *plan);
+      regen_check_ms = rst.check_ms;
+      if (rst.stale) {
+        std::string regen_cmd;
+        std::string regen_cwd;
+        if (!plan->fallback_to_ninja && !plan->command.empty()) {
+          regen_cmd = plan->command;
+          regen_cwd = abs_out.string();
+        } else {
+          regen_cmd = shellQuote(resolveNinjaTool()) + " -C " + shellQuote(abs_out.string()) +
+                      " build.ninja";
+        }
+        if (dry_run) {
+          would_regenerate = true;
+          if (json_output) {
+            json::Value o = json::Value::object();
+            o["ok"] = true;
+            o["out_dir"] = abs_out.string();
+            o["target"] = target;
+            o["dry_run"] = true;
+            o["regenerated_ninja"] = false;
+            o["would_regenerate"] = true;
+            o["regen_reason"] = rst.reason;
+            o["regen_command"] = regen_cmd;
+            o["regen_ms"] = 0.0;
+            o["regen_check_ms"] = std::round(regen_check_ms * 100.0) / 100.0;
+            o["build_ms"] = 0.0;
+            o["reindexed"] = false;
+            o["incremental_reindex"] = false;
+            o["reindex_ms"] = 0.0;
+            o["manifest_path"] = "";
+            std::cout << json::dump(o, 2) << "\n";
+          } else {
+            std::cout << "build.ninja is stale (" << rst.reason
+                      << "); would regenerate via: " << regen_cmd << " [dry-run]\n";
+          }
+          return 0;
+        } else {
+          if (!json_output) {
+            std::cout << "Regenerating build.ninja (" << rst.reason << ")...\n";
+          }
+          const auto tr = std::chrono::steady_clock::now();
+          std::string regen_out;
+          int rrc = json_output ? runShellCommandInDir(regen_cwd, regen_cmd, regen_out)
+                                : runShellCommandStreaming(regen_cwd, regen_cmd);
+          regen_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr)
+                  .count();
+          if (rrc != 0) {
+            std::string msg = "build.ninja regeneration failed (exit " + std::to_string(rrc) + ")";
+            if (!regen_out.empty()) msg += ":\n" + regen_out;
+            return emitError(msg);
+          }
+          regenerated_ninja = true;
+        }
+      }
+    }
+  }
 
   auto edge_res = findNinjaLinkEdge(abs_out, target);
   if (!edge_res.ok()) {
@@ -2164,6 +2612,10 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     o["solibs"] = static_cast<uint64_t>(edge.solibs.size());
     o["order_only_inputs"] = static_cast<uint64_t>(oo_inputs.size());
     o["dry_run"] = dry_run;
+    o["regenerated_ninja"] = regenerated_ninja;
+    o["would_regenerate"] = would_regenerate;
+    o["regen_ms"] = std::round(regen_ms * 100.0) / 100.0;
+    o["regen_check_ms"] = std::round(regen_check_ms * 100.0) / 100.0;
     o["build_ms"] = std::round(build_ms * 100.0) / 100.0;
     o["reindexed"] = did_reindex;
     o["incremental_reindex"] = (did_reindex && !full_reindex);
@@ -2172,6 +2624,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     std::cout << json::dump(o, 2) << "\n";
   } else {
     std::cout << "build-objs OK in " << std::fixed << std::setprecision(1) << build_ms << " ms";
+    if (regenerated_ninja) std::cout << " (regen in " << regen_ms << " ms)";
     if (did_reindex) std::cout << " (re-indexed in " << reindex_ms << " ms)";
     std::cout << ".\n";
   }
