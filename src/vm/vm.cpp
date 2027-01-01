@@ -316,6 +316,11 @@ Error LLVMVM::initialize() {
   if (cfg_.object_cache_dir.empty()) {
     cfg_.object_cache_dir = defaultObjectCacheDir();
   }
+  // Propagate resolved cache dir so subprocesses keep sharing the warm ObjectCache
+  // even when test harnesses (e.g. Chromium browser_tests) rewrite XDG_CACHE_HOME.
+  if (cfg_.enable_object_cache && !cfg_.object_cache_dir.empty()) {
+    setenv("LLVMVM_CACHE_DIR", cfg_.object_cache_dir.c_str(), 0);
+  }
 
   // Compile optional --interpret regex early so invalid regex fails fast.
   if (!cfg_.interpret_filter_regex.empty()) {
