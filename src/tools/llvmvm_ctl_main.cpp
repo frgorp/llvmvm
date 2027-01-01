@@ -66,6 +66,16 @@ void printUsage() {
       << "       [--allow-state-reset] [--force-breaking] [--json] <file.o|file.bc|file.ll> [...]\n"
       << "      Atomically swap one or more bitcode modules into matching live processes.\n"
       << "      Repeat --module once per input file to pin explicit module IDs.\n\n"
+      << "  build-objs [--out-dir <out/LlvmVm>] --target <name>\n"
+      << "       [--reindex] [--manifest <path>] [--build-cmd <cmd>] [--jobs <N> | -j <N>]\n"
+      << "       [--no-order-only] [--dry-run | -n] [--keep-ninja-file] [--json]\n"
+      << "      Rebuild ONLY the dirty link-step inputs (.o, .a, .rlib, .so, and order-only data deps)\n"
+      << "      of a Ninja target, skipping the final LINK step (useful after header edits). Uses\n"
+      << "      `autoninja` if on PATH else `ninja`, via a temporary `subninja build.ninja` wrapper\n"
+      << "      containing chunked phony targets (avoids OS argv length limits on large targets).\n"
+      << "      With --build-cmd, {out_dir}, {ninja_file}, and {targets} are substituted (otherwise\n"
+      << "      `-f <wrapper> <phony>` is appended with cwd=<out-dir>). With --reindex, runs\n"
+      << "      `llvmvm-index --ninja-dir <out-dir> --target <name> -o <manifest>` afterwards.\n\n"
       << "  compile [--out-dir <out/LlvmVm>] [--in-place | --out-obj-dir <dir>]\n"
       << "       [--local | --ninja | --build-cmd <cmd>] [--jobs <N> | -j <N>]\n"
       << "       [--opt=<0|1|2|3>] [--no-debug | --keep-debug] [--keep-plugins]\n"
@@ -1474,6 +1484,677 @@ int runShellCommandInDir(const std::string& work_dir,
   while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   return 128 + WTERMSIG(status);
+}
+
+int runShellCommandStreaming(const std::string& work_dir, const std::string& cmd) {
+  std::cout << std::flush;
+  std::cerr << std::flush;
+  pid_t pid = fork();
+  if (pid < 0) return -1;
+  if (pid == 0) {
+    if (!work_dir.empty() && chdir(work_dir.c_str()) != 0) {
+      std::perror("chdir");
+      _exit(127);
+    }
+    execl("/bin/sh", "sh", "-c", cmd.c_str(), static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  return 128 + WTERMSIG(status);
+}
+
+// ===========================================================================
+// Target Link-Edge Discovery (`llvmvm-ctl build-objs`)
+// ===========================================================================
+
+struct NinjaLinkEdge {
+  std::string output;
+  std::string rule;
+  std::string source_ninja;
+  // Raw Ninja-escaped tokens (so `$ ` / `$:` remain valid when emitted in a wrapper).
+  std::vector<std::string> explicit_inputs;
+  std::vector<std::string> implicit_inputs;
+  std::vector<std::string> order_only_inputs;
+  std::vector<std::string> solibs;
+};
+
+bool isLinkRuleName(std::string_view rule) {
+  return rule == "link" || rule == "solink" || rule == "solink_module" ||
+         rule.ends_with("_link") || rule.ends_with("_solink") ||
+         rule.ends_with("_solink_module") ||
+         rule.find("LINKER") != std::string_view::npos;
+}
+
+size_t findUnescapedColon(std::string_view s, size_t start) {
+  for (size_t i = start; i < s.size(); ++i) {
+    if (s[i] == '$' && i + 1 < s.size()) {
+      ++i;
+      continue;
+    }
+    if (s[i] == ':') return i;
+  }
+  return std::string_view::npos;
+}
+
+// Splits a Ninja token list on unescaped ASCII whitespace while keeping raw `$` escapes intact.
+std::vector<std::string> splitNinjaRawTokens(std::string_view s) {
+  std::vector<std::string> toks;
+  size_t i = 0;
+  while (i < s.size()) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+    if (i >= s.size()) break;
+    size_t start = i;
+    while (i < s.size()) {
+      if (s[i] == '$' && i + 1 < s.size()) {
+        i += 2;
+        continue;
+      }
+      if (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') break;
+      ++i;
+    }
+    toks.emplace_back(s.substr(start, i - start));
+  }
+  return toks;
+}
+
+std::string stripDotSlash(std::string_view s) {
+  while (s.starts_with("./")) s.remove_prefix(2);
+  return std::string(s);
+}
+
+// Fast logical-line scanner backed by a single file read (handles 1-2 MB link lines cheaply).
+template <typename Callback>
+bool scanNinjaLogicalLines(const fs::path& file_path, Callback&& cb) {
+  std::string content;
+  if (!readFileToString(file_path, content)) return false;
+  std::string cur;
+  bool continuing = false;
+  size_t pos = 0;
+  const size_t sz = content.size();
+  while (pos < sz) {
+    size_t nl = content.find('\n', pos);
+    size_t end = (nl == std::string::npos) ? sz : nl;
+    size_t next_pos = (nl == std::string::npos) ? sz : (nl + 1);
+    std::string_view line(content.data() + pos, end - pos);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    pos = next_pos;
+
+    if (!continuing) {
+      size_t td = 0;
+      for (size_t k = line.size(); k > 0 && line[k - 1] == '$'; --k) ++td;
+      if ((td % 2) == 0) {
+        if (!cb(line)) return true;
+        continue;
+      }
+      cur.assign(line.data(), line.size() - 1);
+      continuing = true;
+    } else {
+      size_t first = 0;
+      while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) ++first;
+      cur.append(line.data() + first, line.size() - first);
+      size_t td = 0;
+      for (size_t k = cur.size(); k > 0 && cur[k - 1] == '$'; --k) ++td;
+      if ((td % 2) == 1) {
+        cur.pop_back();
+      } else {
+        continuing = false;
+        bool keep_going = cb(std::string_view(cur));
+        cur.clear();
+        if (!keep_going) return true;
+      }
+    }
+  }
+  if (continuing && !cur.empty()) (void)cb(std::string_view(cur));
+  return true;
+}
+
+bool matchLhsCandidates(std::string_view lhs,
+                        const std::unordered_set<std::string>& candidates,
+                        std::string& matched_out) {
+  // Ignore implicit outputs after ` | `.
+  auto toks = splitNinjaRawTokens(lhs);
+  for (const auto& rt : toks) {
+    if (rt == "|") break;
+    std::string u = unescapeNinjaToken(rt);
+    if (candidates.contains(u) || candidates.contains(stripDotSlash(u))) {
+      matched_out = std::move(u);
+      return true;
+    }
+  }
+  return false;
+}
+
+struct TopNinjaScan {
+  std::vector<std::string> subninjas;
+  std::unordered_map<std::string, std::vector<std::string>> phony_edges;
+  std::optional<NinjaLinkEdge> direct_link_edge;
+};
+
+void scanNinjaFileForLinkOrGraph(const fs::path& file_path,
+                                 const std::string& rel_label,
+                                 const std::unordered_set<std::string>& candidates,
+                                 bool collect_graph,
+                                 TopNinjaScan& out) {
+  bool in_matched_link = false;
+  NinjaLinkEdge cur_edge;
+
+  auto flushEdge = [&]() {
+    if (in_matched_link && !out.direct_link_edge.has_value()) {
+      out.direct_link_edge = std::move(cur_edge);
+    }
+    in_matched_link = false;
+    cur_edge = NinjaLinkEdge{};
+  };
+
+  scanNinjaLogicalLines(file_path, [&](std::string_view line) -> bool {
+    if (in_matched_link) {
+      if (!line.empty() && (line[0] == ' ' || line[0] == '\t')) {
+        std::string t = trim(line);
+        if (t.starts_with("solibs")) {
+          size_t eq = t.find('=');
+          if (eq != std::string::npos &&
+              trim(std::string_view(t).substr(0, eq)) == "solibs") {
+            for (auto& st : splitNinjaRawTokens(std::string_view(t).substr(eq + 1))) {
+              if (!st.empty() && st[0] != '-') cur_edge.solibs.push_back(std::move(st));
+            }
+          }
+        }
+        return true;
+      }
+      flushEdge();
+      if (!collect_graph && out.direct_link_edge.has_value()) return false;
+    }
+
+    if (line.empty() || line[0] == '#') return true;
+    if (collect_graph && (line.starts_with("subninja ") || line.starts_with("include "))) {
+      size_t sp = line.find(' ');
+      std::string sub = unescapeNinjaToken(trim(line.substr(sp + 1)));
+      if (!sub.empty()) out.subninjas.push_back(std::move(sub));
+      return true;
+    }
+    if (!line.starts_with("build ")) return true;
+
+    size_t colon = findUnescapedColon(line, 6);
+    if (colon == std::string_view::npos) return true;
+    std::string_view lhs = line.substr(6, colon - 6);
+    std::string_view rhs = line.substr(colon + 1);
+    while (!rhs.empty() && (rhs.front() == ' ' || rhs.front() == '\t')) rhs.remove_prefix(1);
+    size_t rule_end = 0;
+    while (rule_end < rhs.size() && rhs[rule_end] != ' ' && rhs[rule_end] != '\t') ++rule_end;
+    std::string_view rule = rhs.substr(0, rule_end);
+    std::string_view deps_sv = rhs.substr(rule_end);
+
+    if (collect_graph && rule == "phony") {
+      auto lhs_toks = splitNinjaRawTokens(lhs);
+      auto dep_toks = splitNinjaRawTokens(deps_sv);
+      std::vector<std::string> deps;
+      deps.reserve(dep_toks.size());
+      for (const auto& dt : dep_toks) {
+        if (dt == "|" || dt == "||" || dt == "|@") continue;
+        deps.push_back(unescapeNinjaToken(dt));
+      }
+      for (const auto& lt : lhs_toks) {
+        if (lt == "|") break;
+        out.phony_edges[unescapeNinjaToken(lt)] = deps;
+      }
+      return true;
+    }
+
+    if (!out.direct_link_edge.has_value() && isLinkRuleName(rule)) {
+      std::string matched;
+      if (matchLhsCandidates(lhs, candidates, matched)) {
+        cur_edge.output = std::move(matched);
+        cur_edge.rule = std::string(rule);
+        cur_edge.source_ninja = rel_label;
+        auto dep_toks = splitNinjaRawTokens(deps_sv);
+        int section = 0;  // 0=explicit, 1=implicit (|), 2=order-only (||), 3=validations (|@)
+        for (auto& dt : dep_toks) {
+          if (dt == "|") { section = 1; continue; }
+          if (dt == "||") { section = 2; continue; }
+          if (dt == "|@") { section = 3; continue; }
+          if (section == 0) cur_edge.explicit_inputs.push_back(std::move(dt));
+          else if (section == 1) cur_edge.implicit_inputs.push_back(std::move(dt));
+          else if (section == 2) cur_edge.order_only_inputs.push_back(std::move(dt));
+        }
+        in_matched_link = true;
+      }
+    }
+    return true;
+  });
+  flushEdge();
+}
+
+Result<NinjaLinkEdge> findNinjaLinkEdge(const fs::path& abs_out, const std::string& target) {
+  std::error_code ec;
+  fs::path build_ninja = abs_out / "build.ninja";
+  if (!fs::exists(build_ninja, ec)) {
+    return Error::make(ErrorCode::NotFound,
+                       "build.ninja not found in '" + abs_out.string() + "'");
+  }
+
+  std::unordered_set<std::string> candidates;
+  auto addCand = [&](std::string_view s) {
+    if (s.empty()) return;
+    candidates.emplace(s);
+    std::string clean = stripDotSlash(s);
+    if (!clean.empty()) {
+      candidates.insert(clean);
+      if (clean.find('/') == std::string::npos) candidates.insert("./" + clean);
+    }
+  };
+  addCand(target);
+
+  TopNinjaScan top;
+  scanNinjaFileForLinkOrGraph(build_ninja, "build.ninja", candidates, /*collect_graph=*/true, top);
+
+  std::vector<std::string> obj_subninjas;
+  std::vector<std::string> other_subninjas;
+  for (const auto& sub : top.subninjas) {
+    if (sub == "toolchain.ninja") {
+      TopNinjaScan tc;
+      scanNinjaFileForLinkOrGraph(abs_out / sub, sub, candidates, /*collect_graph=*/true, tc);
+      for (auto& [k, v] : tc.phony_edges) top.phony_edges[k] = std::move(v);
+      if (!top.direct_link_edge && tc.direct_link_edge) {
+        top.direct_link_edge = std::move(tc.direct_link_edge);
+      }
+      for (auto& s : tc.subninjas) {
+        if (s.starts_with("obj/")) obj_subninjas.push_back(std::move(s));
+        else other_subninjas.push_back(std::move(s));
+      }
+    } else if (sub.starts_with("obj/")) {
+      obj_subninjas.push_back(sub);
+    } else {
+      other_subninjas.push_back(sub);
+    }
+  }
+
+  // Expand phony alias chains (e.g. content/test:content_unittests -> ./content_unittests).
+  std::vector<std::string> queue(candidates.begin(), candidates.end());
+  for (size_t qi = 0; qi < queue.size(); ++qi) {
+    auto it = top.phony_edges.find(queue[qi]);
+    if (it == top.phony_edges.end()) continue;
+    for (const auto& dep : it->second) {
+      if (candidates.insert(dep).second) queue.push_back(dep);
+      std::string clean = stripDotSlash(dep);
+      if (!clean.empty() && candidates.insert(clean).second) queue.push_back(clean);
+      if (clean.find('/') == std::string::npos) {
+        std::string ds = "./" + clean;
+        if (candidates.insert(ds).second) queue.push_back(ds);
+      }
+    }
+  }
+
+  if (top.direct_link_edge) return std::move(*top.direct_link_edge);
+
+  // Re-check build.ninja in case phony expansion added a new candidate name for a link edge there.
+  {
+    TopNinjaScan recheck;
+    scanNinjaFileForLinkOrGraph(build_ninja, "build.ninja", candidates, false, recheck);
+    if (recheck.direct_link_edge) return std::move(*recheck.direct_link_edge);
+  }
+
+  // Prioritize subninjas whose filename matches any candidate basename (or `<bn>_*`, e.g. chrome_initial).
+  std::unordered_set<std::string> basenames;
+  for (const auto& c : candidates) {
+    std::string b = fs::path(c).filename().string();
+    if (b.empty()) continue;
+    basenames.insert(b);
+    if (size_t col = b.find(':'); col != std::string::npos && col + 1 < b.size()) {
+      basenames.insert(b.substr(col + 1));
+    }
+  }
+
+  std::vector<std::string> priority;
+  std::vector<std::string> remaining;
+  for (const auto& sub : obj_subninjas) {
+    std::string fname = fs::path(sub).filename().string();
+    if (fname.ends_with(".ninja")) fname.resize(fname.size() - 6);
+    bool likely = basenames.contains(fname);
+    if (!likely) {
+      for (const auto& bn : basenames) {
+        if (fname.starts_with(bn + "_")) { likely = true; break; }
+      }
+    }
+    if (likely) priority.push_back(sub);
+    else remaining.push_back(sub);
+  }
+  for (const auto& sub : other_subninjas) remaining.push_back(sub);
+
+  for (const auto& sub : priority) {
+    TopNinjaScan sr;
+    scanNinjaFileForLinkOrGraph(abs_out / sub, sub, candidates, false, sr);
+    if (sr.direct_link_edge) return std::move(*sr.direct_link_edge);
+  }
+
+  // Parallel substring-prefiltered scan across remaining subninjas.
+  std::vector<std::string> needles;
+  for (const auto& c : candidates) {
+    if (c.starts_with("phony/")) continue;
+    needles.push_back("build " + c + ":");
+    needles.push_back("build " + c + " ");
+  }
+
+  std::optional<NinjaLinkEdge> found;
+  std::mutex found_mu;
+  std::atomic<bool> stop{false};
+  std::atomic<size_t> next_idx{0};
+  const size_t nthreads =
+      std::min<size_t>(std::max<size_t>(1, remaining.size()),
+                       std::max<size_t>(1, std::thread::hardware_concurrency()));
+  std::vector<std::thread> workers;
+  workers.reserve(nthreads);
+  for (size_t t = 0; t < nthreads; ++t) {
+    workers.emplace_back([&]() {
+      std::string raw;
+      while (!stop.load(std::memory_order_acquire)) {
+        size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= remaining.size()) break;
+        const std::string& sub = remaining[idx];
+        fs::path p = abs_out / sub;
+        if (!readFileToString(p, raw)) continue;
+        bool hit = false;
+        for (const auto& nd : needles) {
+          if (raw.find(nd) != std::string::npos) { hit = true; break; }
+        }
+        if (!hit) continue;
+        TopNinjaScan sr;
+        scanNinjaFileForLinkOrGraph(p, sub, candidates, false, sr);
+        if (sr.direct_link_edge) {
+          std::lock_guard<std::mutex> lk(found_mu);
+          if (!found) found = std::move(sr.direct_link_edge);
+          stop.store(true, std::memory_order_release);
+          break;
+        }
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+
+  if (found) return std::move(*found);
+  return Error::make(ErrorCode::NotFound,
+                     "could not locate link build edge for target '" + target +
+                         "' in '" + abs_out.string() + "'");
+}
+
+std::string sanitizeNinjaIdent(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-') out.push_back(c);
+    else out.push_back('_');
+  }
+  return out.empty() ? "target" : out;
+}
+
+std::optional<std::string> findLlvmvmIndexBinary() {
+  std::error_code ec;
+  fs::path self = fs::canonical("/proc/self/exe", ec);
+  if (!ec) {
+    fs::path sibling = self.parent_path() / "llvmvm-index";
+    if (access(sibling.c_str(), X_OK) == 0) return sibling.string();
+  }
+  return findExecutableOnPath("llvmvm-index");
+}
+
+int cmdBuildObjs(const std::vector<std::string>& args) {
+  std::string out_dir_opt = "out/LlvmVm";
+  std::string target;
+  std::string manifest_path;
+  std::string build_cmd;
+  bool reindex = false;
+  bool include_order_only = true;
+  bool dry_run = false;
+  bool keep_ninja_file = false;
+  bool json_output = false;
+  size_t jobs = 0;
+
+  for (size_t i = 0; i < args.size(); ++i) {
+    int tmp_int = 0;
+    const std::string& a = args[i];
+    if (a == "--out-dir" && i + 1 < args.size()) out_dir_opt = args[++i];
+    else if (a.starts_with("--out-dir=")) out_dir_opt = a.substr(10);
+    else if (a == "--target" && i + 1 < args.size()) target = args[++i];
+    else if (a.starts_with("--target=")) target = a.substr(9);
+    else if (a == "--manifest" && i + 1 < args.size()) manifest_path = args[++i];
+    else if (a.starts_with("--manifest=")) manifest_path = a.substr(11);
+    else if (a == "--build-cmd" && i + 1 < args.size()) build_cmd = args[++i];
+    else if (a == "--reindex") reindex = true;
+    else if (a == "--no-order-only") include_order_only = false;
+    else if (a == "--dry-run" || a == "-n") dry_run = true;
+    else if (a == "--keep-ninja-file") keep_ninja_file = true;
+    else if (a == "--json") json_output = true;
+    else if (parseKeyValIntFlag(args, i, "--jobs", tmp_int) ||
+             parseKeyValIntFlag(args, i, "-j", tmp_int)) {
+      if (tmp_int > 0) jobs = static_cast<size_t>(tmp_int);
+    } else if (a.size() > 2 && a.starts_with("-j") && parseIntOpt(a.substr(2), tmp_int)) {
+      if (tmp_int > 0) jobs = static_cast<size_t>(tmp_int);
+    } else if (a == "-h" || a == "--help") {
+      printUsage();
+      return 0;
+    } else if (!a.starts_with("-") && target.empty()) {
+      target = a;
+    }
+  }
+
+  auto emitError = [&](const std::string& msg) -> int {
+    if (json_output) {
+      json::Value o = json::Value::object();
+      o["ok"] = false;
+      o["error"] = msg;
+      std::cout << json::dump(o, 2) << "\n";
+    } else {
+      std::cerr << "Error: " << msg << "\n";
+    }
+    return 1;
+  };
+
+  if (target.empty()) {
+    return emitError("build-objs requires --target <name>.");
+  }
+
+  std::error_code ec;
+  fs::path abs_out = fs::weakly_canonical(out_dir_opt, ec);
+  if (ec) abs_out = fs::absolute(out_dir_opt, ec);
+
+  auto edge_res = findNinjaLinkEdge(abs_out, target);
+  if (!edge_res.ok()) {
+    return emitError(edge_res.error().message);
+  }
+  const NinjaLinkEdge& edge = edge_res.value();
+
+  // Deduplicate inputs while preserving raw Ninja escapes and deterministic order.
+  std::vector<std::string> primary_inputs;
+  primary_inputs.reserve(edge.explicit_inputs.size() + edge.implicit_inputs.size() +
+                         edge.solibs.size());
+  std::unordered_set<std::string> seen;
+  auto pushUnique = [&](const std::vector<std::string>& src, std::vector<std::string>& dst) {
+    for (const auto& tok : src) {
+      if (!tok.empty() && seen.insert(tok).second) dst.push_back(tok);
+    }
+  };
+  pushUnique(edge.explicit_inputs, primary_inputs);
+  pushUnique(edge.implicit_inputs, primary_inputs);
+  pushUnique(edge.solibs, primary_inputs);
+
+  std::vector<std::string> oo_inputs;
+  if (include_order_only) {
+    oo_inputs.reserve(edge.order_only_inputs.size());
+    pushUnique(edge.order_only_inputs, oo_inputs);
+  }
+
+  const std::string safe_name = sanitizeNinjaIdent(stripDotSlash(target));
+  const std::string wrapper_name =
+      "llvmvm_nolink_" + safe_name + "_" + std::to_string(getpid()) + ".ninja";
+  const fs::path wrapper_path = abs_out / wrapper_name;
+  const std::string phony_root = "__llvmvm_nolink_" + safe_name;
+
+  // Use `subninja build.ninja` (not `include build.ninja`) so both standard ninja and
+  // alternate Ninja-compatible build drivers load the graph cleanly without mutating scope,
+  // and chunk phony edges into <=256 inputs each to avoid single-line or ARG_MAX limits.
+  constexpr size_t kChunkSize = 256;
+  std::string ninja_src;
+  ninja_src.reserve(1024 + (primary_inputs.size() + oo_inputs.size()) * 64);
+  ninja_src.append("ninja_required_version = 1.7.2\nsubninja build.ninja\n");
+
+  std::vector<std::string> in_chunks;
+  for (size_t idx = 0; idx < primary_inputs.size(); idx += kChunkSize) {
+    std::string cname = phony_root + "_in_" + std::to_string(idx / kChunkSize);
+    in_chunks.push_back(cname);
+    ninja_src.append("build ").append(cname).append(": phony");
+    size_t end = std::min(primary_inputs.size(), idx + kChunkSize);
+    for (size_t k = idx; k < end; ++k) {
+      ninja_src.push_back(' ');
+      ninja_src.append(primary_inputs[k]);
+    }
+    ninja_src.push_back('\n');
+  }
+
+  std::vector<std::string> oo_chunks;
+  for (size_t idx = 0; idx < oo_inputs.size(); idx += kChunkSize) {
+    std::string cname = phony_root + "_oo_" + std::to_string(idx / kChunkSize);
+    oo_chunks.push_back(cname);
+    ninja_src.append("build ").append(cname).append(": phony");
+    size_t end = std::min(oo_inputs.size(), idx + kChunkSize);
+    for (size_t k = idx; k < end; ++k) {
+      ninja_src.push_back(' ');
+      ninja_src.append(oo_inputs[k]);
+    }
+    ninja_src.push_back('\n');
+  }
+
+  ninja_src.append("build ").append(phony_root).append(": phony");
+  for (const auto& c : in_chunks) ninja_src.append(" ").append(c);
+  if (!oo_chunks.empty()) {
+    ninja_src.append(" ||");
+    for (const auto& c : oo_chunks) ninja_src.append(" ").append(c);
+  }
+  ninja_src.push_back('\n');
+
+  if (!writeStringToFile(wrapper_path, ninja_src)) {
+    return emitError("failed to write temporary ninja wrapper '" + wrapper_path.string() + "'");
+  }
+
+  struct FileRemover {
+    fs::path path;
+    bool enabled = true;
+    ~FileRemover() {
+      if (enabled) {
+        std::error_code e2;
+        fs::remove(path, e2);
+      }
+    }
+  } remover{wrapper_path, !keep_ninja_file};
+
+  std::string cmd;
+  std::string run_cwd;
+  const std::string out_dir_str = abs_out.string();
+  if (build_cmd.empty()) {
+    std::string tool = "ninja";
+    if (auto an = findExecutableOnPath("autoninja")) tool = *an;
+    else if (auto nj = findExecutableOnPath("ninja")) tool = *nj;
+    cmd = shellQuote(tool) + " -C " + shellQuote(out_dir_str) +
+          " -f " + shellQuote(wrapper_name);
+    if (jobs > 0) cmd += " -j " + std::to_string(jobs);
+    if (dry_run) cmd += " -n";
+    cmd += " " + shellQuote(phony_root);
+  } else {
+    cmd = build_cmd;
+    const bool has_nf = (cmd.find("{ninja_file}") != std::string::npos ||
+                         cmd.find("{ninja_path}") != std::string::npos);
+    const bool has_t = (cmd.find("{targets}") != std::string::npos);
+    cmd = replaceAll(cmd, "{out_dir}", shellQuote(out_dir_str));
+    cmd = replaceAll(cmd, "{ninja_file}", shellQuote(wrapper_name));
+    cmd = replaceAll(cmd, "{ninja_path}", shellQuote(wrapper_path.string()));
+    cmd = replaceAll(cmd, "{targets}", shellQuote(phony_root));
+    if (!has_nf && !has_t) {
+      cmd += " -f " + shellQuote(wrapper_name);
+      if (jobs > 0) cmd += " -j " + std::to_string(jobs);
+      if (dry_run) cmd += " -n";
+      cmd += " " + shellQuote(phony_root);
+    }
+    run_cwd = out_dir_str;
+  }
+
+  if (!json_output) {
+    std::cout << "Building link inputs for '" << edge.output << "' ("
+              << edge.explicit_inputs.size() << " explicit, "
+              << edge.implicit_inputs.size() << " implicit, "
+              << edge.solibs.size() << " solibs, "
+              << oo_inputs.size() << " order-only; skipping '" << edge.rule << "')"
+              << (dry_run ? " [dry-run]" : "") << "...\n";
+  }
+
+  const auto t_build = std::chrono::steady_clock::now();
+  std::string build_out;
+  int rc = json_output ? runShellCommandInDir(run_cwd, cmd, build_out)
+                       : runShellCommandStreaming(run_cwd, cmd);
+  const double build_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_build).count();
+  if (rc != 0) {
+    std::string msg = "build-objs failed (exit " + std::to_string(rc) + ")";
+    if (!build_out.empty()) msg += ":\n" + build_out;
+    return emitError(msg);
+  }
+
+  bool did_reindex = false;
+  double reindex_ms = 0.0;
+  std::string final_manifest;
+  if (reindex && !dry_run) {
+    auto indexer = findLlvmvmIndexBinary();
+    if (!indexer) {
+      return emitError("could not locate 'llvmvm-index' next to llvmvm-ctl or on PATH");
+    }
+    if (manifest_path.empty()) {
+      std::string base = fs::path(stripDotSlash(edge.output)).filename().string();
+      final_manifest = (abs_out / (base + "-vm.llvmvm.manifest")).string();
+    } else {
+      final_manifest = manifest_path;
+    }
+    std::string idx_cmd = shellQuote(*indexer) + " --ninja-dir " + shellQuote(out_dir_str) +
+                          " --target " + shellQuote(target) + " -o " + shellQuote(final_manifest);
+    if (!json_output) {
+      std::cout << "Re-indexing manifest -> " << final_manifest << "...\n";
+    }
+    const auto t_idx = std::chrono::steady_clock::now();
+    std::string idx_out;
+    int irc = json_output ? runShellCommandInDir("", idx_cmd, idx_out)
+                          : runShellCommandStreaming("", idx_cmd);
+    reindex_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_idx).count();
+    if (irc != 0) {
+      std::string msg = "llvmvm-index failed (exit " + std::to_string(irc) + ")";
+      if (!idx_out.empty()) msg += ":\n" + idx_out;
+      return emitError(msg);
+    }
+    did_reindex = true;
+  }
+
+  if (json_output) {
+    json::Value o = json::Value::object();
+    o["ok"] = true;
+    o["out_dir"] = out_dir_str;
+    o["target"] = target;
+    o["link_output"] = edge.output;
+    o["link_rule"] = edge.rule;
+    o["source_ninja"] = edge.source_ninja;
+    o["explicit_inputs"] = static_cast<uint64_t>(edge.explicit_inputs.size());
+    o["implicit_inputs"] = static_cast<uint64_t>(edge.implicit_inputs.size());
+    o["solibs"] = static_cast<uint64_t>(edge.solibs.size());
+    o["order_only_inputs"] = static_cast<uint64_t>(oo_inputs.size());
+    o["dry_run"] = dry_run;
+    o["build_ms"] = std::round(build_ms * 100.0) / 100.0;
+    o["reindexed"] = did_reindex;
+    o["reindex_ms"] = std::round(reindex_ms * 100.0) / 100.0;
+    o["manifest_path"] = final_manifest;
+    std::cout << json::dump(o, 2) << "\n";
+  } else {
+    std::cout << "build-objs OK in " << std::fixed << std::setprecision(1) << build_ms << " ms";
+    if (did_reindex) std::cout << " (re-indexed in " << reindex_ms << " ms)";
+    std::cout << ".\n";
+  }
+  return 0;
 }
 
 bool isStalePchCompilerError(std::string_view stderr_text) {
@@ -3119,6 +3800,7 @@ int main(int argc, char** argv) {
   if (cmd == "ps") return cmdPs(args);
   if (cmd == "inspect") return cmdInspect(args);
   if (cmd == "swap") return cmdSwap(args);
+  if (cmd == "build-objs") return cmdBuildObjs(args);
   if (cmd == "compile") return cmdCompile(args);
   if (cmd == "compile-and-swap") return cmdCompileAndSwap(args);
   if (cmd == "rollback") return cmdRollback(args);

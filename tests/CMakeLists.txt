@@ -64,6 +64,7 @@ llvmvm_add_py_test(m1_index_chromium        integration/m1_index_chromium.py    
 llvmvm_add_py_test(m1_object_cache          integration/m1_object_cache.py          "integration;m1" 120)
 llvmvm_add_py_test(m1_objcache_invalidation integration/m1_objcache_invalidation.py "integration;m1" 120)
 llvmvm_add_py_test(m1_lazy_stubs_stress     integration/m1_lazy_stubs_stress.py     "integration;m1" 120)
+llvmvm_add_py_test(m1_build_objs            integration/m1_build_objs.py            "integration;m1" 120)
 
 # M2 Integration Gates
 llvmvm_add_py_test(m2_mt_hotswap_stress integration/m2_mt_hotswap_stress.py "integration;m2" 120)
