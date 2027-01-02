@@ -412,3 +412,27 @@ After an ABI-breaking header or IDL edit, distributed builds fan out compilation
 ### Acceptance Criteria
 - Starting a zygote with `--exclude-dirty <file>` skips loading listed dirty modules during initial preload, then cleanly loads their freshly rebuilt versions via `warmset-preload` / lazy resolution after the build completes with zero stale ABI usage.
 - Integration test verifying overlapping preload + header ABI change produces updated struct/behavior results with zero restart.
+
+---
+
+## FR-022: `.ninja_log` Preservation, Live `save_warmset` RPC, & Unchanged RO-Constant Identity Preservation
+
+- **Status:** In Progress
+- **Priority:** High
+
+### Problem
+Three practical workflow gaps surfaced during iterative multi-process and live-GUI runs:
+1. **Partial-graph `.ninja_log` truncation with custom `--build-cmd`:** Some external Ninja-compatible build runners invoked via `llvmvm-ctl build-objs --build-cmd` rewrite `<out-dir>/.ninja_log` to contain only the targets built in a partial incremental pass (e.g., `D_hot` under `--lazy-dirty`), stripping historical command-hash records for untouched targets and tripping the `.ninja_log` truncation guard on subsequent `--lazy-dirty` / `--write-dirty-list` runs.
+2. **Incomplete warmset capture for signal-terminated interactive processes:** `saveWarmsetFile()` currently runs only after normal `runMain()` return. Long-lived interactive GUI applications terminated via `SIGTERM` or `_exit()` skip the shutdown hook, failing to record the full loaded module set (~16k+ modules) for FR-012 fast parallel cold-boot preloading.
+3. **Cross-TU pointer identity for unchanged external read-only constants during hotswap:** Non-`unnamed_addr` external `const` globals (such as pointer-keyed registry tags, user-data keys, or type-erased callable policy tables) are currently re-allocated on every hotswap even when their bytes did not change, which can break pointer-equality lookups across translation units while still needing fresh versioning when their contents actually change.
+
+### Proposed Design
+1. **Atomic `.ninja_log` merge in `build-objs`:** Before invoking a custom `--build-cmd`, snapshot existing `<out-dir>/.ninja_log` entries (`output -> line`). After `--build-cmd` completes, if `.ninja_log` shrank, merge the newly written entries on top of the preserved snapshot and rewrite `.ninja_log` atomically.
+2. **Live `save_warmset` ControlServer RPC & CLI:** Wire a `save_warmset` JSON-RPC handler in `ControlServer` / `LLVMVM::makeControlServer()` calling thread-safe `JITEngine::exportWarmset()` atomically (available to both live direct-launch processes and persistent zygotes), and add `llvmvm-ctl save-warmset <pid> <path> [--min-modules N] [--json]`.
+3. **Live-`memcmp` RO-constant preservation (zero `.meta` / cache-salt bump):** In `extractModuleMetadata`, capture optional in-memory bytes for non-local, non-`unnamed_addr`, pointer-free `isConstant()` globals `<= 4 KiB` (kept in memory only, not serialized to `.meta`). In `MetadataStore::collectPreservedGlobals`, preserve `live.canonical_addr` iff `live.canonical_addr != nullptr && cand.size_bytes == live.size_bytes && std::memcmp(live.canonical_addr, cand_bytes, size) == 0`, preserving pointer identity when unchanged while still versioning edited constants immediately.
+
+### Acceptance Criteria
+- Running `build-objs --build-cmd` with a runner that truncates `.ninja_log` preserves prior entries atomically so subsequent `--lazy-dirty` dry-runs succeed cleanly.
+- `llvmvm-ctl save-warmset <pid> <path>` captures a live running process's loaded modules atomically without terminating it.
+- Hotswapping a module with an unchanged external non-`unnamed_addr` `const` global preserves its address (`&kConst`), while editing the constant's value versions it and returns the updated value.
+
