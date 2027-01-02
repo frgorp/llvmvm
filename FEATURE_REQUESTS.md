@@ -172,3 +172,73 @@ Android native C++ builds (`target_os = "android"`) suffer heavy shared-library 
 ### Acceptance Criteria
 - `llvmvm-ctl build-objs` supports `solink` shared-library targets (such as Android `lib*_library.so`) cleanly with `--skip-host-generators`.
 - Documented and tested prototype path for zero-link Android C++ iteration.
+
+---
+
+## FR-010: Zero-Config Incremental Warmset Auto-Growth (`--auto-grow-warmset`)
+
+- **Status:** Open
+- **Priority:** High
+
+### Problem
+Even with `llvmvm-ctl warmset-preload`, switching to a new test filter in a large binary still pays a cold lazy-JIT tail on the first run unless the user manually records and feeds a warmset back into the persistent zygote.
+
+### Proposed Design
+- Add `--auto-grow-warmset` (and optional `--auto-grow-min-modules=<N>`, default `25`) to `llvmvm zygote`.
+- When a forked worker exits cleanly (`rc == 0`) after lazily loading `>= N` modules not yet in the zygote's warmset, pass a compact delta warmset back to the parent zygote (via a temp file or internal channel) so the zygote absorbs those modules via idempotent `preloadWarmsetData()` between forks while single-threaded.
+
+### Acceptance Criteria
+- Running an un-preloaded test filter twice against the same `--auto-grow-warmset` zygote automatically preloads its modules after run 1 so run 2 executes with near-zero lazy module loads.
+- Single-threaded fork safety and zero leaked FDs preserved; integration test verifying automatic convergence.
+
+---
+
+## FR-011: Delegate Parent Test Launcher to Persistent Zygote
+
+- **Status:** Open
+- **Priority:** High
+
+### Problem
+Currently only `--single-process-tests` workers and eligible `--type=` child processes delegate to the persistent zygote. The parent test launcher process (e.g., `browser_tests-vm --gtest_filter=... --test-launcher-jobs=16`) still cold-boots a full VM from scratch on every invocation (~4–7s wasted before the first test worker even forks).
+
+### Proposed Design
+- When `LLVMVM_TEST_ZYGOTE_SOCK` is explicitly set (persistent zygote mode), allow the parent test launcher (and optionally `--gtest_list_tests`) to delegate to the persistent zygote as well.
+- Preserve `LLVMVM_TEST_ZYGOTE_SOCK` in the forked parent launcher's environment (stripping it only for `--single-process-tests` workers and `--type=` subprocesses, or gating via an explicit depth/role check to prevent recursion) so the delegated launcher's child workers continue delegating to the same zygote.
+
+### Acceptance Criteria
+- Parent launcher invocation delegates cleanly to the running persistent zygote with zero fork recursion, cutting multi-process test suite wall time by 4–7s per run.
+- Integration test verifying nested launcher -> worker -> subprocess delegation through one persistent zygote.
+
+---
+
+## FR-012: Parallel Pre-`main()` Warmset Preloading for Direct Launcher Boot (`chrome-vm`)
+
+- **Status:** Open
+- **Priority:** High
+
+### Problem
+Direct launcher invocations (such as `chrome-vm --enable-features=VerticalTabs`) lazily JITLink ~16k modules single-threaded on demand during startup (~55s cold headless boot), whereas `preloadWarmset()` links the same 16k modules across all CPU cores in ~14–16s.
+
+### Proposed Design
+- Support `--warmset <path>` / `--warmset-dir <dir>` (and `LLVMVM_PRELOAD_WARMSET` / `LLVMVM_PRELOAD_WARMSET_DIR`) in normal direct launcher mode (`llvmvm` auto-launcher and `llvmvm run`), invoking parallel `preloadWarmsetFiles()` before running constructors and `main()`.
+
+### Acceptance Criteria
+- Direct `chrome-vm` startup with a recorded warmset preloads in parallel across worker threads, cutting cold boot wall time significantly without affecting live `compile-and-swap` or child process launches.
+
+---
+
+## FR-013: Fast Interactive `-O0` Compile-and-Swap & `prewarm-pch` Presets
+
+- **Status:** Open
+- **Priority:** Medium
+
+### Problem
+Interactive UI/Views C++ files (e.g., `browser_view_tabbed_layout_impl.cc`) take ~14.3s on cold PCH and ~1.5s on warm PCH when compiled at `-O2` during `compile-and-swap`, because LLVM's `-O2` middle-end optimization pipeline dominates compile time for live UI iteration.
+
+### Proposed Design
+- Support clean interactive presets in `llvmvm-ctl prewarm-pch` (e.g., `--for-swap` matching `compile-and-swap`'s `--no-split-lto` flags and optional `--opt=0`) and verify `--opt=0` fast interactive compile-and-swap path for Views/Blink TUs.
+- Add `llvmvm-ctl merge-warmsets <out.warmset> <in1.warmset> [...]` helper to deduplicate and compact multi-role warmset directories into a single canonical warmset file.
+
+### Acceptance Criteria
+- `prewarm-pch --for-swap` produces a 100% cache hit for subsequent `compile-and-swap` runs, and `--opt=0` cuts interactive UI TU compile latency cleanly without breaking hotswap ABI checks.
+- `merge-warmsets` deduplicates modules/symbols deterministically with unit/integration coverage.
