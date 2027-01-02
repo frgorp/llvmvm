@@ -4882,6 +4882,89 @@ struct JITEngine::Impl {
     return std::nullopt;
   }
 
+  void stampLoadedModules() {
+    if (!manifest_ || !manifest_->isOpen()) return;
+    std::vector<ModuleId> loaded;
+    {
+      std::lock_guard<std::mutex> lock(mod_mu_);
+      for (const auto& [mid, ms] : mod_states_) {
+        if (ms.state == ModLoadState::Loaded) loaded.push_back(mid);
+      }
+    }
+    std::unordered_set<std::string> already_stamped;
+    {
+      std::lock_guard<std::mutex> lock(preload_mu_);
+      already_stamped.reserve(preloaded_files_.size());
+      for (const auto& entry : preloaded_files_) {
+        already_stamped.insert(entry.base_path);
+      }
+    }
+    std::vector<PreloadedFileEntry> to_add;
+    for (ModuleId mid : loaded) {
+      auto desc = manifest_->getModule(mid);
+      if (!desc) continue;
+      std::string base_path = baseModuleSourceFile(*desc);
+      if (!already_stamped.insert(base_path).second) continue;
+      to_add.push_back(makePreloadedEntry(*desc));
+    }
+    if (!to_add.empty()) {
+      std::lock_guard<std::mutex> lock(preload_mu_);
+      preloaded_files_.reserve(preloaded_files_.size() + to_add.size());
+      for (auto& e : to_add) preloaded_files_.push_back(std::move(e));
+    }
+  }
+
+  std::unordered_set<ModuleId> snapshotLoadedModuleIds() const {
+    std::unordered_set<ModuleId> out;
+    std::lock_guard<std::mutex> lock(mod_mu_);
+    out.reserve(mod_states_.size());
+    for (const auto& [mid, ms] : mod_states_) {
+      if (ms.state == ModLoadState::Loaded) out.insert(mid);
+    }
+    return out;
+  }
+
+  WarmsetData exportWarmsetDelta(
+      const std::unordered_set<ModuleId>& baseline_loaded,
+      const std::function<bool(std::string_view)>& skip_file) const {
+    WarmsetData ws;
+    if (!manifest_ || !manifest_->isOpen()) return ws;
+    std::vector<ModuleId> newly_loaded;
+    {
+      std::lock_guard<std::mutex> lock(mod_mu_);
+      for (const auto& [mid, ms] : mod_states_) {
+        if (ms.state == ModLoadState::Loaded && !baseline_loaded.count(mid)) {
+          newly_loaded.push_back(mid);
+        }
+      }
+    }
+    if (newly_loaded.empty()) return ws;
+    std::unordered_set<ModuleId> exported;
+    for (ModuleId mid : newly_loaded) {
+      auto desc = manifest_->getModule(mid);
+      if (!desc || (skip_file && skip_file(desc->file_path))) continue;
+      exported.insert(mid);
+      ws.module_canonical_ids.push_back(std::move(desc->canonical_id));
+    }
+    if (exported.empty()) return ws;
+    {
+      std::lock_guard<std::mutex> lock(lazy_mu_);
+      for (size_t i = 0; i < lazy_slots_.size(); ++i) {
+        const auto& info = lazy_slots_[i];
+        if (info.canonical_name.empty() || !exported.count(info.module_id)) continue;
+        void* target = trampolines_->getTarget(static_cast<SlotId>(i));
+        if (target && !trampolines_->isLazyStub(target)) {
+          ws.resolved_symbols.push_back(info.canonical_name.str());
+        }
+      }
+    }
+    for (auto* v : {&ws.module_canonical_ids, &ws.resolved_symbols}) {
+      std::sort(v->begin(), v->end());
+      v->erase(std::unique(v->begin(), v->end()), v->end());
+    }
+    return ws;
+  }
+
   WarmsetData exportWarmset(
       const std::function<bool(std::string_view)>& skip_file) const {
     WarmsetData ws;
@@ -5615,10 +5698,27 @@ WarmsetData JITEngine::exportWarmset(
   return impl_->exportWarmset(skip_file);
 }
 
+std::unordered_set<ModuleId> JITEngine::snapshotLoadedModuleIds() const {
+  if (!impl_->initialized_) return {};
+  return impl_->snapshotLoadedModuleIds();
+}
+
+WarmsetData JITEngine::exportWarmsetDelta(
+    const std::unordered_set<ModuleId>& baseline_loaded,
+    const std::function<bool(std::string_view file_path)>& skip_file) const {
+  if (!impl_->initialized_) return {};
+  return impl_->exportWarmsetDelta(baseline_loaded, skip_file);
+}
+
 WarmsetPreloadStats JITEngine::preloadWarmset(const WarmsetData& ws) {
   if (!impl_->initialized_) return {};
   Impl::ForkReadGuard fork_guard(impl_->fork_mu_);
   return impl_->preloadWarmset(ws);
+}
+
+void JITEngine::stampLoadedModules() {
+  if (!impl_->initialized_) return;
+  impl_->stampLoadedModules();
 }
 
 bool JITEngine::hasStalePreloadedFiles() const {

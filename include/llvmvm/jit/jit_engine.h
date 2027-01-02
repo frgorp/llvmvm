@@ -166,11 +166,22 @@ class JITEngine {
   WarmsetData exportWarmset(
       const std::function<bool(std::string_view file_path)>& skip_file = {}) const;
 
+  // Snapshots all currently loaded ModuleIds and exports ONLY modules loaded since
+  // `baseline_loaded` (O(delta) for --auto-grow-warmset).
+  std::unordered_set<ModuleId> snapshotLoadedModuleIds() const;
+  WarmsetData exportWarmsetDelta(
+      const std::unordered_set<ModuleId>& baseline_loaded,
+      const std::function<bool(std::string_view file_path)>& skip_file = {}) const;
+
   // Loads, links, and relocates every known module in `ws` and points its trampoline slots
   // directly at the linked bodies, so children forked afterwards share the result
   // copy-on-write. Never runs guest constructors, never fails on stale entries, and joins all
   // of its worker threads before returning. Call before fork() with no guest code running.
   WarmsetPreloadStats preloadWarmset(const WarmsetData& ws);
+
+  // Records file stamps for any currently loaded modules not yet tracked in preloaded_files_
+  // (e.g. transitive modules pulled in by --checkpoint-after-ctors).
+  void stampLoadedModules();
 
   // True if any source file loaded by preloadWarmset() changed or disappeared since.
   bool hasStalePreloadedFiles() const;

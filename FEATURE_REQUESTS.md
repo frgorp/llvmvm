@@ -123,7 +123,7 @@ Two build-integration frictions surfaced during multi-cycle benchmarks:
 
 ## FR-007: Incremental Warmset Growth & Post-Init Unit-Test Checkpointing
 
-- **Status:** In Progress (incremental `preload_warmset` RPC + CLI landed; `--checkpoint-after-ctors` open)
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -177,7 +177,7 @@ Android native C++ builds (`target_os = "android"`) suffer heavy shared-library 
 
 ## FR-010: Zero-Config Incremental Warmset Auto-Growth (`--auto-grow-warmset`)
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -195,7 +195,7 @@ Even with `llvmvm-ctl warmset-preload`, switching to a new test filter in a larg
 
 ## FR-011: Delegate Parent Test Launcher to Persistent Zygote
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -213,7 +213,7 @@ Currently only `--single-process-tests` workers and eligible `--type=` child pro
 
 ## FR-012: Parallel Pre-`main()` Warmset Preloading for Direct Launcher Boot (`chrome-vm`)
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** High
 
 ### Problem

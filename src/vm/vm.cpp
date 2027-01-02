@@ -912,17 +912,37 @@ Result<int> LLVMVM::runMain(int argc, char** argv) {
   // 1. Materialize and execute static constructors in strict (priority, link_order) order.
   //    In Chromium test binaries, prune unrelated *_unittest/*_browsertest/*_apitest ctors
   //    for --gtest_filter runs and for child subprocesses (--type=zygote/renderer/gpu/utility).
-  const auto allowed_ctors = computeAllowedCtorModules(*manifest_, cfg_, argc, argv);
-  const auto* allowed_ptr = allowed_ctors.has_value() ? &(*allowed_ctors) : nullptr;
-  if (cfg_.tier_policy == TierPolicy::Tier1Only) {
-    if (auto err = jit_->materializeConstructors(init_runner_.get(), allowed_ptr); err) {
-      return err;
+  //    If the parent zygote already executed runtime constructors via --checkpoint-after-ctors,
+  //    subtract `checkpointed_ctor_modules_` so only remaining (e.g. test-registration) ctors run.
+  auto allowed_ctors = computeAllowedCtorModules(*manifest_, cfg_, argc, argv);
+  if (!checkpointed_ctor_modules_.empty()) {
+    if (!allowed_ctors.has_value()) {
+      std::unordered_set<ModuleId> remaining;
+      for (const auto& c : manifest_->getConstructors()) {
+        if (!checkpointed_ctor_modules_.contains(c.module_id)) {
+          remaining.insert(c.module_id);
+        }
+      }
+      allowed_ctors = std::move(remaining);
+    } else {
+      for (ModuleId mid : checkpointed_ctor_modules_) {
+        allowed_ctors->erase(mid);
+      }
     }
-  } else {
-    for (const auto& ctor : manifest_->getConstructors()) {
-      if (allowed_ptr && !allowed_ptr->contains(ctor.module_id)) continue;
-      if (auto err = materializeModuleForActivePolicy(ctor.module_id); err) {
+  }
+  const auto* allowed_ptr = allowed_ctors.has_value() ? &(*allowed_ctors) : nullptr;
+  const bool need_ctor_load = !allowed_ptr || !allowed_ptr->empty();
+  if (need_ctor_load) {
+    if (cfg_.tier_policy == TierPolicy::Tier1Only) {
+      if (auto err = jit_->materializeConstructors(init_runner_.get(), allowed_ptr); err) {
         return err;
+      }
+    } else {
+      for (const auto& ctor : manifest_->getConstructors()) {
+        if (allowed_ptr && !allowed_ptr->contains(ctor.module_id)) continue;
+        if (auto err = materializeModuleForActivePolicy(ctor.module_id); err) {
+          return err;
+        }
       }
     }
   }
@@ -1018,6 +1038,65 @@ Result<jit::WarmsetPreloadStats> LLVMVM::preloadWarmsetData(const jit::WarmsetDa
   return jit_->preloadWarmset(ws);
 }
 
+Error LLVMVM::runRuntimeConstructorsCheckpoint() {
+  if (!initialized_) {
+    if (auto err = initialize(); err) return err;
+  }
+  const auto ctors = manifest_->getConstructors();
+  if (ctors.empty()) return Error::success();
+
+  // Partition into runtime-only constructors (priority < 65535 or non-test-registration TUs),
+  // strictly excluding *_unittest / *_browsertest / *_apitest test-registration ctors.
+  std::unordered_set<ModuleId> runtime_mods;
+  jit::WarmsetData ctor_ws;
+  for (const auto& c : ctors) {
+    auto desc = manifest_->getModule(c.module_id);
+    if (c.priority < 65535 || !desc.has_value() || !isTestRegistrationFile(desc->file_path)) {
+      if (runtime_mods.insert(c.module_id).second && desc.has_value()) {
+        ctor_ws.module_canonical_ids.push_back(desc->canonical_id);
+      }
+    }
+  }
+  if (runtime_mods.empty()) return Error::success();
+
+  // Preload & stamp runtime ctor modules first so --hotswap-on-stale tracks edits to them too.
+  if (!ctor_ws.module_canonical_ids.empty()) {
+    (void)jit_->preloadWarmset(ctor_ws);
+  }
+
+  if (cfg_.tier_policy == TierPolicy::Tier1Only) {
+    if (auto err = jit_->materializeConstructors(init_runner_.get(), &runtime_mods); err) {
+      return err;
+    }
+  } else {
+    for (const auto& ctor : ctors) {
+      if (!runtime_mods.contains(ctor.module_id)) continue;
+      if (auto err = materializeModuleForActivePolicy(ctor.module_id); err) {
+        return err;
+      }
+    }
+  }
+
+  if (auto err = init_runner_->runPendingConstructors(
+          [this](const std::string& sym) -> void* {
+            return resolveGuestOrExternalSymbol(sym);
+          });
+      err) {
+    return err;
+  }
+
+  checkpointed_ctor_modules_ = std::move(runtime_mods);
+  // Stamp any transitive helper modules pulled in during constructor execution so
+  // --hotswap-on-stale tracks edits to them too.
+  jit_->stampLoadedModules();
+  if (cfg_.verbose) {
+    std::cerr << "[llvmvm:zygote] checkpointed " << checkpointed_ctor_modules_.size()
+              << " runtime ctor module(s) (" << init_runner_->executedCount()
+              << " ctor(s) executed)\n";
+  }
+  return Error::success();
+}
+
 Error LLVMVM::recordWarmsetToDir(const std::string& dir, ProcessRole role_hint) const {
   if (dir.empty()) return Error::success();
   // Read live /proc/self/cmdline so children forked by an inner zygote (which rewrite
@@ -1052,20 +1131,11 @@ Error LLVMVM::recordWarmsetToDir(const std::string& dir, ProcessRole role_hint) 
   return saveWarmsetFile(out_path, /*min_bitcode_modules=*/1);
 }
 
-Error LLVMVM::saveWarmsetFile(const std::string& path, size_t min_bitcode_modules) const {
-  if (!initialized_ || !jit_) {
-    return Error::make(ErrorCode::InternalError, "cannot save warmset before VM initialize");
-  }
-  jit::WarmsetData ws = jit_->exportWarmset(
-      [](std::string_view file_path) { return isTestRegistrationFile(file_path); });
-  if (ws.module_canonical_ids.size() < min_bitcode_modules) {
-    if (cfg_.verbose) {
-      std::cerr << "[llvmvm] skipping warmset save (" << ws.module_canonical_ids.size()
-                << " < " << min_bitcode_modules << " modules)\n";
-    }
-    return Error::success();
-  }
+namespace {
 
+Error writeWarmsetDataAtomic(const std::string& path,
+                             const jit::WarmsetData& ws,
+                             bool verbose) {
   std::filesystem::path out_p(path);
   std::error_code ec;
   if (!out_p.parent_path().empty()) {
@@ -1100,12 +1170,45 @@ Error LLVMVM::saveWarmsetFile(const std::string& path, size_t min_bitcode_module
                        "failed to atomically rename warmset file to '" + path +
                            "': " + ec.message());
   }
-  if (cfg_.verbose) {
+  if (verbose) {
     std::cerr << "[llvmvm] saved warmset '" << path << "' ("
               << ws.module_canonical_ids.size() << " modules, "
               << ws.resolved_symbols.size() << " symbols)\n";
   }
   return Error::success();
+}
+
+}  // namespace
+
+Error LLVMVM::saveWarmsetFile(const std::string& path, size_t min_bitcode_modules) const {
+  if (!initialized_ || !jit_) {
+    return Error::make(ErrorCode::InternalError, "cannot save warmset before VM initialize");
+  }
+  jit::WarmsetData ws = jit_->exportWarmset(
+      [](std::string_view file_path) { return isTestRegistrationFile(file_path); });
+  if (ws.module_canonical_ids.size() < min_bitcode_modules) {
+    if (cfg_.verbose) {
+      std::cerr << "[llvmvm] skipping warmset save (" << ws.module_canonical_ids.size()
+                << " < " << min_bitcode_modules << " modules)\n";
+    }
+    return Error::success();
+  }
+  return writeWarmsetDataAtomic(path, ws, cfg_.verbose);
+}
+
+Error LLVMVM::saveWarmsetDeltaFile(const std::string& path,
+                                   const std::unordered_set<ModuleId>& baseline_loaded,
+                                   size_t min_new_modules) const {
+  if (!initialized_ || !jit_) {
+    return Error::make(ErrorCode::InternalError, "cannot save warmset delta before VM initialize");
+  }
+  jit::WarmsetData ws = jit_->exportWarmsetDelta(
+      baseline_loaded,
+      [](std::string_view file_path) { return isTestRegistrationFile(file_path); });
+  if (ws.module_canonical_ids.size() < min_new_modules) {
+    return Error::success();
+  }
+  return writeWarmsetDataAtomic(path, ws, cfg_.verbose);
 }
 
 bool LLVMVM::isWarmsetStale() const {

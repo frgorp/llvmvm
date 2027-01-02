@@ -99,6 +99,7 @@ llvmvm_add_py_test(m3_test_zygote                integration/m3_test_zygote.py  
 llvmvm_add_py_test(m3_subproc_zygote             integration/m3_subproc_zygote.py             "integration;m3" 120)
 llvmvm_add_py_test(m3_zygote_hotswap             integration/m3_zygote_hotswap.py             "integration;m3" 120)
 llvmvm_add_py_test(m3_overlay_and_warmset        integration/m3_overlay_and_warmset.py        "integration;m3" 120)
+llvmvm_add_py_test(m3_checkpoint_and_launcher    integration/m3_checkpoint_and_launcher.py    "integration;m3" 120)
 llvmvm_add_py_test(m3_jit_symbols                integration/m3_jit_symbols.py                "integration;m3" 120)
 
 # M4 Chromium End-to-End Gates

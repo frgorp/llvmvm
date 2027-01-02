@@ -40,8 +40,9 @@ void printUsage(const char* prog) {
       << "             [--extra-warmset <ws> ...] [--warmset-dir <dir> ...]\n"
       << "             [--overlay-dir <dir>] [--virtual-exe <p>] [--parent-pid <pid>]\n"
       << "             [--idle-timeout <sec>] [--exit-on-stale] [--hotswap-on-stale]\n"
-      << "             [--control] [--share-subproc-zygote] [--session <id>]\n"
-      << "             [--control-dir <dir>] [vm_options...]\n"
+      << "             [--checkpoint-after-ctors] [--auto-grow-warmset]\n"
+      << "             [--auto-grow-min-modules=<N>] [--control] [--share-subproc-zygote]\n"
+      << "             [--session <id>] [--control-dir <dir>] [vm_options...]\n"
       << "  " << prog << " version | --help\n"
       << "\nAuto-discovering Launcher Mode:\n"
       << "  If <self_exe>.llvmvm.manifest exists next to this binary (e.g. out/LlvmVm/chrome-vm),\n"
@@ -50,6 +51,7 @@ void printUsage(const char* prog) {
       << "  LLVMVM_SUBPROC_ZYGOTE=0 to disable child subprocess zygote delegation,\n"
       << "  LLVMVM_SUBPROC_ZYGOTE_SOCK=<sock> to delegate eligible --type=<role> subprocesses,\n"
       << "  LLVMVM_OBJ_OVERLAY_DIR=<dir> to overlay compiled .o files before manifest baseDir,\n"
+      << "  LLVMVM_PRELOAD_WARMSET=<path> / LLVMVM_PRELOAD_WARMSET_DIR=<dir> for direct parallel boot,\n"
       << "  LLVMVM_WARMSET_PATH=<path> / LLVMVM_WARMSET_DIR=<dir> to override warmset loading,\n"
       << "  LLVMVM_RECORD_WARMSET=<path> or LLVMVM_RECORD_WARMSET_DIR=<dir> to record warmsets.\n"
       << "\nOptions:\n"
@@ -61,6 +63,8 @@ void printUsage(const char* prog) {
       << "  --no-jit-fallback           Disallow Tier 1 fallback for inline asm in Tier 0\n"
       << "  --cache-dir=<dir>           Persistent disk object cache directory\n"
       << "  --overlay-dir=<dir>         Isolated object overlay directory (also LLVMVM_OBJ_OVERLAY_DIR)\n"
+      << "  --warmset=<path>            Preload warmset in parallel before main() (also LLVMVM_PRELOAD_WARMSET)\n"
+      << "  --warmset-dir=<dir>         Preload all *.warmset in dir before main() (also LLVMVM_PRELOAD_WARMSET_DIR)\n"
       << "  --no-cache                  Disable persistent disk object cache\n"
       << "  --threads=<N> / -j <N>      Parallel JIT compile threads (0 = auto)\n"
       << "  --opt=<0|1|2|3>             CodeGen optimization level (default: 1)\n"
@@ -128,6 +132,21 @@ void applyEnvOverrides(llvmvm::VMConfig& cfg) {
   if (const char* ov = std::getenv("LLVMVM_OBJ_OVERLAY_DIR"); ov && *ov) {
     cfg.obj_overlay_dir = ov;
   }
+  auto appendColonPaths = [](const char* env_val, std::vector<std::string>& out) {
+    if (!env_val || !*env_val) return;
+    std::string_view sv(env_val);
+    size_t pos = 0;
+    while (pos <= sv.size()) {
+      size_t next = sv.find(':', pos);
+      std::string_view part =
+          (next == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, next - pos);
+      if (!part.empty()) out.emplace_back(part);
+      if (next == std::string_view::npos) break;
+      pos = next + 1;
+    }
+  };
+  appendColonPaths(std::getenv("LLVMVM_PRELOAD_WARMSET"), cfg.preload_warmset_paths);
+  appendColonPaths(std::getenv("LLVMVM_PRELOAD_WARMSET_DIR"), cfg.preload_warmset_dirs);
   if (const char* ctrl = std::getenv("LLVMVM_DISABLE_CONTROL"); ctrl && std::string_view(ctrl) == "1") {
     cfg.enable_control_server = false;
   }
@@ -148,6 +167,46 @@ void applyEnvOverrides(llvmvm::VMConfig& cfg) {
   }
   if (const char* thr = std::getenv("LLVMVM_COMPILE_THREADS"); thr && *thr) {
     cfg.compile_threads = static_cast<uint32_t>(std::strtoul(thr, nullptr, 10));
+  }
+}
+
+void preloadDirectWarmsetsIfConfigured(llvmvm::LLVMVM& vm,
+                                       const std::vector<std::string>& paths,
+                                       const std::vector<std::string>& dirs,
+                                       bool verbose) {
+  if (paths.empty() && dirs.empty()) return;
+  std::vector<std::string> files;
+  std::error_code ec;
+  for (const auto& p : paths) {
+    if (!p.empty() && std::filesystem::exists(p, ec)) {
+      if (std::filesystem::is_directory(p, ec)) {
+        auto dir_files = llvmvm::listWarmsetFilesInDir(p);
+        files.insert(files.end(), dir_files.begin(), dir_files.end());
+      } else {
+        files.push_back(p);
+      }
+    }
+  }
+  for (const auto& d : dirs) {
+    auto dir_files = llvmvm::listWarmsetFilesInDir(d);
+    files.insert(files.end(), dir_files.begin(), dir_files.end());
+  }
+  if (files.empty()) return;
+  auto ws_res = vm.preloadWarmsetFiles(files);
+  if (!ws_res.ok()) {
+    if (verbose) {
+      std::cerr << "[llvmvm] warning: direct warmset preload failed: "
+                << ws_res.error().message << "\n";
+    }
+  } else if (verbose) {
+    const auto& s = ws_res.value();
+    std::cerr << "[llvmvm] direct preloaded warmset (" << files.size()
+              << " file(s)): requested=" << s.requested_modules
+              << " matched=" << s.matched_modules
+              << " materialized=" << s.materialized_modules
+              << " linked=" << s.linked_modules
+              << " upgraded_slots=" << s.upgraded_slots
+              << " elapsed=" << s.elapsed_ms << "ms\n";
   }
 }
 
@@ -256,6 +315,18 @@ int runZygoteSubcommand(int argc, char** argv, llvmvm::VMConfig base_cfg) {
       opts.exit_on_stale = true;
     } else if (arg == "--hotswap-on-stale") {
       opts.hotswap_on_stale = true;
+    } else if (arg == "--checkpoint-after-ctors") {
+      opts.checkpoint_after_ctors = true;
+    } else if (arg == "--auto-grow-warmset") {
+      opts.auto_grow_warmset = true;
+    } else if (arg == "--auto-grow-min-modules") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.auto_grow_min_modules =
+          static_cast<size_t>(std::strtoull(std::string(v).c_str(), nullptr, 10));
+    } else if (arg.starts_with("--auto-grow-min-modules=")) {
+      opts.auto_grow_min_modules =
+          static_cast<size_t>(std::strtoull(std::string(arg.substr(24)).c_str(), nullptr, 10));
     } else if (arg == "--control") {
       opts.enable_control = true;
     } else if (arg == "--share-subproc-zygote") {
@@ -398,10 +469,10 @@ int main(int argc, char** argv) {
       }
     };
 
-    // 1a. Thin client fast path (before VM initialization!): delegate --single-process-tests
-    //     child to the pre-linked test zygote via ZYG2 SCM_RIGHTS.
-    if (!tz_disabled && !tz_sock.empty() && has_single_process_tests &&
-        !has_type_flag && !has_gtest_list_tests) {
+    // 1a. Thin client fast path (before VM initialization!): delegate top-level test
+    //     launchers, --gtest_list_tests, and --single-process-tests workers whenever
+    //     LLVMVM_TEST_ZYGOTE_SOCK is set (FR-011).
+    if (!tz_disabled && !tz_sock.empty() && !has_type_flag) {
       tryDelegateToZygote(tz_sock);
       // On stale warmset or unreachable zygote, fall through to normal local execution.
     }
@@ -515,6 +586,12 @@ int main(int argc, char** argv) {
 
     const llvmvm::ProcessRole launcher_role = cfg.role;
     const bool verbose_flag = cfg.verbose;
+    const auto direct_ws_paths = cfg.preload_warmset_paths;
+    const auto direct_ws_dirs = cfg.preload_warmset_dirs;
+    const bool is_subproc_role = (launcher_role == llvmvm::ProcessRole::Zygote ||
+                                  launcher_role == llvmvm::ProcessRole::Renderer ||
+                                  launcher_role == llvmvm::ProcessRole::Gpu ||
+                                  launcher_role == llvmvm::ProcessRole::Utility);
     llvmvm::LLVMVM vm(std::move(cfg));
 
     if (spawned_zygote_pid > 0) {
@@ -533,6 +610,9 @@ int main(int argc, char** argv) {
         if (set_subproc_sock_env) unsetenv("LLVMVM_SUBPROC_ZYGOTE_SOCK");
         terminateAndReapZygote(spawned_zygote_pid, spawned_zygote_sock);
       }
+    } else if (!is_subproc_role && (!direct_ws_paths.empty() || !direct_ws_dirs.empty())) {
+      // FR-012: Parallel pre-main() warmset preloading for direct browser/standalone launches.
+      preloadDirectWarmsetsIfConfigured(vm, direct_ws_paths, direct_ws_dirs, verbose_flag);
     }
 
     auto res = vm.runMain(argc, argv);
@@ -544,10 +624,6 @@ int main(int argc, char** argv) {
     const int rc = res.value();
 
     // 3. Auto-record `.warmset` on clean exit for future multi-process runs.
-    const bool is_subproc_role = (launcher_role == llvmvm::ProcessRole::Zygote ||
-                                  launcher_role == llvmvm::ProcessRole::Renderer ||
-                                  launcher_role == llvmvm::ProcessRole::Gpu ||
-                                  launcher_role == llvmvm::ProcessRole::Utility);
     if (rc == 0) {
       if (const char* rec_dir_env = std::getenv("LLVMVM_RECORD_WARMSET_DIR");
           rec_dir_env && *rec_dir_env) {
@@ -680,6 +756,18 @@ int main(int argc, char** argv) {
       std::string_view v;
       if (!requireVal(arg, v)) return 2;
       cfg.obj_overlay_dir = std::string(v);
+    } else if (arg.starts_with("--warmset=")) {
+      cfg.preload_warmset_paths.emplace_back(arg.substr(10));
+    } else if (arg == "--warmset") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      cfg.preload_warmset_paths.emplace_back(v);
+    } else if (arg.starts_with("--warmset-dir=")) {
+      cfg.preload_warmset_dirs.emplace_back(arg.substr(14));
+    } else if (arg == "--warmset-dir") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      cfg.preload_warmset_dirs.emplace_back(v);
     } else if (arg == "--no-cache") {
       cfg.enable_object_cache = false;
     } else if (arg == "-j" || arg == "--threads") {
@@ -790,7 +878,14 @@ int main(int argc, char** argv) {
   }
 
   const bool verbose_flag = cfg.verbose;
+  const auto direct_ws_paths = cfg.preload_warmset_paths;
+  const auto direct_ws_dirs = cfg.preload_warmset_dirs;
+  const bool allow_direct_ws =
+      (cfg.role == llvmvm::ProcessRole::Standalone || cfg.role == llvmvm::ProcessRole::Browser);
   llvmvm::LLVMVM vm(std::move(cfg));
+  if (allow_direct_ws && (!direct_ws_paths.empty() || !direct_ws_dirs.empty())) {
+    preloadDirectWarmsetsIfConfigured(vm, direct_ws_paths, direct_ws_dirs, verbose_flag);
+  }
   auto res = vm.runMain(argc, argv);
   if (!res.ok()) {
     std::cerr << "[llvmvm] error: " << res.error().message << "\n";

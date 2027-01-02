@@ -52,7 +52,16 @@ class LLVMVM : public hotswap::ISwapBackend {
   Result<jit::WarmsetPreloadStats> preloadWarmsetFile(const std::string& path);
   Result<jit::WarmsetPreloadStats> preloadWarmsetFiles(const std::vector<std::string>& paths);
   Result<jit::WarmsetPreloadStats> preloadWarmsetData(const jit::WarmsetData& ws);
+  // Runs runtime-only static constructors once in a pre-main() zygote (excluding test
+  // registration files), stamping their modules for --hotswap-on-stale and skipping them
+  // in subsequent forked children's runMain().
+  Error runRuntimeConstructorsCheckpoint();
   Error saveWarmsetFile(const std::string& path, size_t min_bitcode_modules = 1000) const;
+  // Exports ONLY newly loaded non-test modules since `baseline_loaded` (O(delta)).
+  // Writes `path` atomically if the delta has at least `min_new_modules` modules.
+  Error saveWarmsetDeltaFile(const std::string& path,
+                             const std::unordered_set<ModuleId>& baseline_loaded,
+                             size_t min_new_modules) const;
   Error recordWarmsetToDir(const std::string& dir,
                            ProcessRole role_hint = ProcessRole::Standalone) const;
   bool isWarmsetStale() const;
@@ -141,6 +150,7 @@ class LLVMVM : public hotswap::ISwapBackend {
   std::unique_ptr<hotswap::ControlServer> control_;
   bool passive_control_ = false;
   std::vector<void (*)()> deferred_swap_ctors_;
+  std::unordered_set<ModuleId> checkpointed_ctor_modules_;
 
   mutable std::mutex vm_mu_;
   std::unordered_set<ModuleId> tier0_loaded_modules_;

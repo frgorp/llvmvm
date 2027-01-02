@@ -76,6 +76,20 @@ int countProcessThreads() {
   return count;
 }
 
+std::unordered_set<int> listOpenNonStdioFds() {
+  std::unordered_set<int> fds;
+  DIR* dir = opendir("/proc/self/fd");
+  if (!dir) return fds;
+  const int dfd = dirfd(dir);
+  while (struct dirent* ent = readdir(dir)) {
+    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+    int fd = std::atoi(ent->d_name);
+    if (fd >= 3 && fd != dfd) fds.insert(fd);
+  }
+  closedir(dir);
+  return fds;
+}
+
 bool waitForSingleThreaded(int max_wait_ms, int& out_threads) {
   const auto deadline = Clock::now() + std::chrono::milliseconds(max_wait_ms);
   while (true) {
@@ -298,23 +312,55 @@ RecvReqStatus recvClientRequest(int cfd, ClientRequest& req) {
   return RecvReqStatus::Ok;
 }
 
+bool isParentLauncherArgv(const std::vector<std::string>& argv) {
+  for (size_t i = 1; i < argv.size(); ++i) {
+    std::string_view a(argv[i]);
+    if (a == "--single-process-tests" || a == "--gtest_list_tests" ||
+        a == "--type" || a.starts_with("--type=")) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void applyChildEnvironment(const std::vector<std::string>& envp,
+                           const std::vector<std::string>& child_argv,
                            bool allow_subproc_roles,
                            const std::string& self_socket_path) {
   clearenv();
   bool subproc_disabled = false;
+  int launcher_depth = 0;
+  std::string incoming_test_sock;
   for (const auto& kv : envp) {
     size_t eq = kv.find('=');
     if (eq == std::string::npos || eq == 0) continue;
     std::string key = kv.substr(0, eq);
-    if (key == "LLVMVM_TEST_ZYGOTE_SOCK") continue;
     const char* val = kv.c_str() + eq + 1;
+    if (key == "LLVMVM_TEST_ZYGOTE_SOCK") {
+      incoming_test_sock = val;
+      continue;
+    }
+    if (key == "LLVMVM_ZYGOTE_LAUNCHER_DEPTH") {
+      launcher_depth = std::atoi(val);
+      continue;
+    }
     if (key == "LLVMVM_SUBPROC_ZYGOTE" && std::string_view(val) == "0") {
       subproc_disabled = true;
     }
     setenv(key.c_str(), val, 1);
   }
   unsetenv("LLVMVM_TEST_ZYGOTE_SOCK");
+  unsetenv("LLVMVM_ZYGOTE_LAUNCHER_DEPTH");
+
+  // FR-011: When delegating a top-level parent test launcher (not --single-process-tests,
+  // not --gtest_list_tests, not --type=...), preserve LLVMVM_TEST_ZYGOTE_SOCK so the
+  // launcher's child test workers delegate to the same persistent zygote. The depth guard
+  // strictly bounds nesting to 1 so an unexpected self-exec can never recurse infinitely.
+  if (isParentLauncherArgv(child_argv) && launcher_depth < 1 && !incoming_test_sock.empty()) {
+    setenv("LLVMVM_TEST_ZYGOTE_SOCK", incoming_test_sock.c_str(), 1);
+    setenv("LLVMVM_ZYGOTE_LAUNCHER_DEPTH", std::to_string(launcher_depth + 1).c_str(), 1);
+  }
+
   if (allow_subproc_roles && !subproc_disabled && !self_socket_path.empty()) {
     setenv("LLVMVM_SUBPROC_ZYGOTE_SOCK", self_socket_path.c_str(), 0);
   }
@@ -324,6 +370,7 @@ struct ActiveWorker {
   pid_t pid = -1;
   int client_fd = -1;
   std::optional<Clock::time_point> kill_deadline;
+  std::string delta_warmset_path;
 };
 
 }  // namespace
@@ -354,6 +401,10 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
   VMConfig vm_cfg = opts.vm_cfg;
   vm_cfg.enable_control_server = false;
   vm_cfg.role = ProcessRole::Standalone;
+  if (opts.checkpoint_after_ctors && vm_cfg.guest_argv.empty() &&
+      !vm_cfg.virtual_exe_path.empty()) {
+    vm_cfg.guest_argv.push_back(vm_cfg.virtual_exe_path);
+  }
 
   LLVMVM vm(std::move(vm_cfg));
   if (auto err = vm.initialize(); err) {
@@ -390,6 +441,34 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
                 << " upgraded_slots=" << s.upgraded_slots
                 << " skipped_errors=" << s.skipped_errors
                 << " elapsed=" << s.elapsed_ms << "ms\n";
+    }
+  }
+
+  // Optional FR-007b checkpoint: execute runtime-only static constructors once in the zygote
+  // before listen()/fork(), verifying single-threaded & open-FD safety immediately after.
+  if (opts.checkpoint_after_ctors) {
+    const auto fds_before = listOpenNonStdioFds();
+    if (auto ck_err = vm.runRuntimeConstructorsCheckpoint(); ck_err) {
+      std::cerr << "[llvmvm:zygote] error: --checkpoint-after-ctors failed: "
+                << ck_err.message << "\n";
+      return 2;
+    }
+    int ck_threads = 0;
+    if (!waitForSingleThreaded(1000, ck_threads)) {
+      std::cerr << "[llvmvm:zygote] error: refusing --checkpoint-after-ctors: runtime "
+                   "constructors left "
+                << ck_threads << " active threads (must be 1)\n";
+      return 2;
+    }
+    const auto fds_after = listOpenNonStdioFds();
+    std::vector<int> new_fds;
+    for (int fd : fds_after) {
+      if (!fds_before.contains(fd)) new_fds.push_back(fd);
+    }
+    if (!new_fds.empty()) {
+      std::cerr << "[llvmvm:zygote] warning: --checkpoint-after-ctors runtime constructors "
+                   "left "
+                << new_fds.size() << " non-stdio FD(s) open\n";
     }
   }
 
@@ -468,6 +547,12 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
   }
 
   std::vector<ActiveWorker> workers;
+  std::vector<std::string> pending_growth_files;
+  std::unordered_set<ModuleId> baseline_loaded_mods;
+  if (opts.auto_grow_warmset) {
+    baseline_loaded_mods = vm.jit().snapshotLoadedModuleIds();
+  }
+  uint64_t delta_seq = 0;
   bool shutdown_requested = false;
   bool cached_stale = false;
   std::unordered_map<std::string, jit::PreloadedFileStamp> rejected_stamps;
@@ -574,6 +659,37 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
     return kStatusOk;
   };
 
+  auto absorbPendingWarmsetGrowth = [&]() {
+    if (pending_growth_files.empty()) return;
+    std::vector<std::string> batch = std::move(pending_growth_files);
+    pending_growth_files.clear();
+    auto grow_res = vm.preloadWarmsetFiles(batch);
+    for (const auto& p : batch) {
+      unlink(p.c_str());
+    }
+    if (grow_res.ok()) {
+      if (opts.auto_grow_warmset) {
+        baseline_loaded_mods = vm.jit().snapshotLoadedModuleIds();
+      }
+      if (auto* ctrl = vm.controlServer()) {
+        ctrl->updateProcessDescriptor();
+      }
+      if (opts.vm_cfg.verbose) {
+        const auto& s = grow_res.value();
+        std::cerr << "[llvmvm:zygote] auto-grew warmset (" << batch.size()
+                  << " delta file(s)): materialized=" << s.materialized_modules
+                  << " linked=" << s.linked_modules
+                  << " upgraded_slots=" << s.upgraded_slots
+                  << " elapsed=" << s.elapsed_ms << "ms\n";
+      }
+    } else if (opts.vm_cfg.verbose) {
+      std::cerr << "[llvmvm:zygote] warning: auto-grow warmset failed: "
+                << grow_res.error().message << "\n";
+    }
+    int tc = 0;
+    (void)waitForSingleThreaded(1000, tc);
+  };
+
   auto reapChildren = [&]() {
     int wstatus = 0;
     while (true) {
@@ -581,6 +697,15 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
       if (pid <= 0) break;
       for (auto it = workers.begin(); it != workers.end(); ++it) {
         if (it->pid == pid) {
+          if (!it->delta_warmset_path.empty()) {
+            std::error_code dec;
+            if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0 &&
+                std::filesystem::exists(it->delta_warmset_path, dec)) {
+              pending_growth_files.push_back(std::move(it->delta_warmset_path));
+            } else {
+              unlink(it->delta_warmset_path.c_str());
+            }
+          }
           if (it->client_fd >= 0) {
             (void)sendResponse(it->client_fd, kStatusOk, static_cast<int32_t>(wstatus));
             close(it->client_fd);
@@ -705,6 +830,9 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
       }
     }
     reapChildren();
+    if (workers.empty() && !pending_growth_files.empty()) {
+      absorbPendingWarmsetGrowth();
+    }
 
     // 3.5. Handle passive ControlServer JSON-RPC requests in-thread (zero background threads).
     if (ctrl_poll_idx >= 0 && (pfds[static_cast<size_t>(ctrl_poll_idx)].revents & POLLIN)) {
@@ -712,6 +840,9 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
       vm.handlePassiveControlClient(1000);
       if (vm.hotswap().totalSwapCount() != swaps_before) {
         rejected_stamps.clear();
+      }
+      if (opts.auto_grow_warmset) {
+        baseline_loaded_mods = vm.jit().snapshotLoadedModuleIds();
       }
       int tc = 0;
       if (!waitForSingleThreaded(1000, tc)) {
@@ -753,6 +884,10 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
           continue;
         }
 
+        if (!pending_growth_files.empty()) {
+          absorbPendingWarmsetGrowth();
+        }
+
         // Re-verify single-threaded state right before fork() (transient parallelFor / swap
         // threads may still be finishing kernel exit from /proc/self/task).
         int pre_fork_threads = 0;
@@ -763,6 +898,13 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
           (void)sendResponse(cfd, kStatusForkError, 0);
           close(cfd);
           continue;
+        }
+
+        std::string worker_delta_path;
+        if (opts.auto_grow_warmset) {
+          worker_delta_path = "/tmp/llvmvm-delta-" +
+                              std::to_string(static_cast<long>(getpid())) + "-" +
+                              std::to_string(++delta_seq) + ".warmset";
         }
 
         std::cout.flush();
@@ -804,7 +946,7 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
           if (!req.cwd.empty()) {
             (void)chdir(req.cwd.c_str());
           }
-          applyChildEnvironment(req.envp, opts.allow_subproc_roles, opts.socket_path);
+          applyChildEnvironment(req.envp, req.argv, opts.allow_subproc_roles, opts.socket_path);
 
           std::vector<char*> argv_ptrs;
           argv_ptrs.reserve(req.argv.size() + 1);
@@ -823,6 +965,10 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
           }
           const int rc = res.value();
           if (rc == 0) {
+            if (!worker_delta_path.empty()) {
+              (void)vm.saveWarmsetDeltaFile(worker_delta_path, baseline_loaded_mods,
+                                            opts.auto_grow_min_modules);
+            }
             if (const char* rec_dir = std::getenv("LLVMVM_RECORD_WARMSET_DIR");
                 rec_dir && *rec_dir) {
               if (auto werr = vm.recordWarmsetToDir(rec_dir, child_role);
@@ -848,9 +994,10 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
         if (!writeAll(cfd, &started_byte, 1)) {
           close(cfd);
           (void)kill(-child, SIGTERM);
-          workers.push_back(ActiveWorker{child, -1, Clock::now() + std::chrono::milliseconds(500)});
+          workers.push_back(ActiveWorker{child, -1, Clock::now() + std::chrono::milliseconds(500),
+                                         std::move(worker_delta_path)});
         } else {
-          workers.push_back(ActiveWorker{child, cfd, std::nullopt});
+          workers.push_back(ActiveWorker{child, cfd, std::nullopt, std::move(worker_delta_path)});
         }
       }
     }
@@ -888,9 +1035,16 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
     for (auto& w : workers) {
       int st = 0;
       while (waitpid(w.pid, &st, 0) < 0 && errno == EINTR) {}
+      if (!w.delta_warmset_path.empty()) {
+        unlink(w.delta_warmset_path.c_str());
+      }
     }
     workers.clear();
   }
+  for (const auto& p : pending_growth_files) {
+    unlink(p.c_str());
+  }
+  pending_growth_files.clear();
 
   vm.stopPassiveControlServer();
   close(sig_fd);
