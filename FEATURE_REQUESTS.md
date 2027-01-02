@@ -504,7 +504,7 @@ Two bottlenecks surfaced when enabling FR-017 (`--lazy-dirty`) + FR-021 (`--excl
 
 ## FR-026: Distributed-Build Lazy Split Threshold (`--lazy-threshold`)
 
-- **Status:** In Progress
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -517,7 +517,18 @@ Add `--lazy-threshold <N>` (and `LLVMVM_LAZY_THRESHOLD` env var, default `0` = a
 - With `--lazy-threshold 100` and `10` dirty objects, all `10` are promoted to `D_hot` (`lazy_objs == 0`, `lazy_threshold_promoted == true`, `.llvmvm_dirty_objs.tsv` cleared).
 - With `--lazy-threshold 2` and `10` dirty objects, normal hot/lazy split applies (`lazy_objs > 0`, `lazy_threshold_promoted == false`).
 
+---
 
+## FR-027: `--gtest_flagfile=` Support for Selective Test-Ctor Pruning
 
+- **Status:** Done
+- **Priority:** High
 
+### Problem
+Multi-process test launchers (e.g. `--test-launcher-jobs=16` on large unit-test suites) often pass `--gtest_filter=...` inside a temporary `--gtest_flagfile=<path>` file rather than directly on the worker command line. Because `vm.cpp` does not read `--gtest_flagfile=<path>` when extracting the active `--gtest_filter`, selective test-ctor pruning falls back to unpruned mode for parallel worker shards, forcing single-process execution (`--test-launcher-jobs=1`).
 
+### Proposed Design
+When extracting `--gtest_filter` from guest `argv` in `src/vm/vm.cpp` (and forwarding filter hints in `src/tools/llvmvm_main.cpp` / zygote dispatch if applicable), also expand `--gtest_flagfile=<path>` (reading lines cleanly, trimming `\r\n`, ignoring empty lines) to find `--gtest_filter=...` (honoring last-flag-wins semantics against direct `--gtest_filter` args). Keep zero file-leak / safe error handling (if unreadable, ignore gracefully).
+
+### Acceptance Criteria
+- Passing `--gtest_flagfile=/tmp/flags.txt` containing `--gtest_filter=FooTest.*` triggers the same selective test-ctor pruning as passing `--gtest_filter=FooTest.*` directly (verified in `m3_gtest_ctor_prune.py`).

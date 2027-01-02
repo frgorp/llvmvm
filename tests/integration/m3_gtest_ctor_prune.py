@@ -301,6 +301,39 @@ int main(int argc, char** argv) {
             extra_env={"LLVMVM_GTEST_FILTER_HINT": "FooSuite.*"},
         )
 
+        # 5c. FR-027: --gtest_flagfile=<path> and --gtest_flagfile <path>
+        #     (CRLF, blank lines, last --gtest_filter wins, missing file ignored)
+        flagfile = tmp / "gtest.flags"
+        tc.write_text(flagfile, "\r\n--gtest_filter=BarSuite.*\r\n\r\n--gtest_filter=FooSuite.*\r\n")
+        run_case(
+            bins, manifest, tmp, "flagfile-eq", [],
+            [f"--gtest_flagfile={flagfile}"],
+            BASE_CTORS | {"foo_ut"},
+        )
+        run_case(
+            bins, manifest, tmp, "flagfile-space", [],
+            ["--gtest_flagfile", str(flagfile)],
+            BASE_CTORS | {"foo_ut"},
+        )
+        run_case(
+            bins, manifest, tmp, "flagfile-overridden", [],
+            [f"--gtest_flagfile={flagfile}", "--gtest_filter=BazSuite.*"],
+            BASE_CTORS | {"baz_bt"},
+        )
+        run_case(
+            bins, manifest, tmp, "flagfile-missing", [],
+            [f"--gtest_flagfile={tmp / 'does_not_exist.flags'}"],
+            ALL_CTORS,
+        )
+        flagfile_wild = tmp / "gtest_wild.flags"
+        tc.write_text(flagfile_wild, "--gtest_filter=*\n")
+        run_case(
+            bins, manifest, tmp, "flagfile-wildcard-blocks-hint", [],
+            ["--gtest_list_tests", f"--gtest_flagfile={flagfile_wild}"],
+            ALL_CTORS,
+            extra_env=hint,
+        )
+
         # 6a. CLI opt-out --no-gtest-ctor-prune -> runs all ctors
         run_case(
             bins, manifest, tmp, "cli-opt-out", ["--no-gtest-ctor-prune"],
@@ -322,7 +355,7 @@ int main(int argc, char** argv) {
         run_case(bins, manifest, tmp, "role-gpu", [], ["--type=gpu-process"], BASE_CTORS)
         run_case(bins, manifest, tmp, "role-utility", [], ["--type=utility"], BASE_CTORS)
 
-        print("PASS: m3_gtest_ctor_prune (all 20 gtest_filter, split TEST_P & subprocess-role pruning cases verified)")
+        print("PASS: m3_gtest_ctor_prune (all 25 gtest_filter, gtest_flagfile, split TEST_P & subprocess-role pruning cases verified)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

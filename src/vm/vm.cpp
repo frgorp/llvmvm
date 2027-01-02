@@ -214,22 +214,44 @@ std::optional<std::unordered_set<ModuleId>> computeAllowedCtorModules(
   }
 
   // Case B: Selective --gtest_filter pruning in test runner processes.
-  std::optional<std::string_view> filter_expr;
+  std::optional<std::string> filter_expr;
   bool listing = false;
+  auto readGtestFlagfile = [&](std::string_view path) {
+    if (path.empty()) return;
+    std::ifstream in(std::string(path), std::ios::binary);
+    if (!in) return;
+    std::string line;
+    while (std::getline(in, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      std::string_view sv = util::trim(line);
+      if (sv.empty()) continue;
+      if (sv == "--gtest_list_tests") {
+        listing = true;
+      } else if (sv.starts_with("--gtest_filter=")) {
+        filter_expr = std::string(sv.substr(15));
+      }
+    }
+  };
   for (size_t i = 0; i < argv_view.size(); ++i) {
     std::string_view a = argv_view[i];
-    if (a == "--gtest_list_tests") listing = true;
-    if (a.starts_with("--gtest_filter=")) {
-      filter_expr = a.substr(15);
+    if (a == "--gtest_list_tests") {
+      listing = true;
+    } else if (a.starts_with("--gtest_filter=")) {
+      filter_expr = std::string(a.substr(15));
     } else if (a == "--gtest_filter" && i + 1 < argv_view.size()) {
-      filter_expr = argv_view[i + 1];
-      ++i;
+      filter_expr = argv_view[++i];
+    } else if (a.starts_with("--gtest_flagfile=")) {
+      readGtestFlagfile(a.substr(17));
+    } else if (a == "--gtest_flagfile" && i + 1 < argv_view.size()) {
+      readGtestFlagfile(argv_view[++i]);
     }
   }
   // Some launchers drop the filter from their discovery subprocess. Never let an
   // inherited hint narrow an explicit filter (including a wildcard) or a normal run.
   if (listing && !filter_expr) {
-    if (const char* hint = std::getenv("LLVMVM_GTEST_FILTER_HINT")) filter_expr = hint;
+    if (const char* hint = std::getenv("LLVMVM_GTEST_FILTER_HINT")) {
+      filter_expr = std::string(hint);
+    }
   }
   if (!filter_expr.has_value()) return std::nullopt;
 
