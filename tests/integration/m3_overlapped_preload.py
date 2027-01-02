@@ -121,27 +121,60 @@ def main() -> int:
                 f'extern "C" int clean_fn_caller();\n'
                 f'extern "C" int clean_data_dep();\n'
                 f'extern "C" int clean_outer_val();\n'
+                f'extern "C" int clean_weak_odr_val();\n'
+                f'extern "C" int* clean_odr_addr();\n'
+                f'extern "C" int* dirty_odr_addr();\n'
+                f'extern "C" int clean_weak_odr_outer_val();\n'
+                f'extern "C" int clean_weak_nonodr_val();\n'
                 f'extern "C" int dirty_compute(const Payload& p);\n'
                 f'int main() {{\n'
                 f'  {init_p}\n'
-                f'  std::printf("ppid=%d pure=%d ctor=%d dctor=%d fn=%d data=%d outer=%d dirty=%d bonus=%d\\n",\n'
+                f'  std::printf("ppid=%d pure=%d ctor=%d dctor=%d fn=%d data=%d outer=%d '
+                f'wodr=%d odr_same=%d wodr_outer=%d wnonodr=%d dirty=%d bonus=%d\\n",\n'
                 f'              static_cast<int>(getppid()), clean_pure_val(), clean_ctor_runs(),\n'
                 f'              dirty_ctor_tag(), clean_fn_caller(), clean_data_dep(),\n'
-                f'              clean_outer_val(), dirty_compute(p), {bonus_expr});\n'
+                f'              clean_outer_val(), clean_weak_odr_val(),\n'
+                f'              clean_odr_addr() == dirty_odr_addr() ? 1 : 0,\n'
+                f'              clean_weak_odr_outer_val(), clean_weak_nonodr_val(),\n'
+                f'              dirty_compute(p), {bonus_expr});\n'
                 f'  return 0;\n'
                 f'}}\n',
             )
             if prev_ns > 0:
                 ensure_newer_present(p, prev_ns)
 
+        # Unchanged header defining weak_odr/linkonce_odr COMDAT symbols. Because dirty_mod.o
+        # precedes clean_weak_odr_dep.o in link order, the manifest elects dirty_mod.o as the
+        # winner, so addPreparedLinkGraph turns clean_weak_odr_dep.o's weak defs into external
+        # references via G->makeExternal().
+        tc.write_text(
+            src_dir / "odr_common.h",
+            '#pragma once\n'
+            'inline int g_shared_odr = 55;\n'
+            'template <int N>\n'
+            'struct OdrHolder {\n'
+            '  static constexpr int kVal = N;\n'
+            '};\n'
+            'struct SharedOdrBox {\n'
+            '  virtual int value() const { return 55; }\n'
+            '};\n',
+        )
         tc.write_text(
             src_dir / "dirty_mod.cc",
             '#include "shared.h"\n'
+            '#include "odr_common.h"\n'
             'static int g_dirty_ctor_tag = 0;\n'
             '__attribute__((constructor)) static void dirty_ctor() { g_dirty_ctor_tag = TAG; }\n'
             'extern "C" int dirty_ctor_tag() { return g_dirty_ctor_tag; }\n'
             'extern "C" int g_dirty_global = TAG;\n'
-            'extern "C" int dirty_tag_fn() { return TAG; }\n'
+            'extern "C" int g_weak_override = TAG;\n'
+            'extern "C" int* dirty_odr_addr() { return &g_shared_odr; }\n'
+            'extern "C" const int* dirty_holder_addr() { return &OdrHolder<55>::kVal; }\n'
+            'static SharedOdrBox g_dirty_box;\n'
+            'extern "C" __attribute__((noinline)) SharedOdrBox* get_dirty_box() {\n'
+            '  return &g_dirty_box;\n'
+            '}\n'
+            'extern "C" int dirty_tag_fn() { return TAG + (get_dirty_box()->value() - 55); }\n'
             'extern "C" int dirty_compute(const Payload& p) {\n'
             '  return TAG + p.a * 20 + p.b;\n'
             '}\n'
@@ -176,7 +209,40 @@ def main() -> int:
             'extern "C" int* const g_mid_dirty_ptr;\n'
             'extern "C" int clean_outer_val() { return *g_mid_dirty_ptr + 1; }\n',
         )
-        # Completely clean TU with a runtime constructor for deferred --checkpoint-after-ctors.
+        # FR-024a: Clean TU defining weak_odr/linkonce_odr COMDAT global + vtable whose
+        # manifest winner is dirty_mod.o (loses_to_manifest -> G->makeExternal). Must be
+        # deferred BEFORE entering ORC so zero symbols are poisoned in its batch!
+        tc.write_text(
+            src_dir / "clean_weak_odr_dep.cc",
+            '#include "odr_common.h"\n'
+            'extern "C" int g_weak_dep_anchor = 88;\n'
+            'extern "C" int* clean_odr_addr() { return &g_shared_odr; }\n'
+            'extern "C" const int* clean_holder_addr() { return &OdrHolder<55>::kVal; }\n'
+            'static SharedOdrBox g_clean_box;\n'
+            'extern "C" __attribute__((noinline)) SharedOdrBox* get_clean_box() {\n'
+            '  return &g_clean_box;\n'
+            '}\n'
+            'extern "C" int clean_weak_odr_val() {\n'
+            '  return g_shared_odr + get_clean_box()->value() + (*clean_holder_addr() - 55);\n'
+            '}\n',
+        )
+        # FR-024a 2-hop: clean_weak_odr_outer -> clean_weak_odr_dep (strong global) ->
+        # dirty_mod (losing weak_odr/linkonce_odr COMDAT). Ordered BEFORE clean_weak_odr_dep
+        # in the warmset so BFS must inspect SF_Weak defined symbols on hop 2.
+        tc.write_text(
+            src_dir / "clean_weak_odr_outer.cc",
+            'extern "C" int g_weak_dep_anchor;\n'
+            'extern "C" int clean_weak_odr_outer_val() { return g_weak_dep_anchor + 1; }\n',
+        )
+        # FR-024a: Clean TU defining a non-ODR __attribute__((weak)) global overridden by a
+        # strong definition in dirty_mod.o (strict ODR deferral -> must observe TAG=200).
+        tc.write_text(
+            src_dir / "clean_weak_nonodr.cc",
+            'extern "C" __attribute__((weak)) int g_weak_override = 1;\n'
+            'extern "C" int clean_weak_nonodr_val() { return g_weak_override; }\n',
+        )
+        # Completely clean TU with a runtime constructor for deferred --checkpoint-after-ctors
+        # (also acts as a clean sibling sharing the preload batch with the deferred TUs).
         tc.write_text(
             src_dir / "clean_pure.cc",
             'static int g_ctor_count = 0;\n'
@@ -200,6 +266,8 @@ def main() -> int:
                 "-fPIC",
                 "-O1",
                 "-flto=thin",
+                "-fno-rtti",
+                "-fno-exceptions",
                 "-I../src",
             )
         )
@@ -224,10 +292,14 @@ def main() -> int:
                 f"build obj/clean_outer.o: cxx ../src/clean_outer.cc\n"
                 f"build obj/clean_mid.o: cxx ../src/clean_mid.cc\n"
                 f"build obj/clean_data_dep.o: cxx ../src/clean_data_dep.cc\n"
+                f"build obj/clean_weak_odr_dep.o: cxx ../src/clean_weak_odr_dep.cc\n"
+                f"build obj/clean_weak_odr_outer.o: cxx ../src/clean_weak_odr_outer.cc\n"
+                f"build obj/clean_weak_nonodr.o: cxx ../src/clean_weak_nonodr.cc\n"
                 f"build obj/clean_pure.o: cxx ../src/clean_pure.cc\n"
                 f"build app: link {extra_dep}obj/main.o obj/dirty_mod.o "
                 f"obj/clean_fn_caller.o obj/clean_outer.o obj/clean_mid.o "
-                f"obj/clean_data_dep.o obj/clean_pure.o\n",
+                f"obj/clean_data_dep.o obj/clean_weak_odr_dep.o "
+                f"obj/clean_weak_odr_outer.o obj/clean_weak_nonodr.o obj/clean_pure.o\n",
             )
 
         write_build_ninja(include_extra_first=False)
@@ -281,14 +353,25 @@ def main() -> int:
             and kv0["data"] == "100"
             and kv0["outer"] == "101"
             and kv0["fn"] == "100"
+            and kv0["wodr"] == "110"
+            and kv0["odr_same"] == "1"
+            and kv0["wodr_outer"] == "89"
+            and kv0["wnonodr"] == "100"
         ), kv0
         assert warmset.exists()
 
-        # Reorder warmset so clean_outer.o#0 explicitly precedes clean_mid.o#0!
+        # Reorder warmset so 2-hop outer modules explicitly precede their mid modules!
         ws_lines = warmset.read_text(encoding="utf-8").splitlines()
         ws_header = [l for l in ws_lines if not l.startswith("M ")]
         ws_mods = [l for l in ws_lines if l.startswith("M ")]
-        ws_mods.sort(key=lambda l: (0 if "clean_outer" in l else (2 if "clean_mid" in l else 1), l))
+        ws_mods.sort(
+            key=lambda l: (
+                0
+                if ("clean_outer" in l or "clean_weak_odr_outer" in l)
+                else (2 if ("clean_mid" in l or "clean_weak_odr_dep" in l) else 1),
+                l,
+            )
+        )
         tc.write_text(warmset, "\n".join(ws_header[:1] + ws_mods + ws_header[1:]) + "\n")
 
         # ------------------------------------------------------------------
@@ -407,8 +490,9 @@ def main() -> int:
         wp_json = json.loads(wp_res.stdout)
         assert wp_json["ok"], wp_json
         assert wp_json["manifest_reloaded"] is True, wp_json
-        assert wp_json["materialized_modules"] >= 5, (
-            f"expected >=5 deferred modules (main, dirty_mod, clean_data_dep, clean_mid, clean_outer) "
+        assert wp_json["materialized_modules"] >= 8, (
+            f"expected >=8 deferred modules (main, dirty_mod, clean_data_dep, clean_mid, "
+            f"clean_outer, clean_weak_odr_dep, clean_weak_odr_outer, clean_weak_nonodr) "
             f"to top up: {wp_json}"
         )
         assert wp_json["skipped_errors"] == 0, wp_json
@@ -425,6 +509,10 @@ def main() -> int:
             assert kv["fn"] == "200", f"lazy fn stub did not bind to new dirty_mod: {kv}"
             assert kv["data"] == "200", f"clean_data_dep did not load cleanly post-fence: {kv}"
             assert kv["outer"] == "201", f"2-hop clean_outer->clean_mid failed post-fence: {kv}"
+            assert kv["wodr"] == "110", f"weak_odr COMDAT dep failed post-fence: {kv}"
+            assert kv["odr_same"] == "1", f"weak_odr ODR address identity broken: {kv}"
+            assert kv["wodr_outer"] == "89", f"2-hop weak_odr outer dep failed post-fence: {kv}"
+            assert kv["wnonodr"] == "200", f"weak non-ODR global did not resolve to TAG=200: {kv}"
             assert kv["dirty"] == "425", f"ABI layout mismatch (expected 425): {kv}"
             assert kv["bonus"] == "625", f"new symbol dirty_bonus_v2 failed: {kv}"
         print("  [1/3] Overlapped preload + unreadable dirty_mod + 2-hop BFS fence + manifest reload + deferred checkpoint: PASS")
@@ -465,9 +553,18 @@ def main() -> int:
         )
 
         zproc.terminate()
-        zproc.wait(timeout=10)
+        _, zerr = zproc.communicate(timeout=10)
         zproc = None
-        print("  [2/3] manifest_layout_changed safety rejection on ModuleId shift: PASS")
+        assert "Failed to materialize symbols" not in zerr, (
+            f"ORC poisoned symbols during fenced preload!\n{zerr}"
+        )
+        assert "excluded by dirty fence" not in zerr, (
+            f"ManifestDefGenerator hit dirty fence instead of pre-add deferral!\n{zerr}"
+        )
+        assert "ORC error:" not in zerr, f"unexpected ORC error during fenced preload!\n{zerr}"
+        assert "skipping '" not in zerr, f"unexpected skipped symbol during preload!\n{zerr}"
+        assert "skipped_errors=0" in zerr, f"expected skipped_errors=0 in zygote log!\n{zerr}"
+        print("  [2/3] manifest_layout_changed safety rejection + zero ORC poisoning verified: PASS")
 
         # ------------------------------------------------------------------
         # Test 3: --exclude-dirty also parses 4-column .llvmvm_dirty_objs.tsv

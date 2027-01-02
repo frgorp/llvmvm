@@ -1168,6 +1168,27 @@ void nameAnonymousFunctions(llvm::ArrayRef<llvm::jitlink::Symbol*> local_functio
   }
 }
 
+// Thread-local opt-in used strictly around top-level warmset preload Step 5
+// WeaklyReferencedSymbol lookups (never JITLink relocation lookups, which reset it
+// to false) so ManifestDefGenerator omits excluded dirty symbols cleanly instead of
+// failing and bisecting the entire preload batch.
+bool& allowOmitExcludedWeakFlag() {
+  thread_local bool flag = false;
+  return flag;
+}
+
+bool allowOmitExcludedWeakOnThread() { return allowOmitExcludedWeakFlag(); }
+
+struct ScopedOmitExcludedWeak {
+  bool prev;
+  explicit ScopedOmitExcludedWeak(bool enable) : prev(allowOmitExcludedWeakFlag()) {
+    allowOmitExcludedWeakFlag() = enable;
+  }
+  ~ScopedOmitExcludedWeak() { allowOmitExcludedWeakFlag() = prev; }
+  ScopedOmitExcludedWeak(const ScopedOmitExcludedWeak&) = delete;
+  ScopedOmitExcludedWeak& operator=(const ScopedOmitExcludedWeak&) = delete;
+};
+
 // ============================================================================
 // CoalescedLinkGraphLayer (single SymbolDependenceGroup per LinkGraph)
 // ============================================================================
@@ -1303,6 +1324,10 @@ class CoalescedLinkGraphLayer final : public llvm::orc::LinkGraphLayer,
                 : llvm::orc::SymbolLookupFlags::RequiredSymbol;
         lookup_set.add(sym, orc_flags);
       }
+
+      // Never treat JITLink relocation lookups as omittable warmset preload lookups;
+      // omitting a weak-undef relocation would silently bind it to nullptr.
+      ScopedOmitExcludedWeak reset_omit(false);
 
       auto on_resolve =
           [cont = std::move(lc)](
@@ -2208,6 +2233,19 @@ struct JITEngine::Impl {
       std::unordered_set<ModuleId> queued_mods;
       std::vector<std::string> custom_secs_needed;
       std::vector<llvm::orc::SymbolStringPtr> demand_resolved_syms;
+      const bool fence_on = owner_->has_excluded_dirty_.load(std::memory_order_acquire);
+      const bool omit_excluded_weak = fence_on && allowOmitExcludedWeakOnThread();
+      auto makeExcludedErr = [&](ModuleId mid, const char* kind, std::string_view sym) {
+        std::string cid;
+        if (owner_->manifest_ && owner_->manifest_->isOpen()) {
+          if (auto d = owner_->manifest_->getModule(mid)) cid = d->canonical_id;
+        }
+        return llvm::make_error<llvm::StringError>(
+            std::string("ManifestDefGenerator: ") + kind +
+                " '" + (cid.empty() ? std::to_string(mid) : cid) +
+                "' excluded by dirty fence (symbol '" + std::string(sym) + "')",
+            llvm::inconvertibleErrorCode());
+      };
 
       for (const auto& [sym_name_ptr, lookup_flags] : LookupSet) {
         std::string_view name(*sym_name_ptr);
@@ -2234,9 +2272,11 @@ struct JITEngine::Impl {
             if (auto res = owner_->manifest_->lookupSymbol(orig)) {
               if (!owner_->isModuleAlreadyLoaded(res->module_id)) {
                 if (owner_->isModuleExcluded(res->module_id)) {
-                  return llvm::make_error<llvm::StringError>(
-                      "ManifestDefGenerator: module excluded by dirty fence",
-                      llvm::inconvertibleErrorCode());
+                  if (omit_excluded_weak &&
+                      lookup_flags == llvm::orc::SymbolLookupFlags::WeaklyReferencedSymbol) {
+                    continue;
+                  }
+                  return makeExcludedErr(res->module_id, "module", name);
                 }
                 if (queued_mods.insert(res->module_id).second) {
                   mods_to_materialize.push_back(res->module_id);
@@ -2282,9 +2322,11 @@ struct JITEngine::Impl {
               }
 
               if (owner_->isModuleExcluded(res->module_id)) {
-                return llvm::make_error<llvm::StringError>(
-                    "ManifestDefGenerator: module excluded by dirty fence",
-                    llvm::inconvertibleErrorCode());
+                if (omit_excluded_weak &&
+                    lookup_flags == llvm::orc::SymbolLookupFlags::WeaklyReferencedSymbol) {
+                  continue;
+                }
+                return makeExcludedErr(res->module_id, "module", name);
               }
               if (queued_mods.insert(res->module_id).second) {
                 mods_to_materialize.push_back(res->module_id);
@@ -2315,24 +2357,31 @@ struct JITEngine::Impl {
           std::string sec_name(name.starts_with("__start_") ? name.substr(8)
                                                             : name.substr(7));
           bool has_sec = false;
+          bool sec_excluded = false;
           if (owner_->manifest_ && owner_->manifest_->isOpen()) {
             auto sec_mods = owner_->manifest_->getCustomSectionModules(sec_name);
             if (!sec_mods.empty()) {
               has_sec = true;
               for (ModuleId mid : sec_mods) {
-                if (!owner_->isModuleAlreadyLoaded(mid)) {
-                  if (owner_->isModuleExcluded(mid)) {
-                    return llvm::make_error<llvm::StringError>(
-                        "ManifestDefGenerator: custom section module excluded by dirty fence",
-                        llvm::inconvertibleErrorCode());
+                if (!owner_->isModuleAlreadyLoaded(mid) && owner_->isModuleExcluded(mid)) {
+                  if (omit_excluded_weak &&
+                      lookup_flags == llvm::orc::SymbolLookupFlags::WeaklyReferencedSymbol) {
+                    sec_excluded = true;
+                    break;
                   }
-                  if (queued_mods.insert(mid).second) {
+                  return makeExcludedErr(mid, "custom section module", name);
+                }
+              }
+              if (!sec_excluded) {
+                for (ModuleId mid : sec_mods) {
+                  if (!owner_->isModuleAlreadyLoaded(mid) && queued_mods.insert(mid).second) {
                     mods_to_materialize.push_back(mid);
                   }
                 }
               }
             }
           }
+          if (sec_excluded) continue;
           if (!has_sec) {
             std::lock_guard<std::mutex> lock(owner_->plugin_mu_);
             auto it = owner_->custom_sections_.find(sec_name);
@@ -2363,7 +2412,9 @@ struct JITEngine::Impl {
         }
 
         // 7. The symbol may be new in an object file that is out of date and not recompiled yet.
-        if (owner_->demand_compiler_ && owner_->demand_compiler_->hasDirtyObjects()) {
+        //    Skip while the build-overlap dirty fence is active to avoid racing the parallel build.
+        if (!fence_on && owner_->demand_compiler_ &&
+            owner_->demand_compiler_->hasDirtyObjects()) {
           auto defining_mods = owner_->demand_compiler_->tryResolveUnresolved(name);
           if (!defining_mods.ok()) {
             return llvm::make_error<llvm::StringError>(
@@ -3302,10 +3353,29 @@ struct JITEngine::Impl {
 
     // FR-021 Layer 1 exclusion fence: BEFORE touching metadata, custom sections, symbol
     // claims, or obj_layer_->add, run memoized BFS over the transitive non-function dep
-    // closure (vtable/RTTI/global/TLS/custom section/native ELF). Skipping here prevents
-    // ORC from ever marking clean symbols as Failed, even across 2+ hops!
-    if (auto err = checkTransitiveDirtyExclusion(module_id, canonical_mod_id, ext_by_name); err) {
-      return err;
+    // closure (vtable/RTTI/global/TLS/custom section/native ELF), INCLUDING non-versioned
+    // Weak defined symbols that will be converted into external references via
+    // G->makeExternal(*Sym) when they lose to another manifest winner (strict ODR deferral).
+    // Skipping here prevents ORC from ever marking clean symbols as Failed, even across 2+ hops!
+    if (has_excluded_dirty_.load(std::memory_order_acquire)) {
+      std::vector<llvm::StringRef> weak_defs;
+      if (module_id != kInvalidModuleId && manifest_ && manifest_->isOpen()) {
+        for (auto* Sym : G->defined_symbols()) {
+          if (!Sym->hasName() || (*Sym->getName()).empty() ||
+              Sym->getScope() == llvm::jitlink::Scope::Local ||
+              Sym->getLinkage() != llvm::jitlink::Linkage::Weak) {
+            continue;
+          }
+          const llvm::StringRef sname(*Sym->getName());
+          if (sname.starts_with("DW.ref.") || body_to_canons.count(sname)) continue;
+          weak_defs.push_back(sname);
+        }
+      }
+      if (auto err = checkTransitiveDirtyExclusion(module_id, canonical_mod_id,
+                                                   ext_by_name, weak_defs);
+          err) {
+        return err;
+      }
     }
 
     // Register (or defer) module metadata before acquiring sym_claim_mu_.
@@ -4731,8 +4801,11 @@ struct JITEngine::Impl {
     if (syms.size() == 1) {
       std::string msg = llvmErrToString(res.takeError());
       if (cfg_.verbose) {
-        std::fprintf(stderr, "[llvmvm:warmset] skipping '%s': %s\n",
-                     (*syms[0]).str().c_str(), msg.c_str());
+        const size_t idx = preload_skip_logged_.fetch_add(1, std::memory_order_relaxed);
+        if (!in_preload_.load(std::memory_order_relaxed) || idx < kMaxPreloadSkipLogs) {
+          std::fprintf(stderr, "[llvmvm:warmset] skipping '%s': %s\n",
+                       (*syms[0]).str().c_str(), msg.c_str());
+        }
       }
       return 1;
     }
@@ -4826,8 +4899,11 @@ struct JITEngine::Impl {
     const bool excluded = (err.code == ErrorCode::Unsupported &&
                            has_excluded_dirty_.load(std::memory_order_acquire));
     if (cfg_.verbose && !excluded) {
-      std::fprintf(stderr, "[llvmvm:warmset] skipping module %u: %s\n", mid,
-                   err.message.c_str());
+      const size_t idx = preload_skip_logged_.fetch_add(1, std::memory_order_relaxed);
+      if (!in_preload_.load(std::memory_order_relaxed) || idx < kMaxPreloadSkipLogs) {
+        std::fprintf(stderr, "[llvmvm:warmset] skipping module %u: %s\n", mid,
+                     err.message.c_str());
+      }
     }
     if (err.code != ErrorCode::LinkError) {
       // Possibly transient (e.g. mid-rebuild) or deferred by --exclude-dirty: let post-build
@@ -4938,6 +5014,30 @@ struct JITEngine::Impl {
       st.skipped_errors = st.requested_modules;
       return st;
     }
+    preload_skip_logged_.store(0, std::memory_order_relaxed);
+    preload_orc_err_logged_.store(0, std::memory_order_relaxed);
+    in_preload_.store(true, std::memory_order_release);
+    struct PreloadLogGuard {
+      Impl* self;
+      ~PreloadLogGuard() {
+        self->in_preload_.store(false, std::memory_order_release);
+        if (!self->cfg_.verbose) return;
+        const size_t skips = self->preload_skip_logged_.load(std::memory_order_relaxed);
+        if (skips > kMaxPreloadSkipLogs) {
+          std::fprintf(stderr,
+                       "[llvmvm:warmset] suppressed %zu additional skipping log line(s) "
+                       "(total=%zu, sample_cap=%zu)\n",
+                       skips - kMaxPreloadSkipLogs, skips, kMaxPreloadSkipLogs);
+        }
+        const size_t oerrs = self->preload_orc_err_logged_.load(std::memory_order_relaxed);
+        if (oerrs > kMaxPreloadOrcErrorLogs) {
+          std::fprintf(stderr,
+                       "[llvmvm:jit] suppressed %zu additional ORC error log line(s) "
+                       "during preload (total=%zu, sample_cap=%zu)\n",
+                       oerrs - kMaxPreloadOrcErrorLogs, oerrs, kMaxPreloadOrcErrorLogs);
+        }
+      }
+    } log_guard{this};
     const size_t threads_before = countProcessThreads();
     struct timespec start_ts{};
     ::clock_gettime(CLOCK_REALTIME_COARSE, &start_ts);
@@ -5060,16 +5160,39 @@ struct JITEngine::Impl {
       for (const auto& name : ws.resolved_symbols) {
         if (name.empty()) continue;
         if (fence_on) {
-          if (auto sres = manifest_->lookupSymbol(name)) {
+          if (name.starts_with("__emutls_v.") || name.starts_with("__emutls_t.") ||
+              name.starts_with("__start_") || name.starts_with("__stop_")) {
+            continue;
+          }
+          std::string_view q = name;
+          const bool is_ver = (q.find("$llvmvm_v") != std::string_view::npos);
+          if (is_ver) q = q.substr(0, q.find("$llvmvm_v"));
+          if (auto sres = manifest_->lookupSymbol(q)) {
             if (isModuleExcluded(sres->module_id)) continue;
+            const bool is_lazy_eligible_fn =
+                !is_ver &&
+                cfg_.tier_policy == TierPolicy::Tier1Only &&
+                cfg_.interpret_filter_regex.empty() &&
+                (sres->kind == SymbolKind::Function ||
+                 (sres->kind == SymbolKind::Alias &&
+                  (sres->flags & index::kSymFlagFunction) != 0)) &&
+                !isModuleNativeElf(sres->module_id);
+            if (!is_lazy_eligible_fn && !isModuleAlreadyLoaded(sres->module_id) &&
+                !isModuleCleanVerified(sres->module_id)) {
+              // Skip unloaded non-function symbols whose module may be transitively dirty.
+              continue;
+            }
           }
         }
         auto sym = es_->intern(name);
         if (seen.insert(sym).second) canon.push_back(std::move(sym));
       }
-      st.skipped_errors += lookupReadyInBatches(
-          canon, llvm::orc::SymbolLookupFlags::WeaklyReferencedSymbol,
-          /*batch_size=*/4096);
+      {
+        ScopedOmitExcludedWeak allow_omit(fence_on);
+        st.skipped_errors += lookupReadyInBatches(
+            canon, llvm::orc::SymbolLookupFlags::WeaklyReferencedSymbol,
+            /*batch_size=*/4096);
+      }
       drainPendingCustomSectionTriggers();
     }
     st.upgraded_slots = upgradeLinkedLazySlots(implied_end, &st.skipped_errors);
@@ -5567,7 +5690,8 @@ struct JITEngine::Impl {
   Error checkTransitiveDirtyExclusion(
       ModuleId root_mid,
       const std::string& root_canonical_id,
-      const llvm::DenseMap<llvm::StringRef, llvm::jitlink::Symbol*>& root_exts) {
+      const llvm::DenseMap<llvm::StringRef, llvm::jitlink::Symbol*>& root_exts,
+      llvm::ArrayRef<llvm::StringRef> root_weak_defs) {
     if (!has_excluded_dirty_.load(std::memory_order_acquire) ||
         root_mid == kInvalidModuleId || !manifest_ || !manifest_->isOpen()) {
       return Error::success();
@@ -5664,6 +5788,12 @@ struct JITEngine::Impl {
         return err;
       }
     }
+    for (llvm::StringRef wname : root_weak_defs) {
+      if (auto err = inspectExtSym(root_mid, std::string_view(wname.data(), wname.size()));
+          err) {
+        return err;
+      }
+    }
 
     while (!queue.empty()) {
       const ModuleId cur = queue.front();
@@ -5727,16 +5857,27 @@ struct JITEngine::Impl {
           llvm::consumeError(flags_or_err.takeError());
           continue;
         }
-        if ((*flags_or_err & llvm::object::BasicSymbolRef::SF_Undefined) == 0) continue;
+        const uint32_t sflags = *flags_or_err;
+        if ((sflags & llvm::object::BasicSymbolRef::SF_FormatSpecific) != 0) continue;
+        const bool is_undef = (sflags & llvm::object::BasicSymbolRef::SF_Undefined) != 0;
+        const bool is_weak_or_common_def =
+            !is_undef &&
+            (sflags & llvm::object::BasicSymbolRef::SF_Global) != 0 &&
+            (sflags & (llvm::object::BasicSymbolRef::SF_Weak |
+                       llvm::object::BasicSymbolRef::SF_Common)) != 0;
+        if (!is_undef && !is_weak_or_common_def) continue;
         auto name_or_err = sym.getName();
         if (!name_or_err) {
           llvm::consumeError(name_or_err.takeError());
           continue;
         }
         if (name_or_err->empty()) continue;
-        if (auto err = inspectExtSym(cur, std::string_view(name_or_err->data(),
-                                                           name_or_err->size()));
-            err) {
+        std::string_view sv(name_or_err->data(), name_or_err->size());
+        if (is_weak_or_common_def &&
+            (sv.starts_with("DW.ref.") || sv.find("$llvmvm_v") != std::string_view::npos)) {
+          continue;
+        }
+        if (auto err = inspectExtSym(cur, sv); err) {
           return err;
         }
       }
@@ -5745,9 +5886,17 @@ struct JITEngine::Impl {
     {
       std::lock_guard<std::mutex> lock(exclude_mu_);
       for (ModuleId m : visited_order) {
-        if (!excluded_dirty_modules_.contains(m)) {
-          clean_verified_modules_.insert(m);
+        if (excluded_dirty_modules_.contains(m)) {
+          clean_verified_modules_.erase(root_mid);
+          excluded_dirty_modules_.insert(root_mid);
+          has_excluded_dirty_.store(true, std::memory_order_release);
+          return Error::make(ErrorCode::Unsupported,
+                             "deferred module '" + root_canonical_id +
+                                 "' (transitive dep concurrently excluded)");
         }
+      }
+      for (ModuleId m : visited_order) {
+        clean_verified_modules_.insert(m);
       }
     }
     return Error::success();
@@ -5914,6 +6063,12 @@ struct JITEngine::Impl {
   bool spare_stubs_enabled_ = false;
   DescendantModuleTracker* descendant_tracker_ = nullptr;
   DemandCompiler* demand_compiler_ = nullptr;
+  static constexpr size_t kMaxPreloadSkipLogs = 10;
+  static constexpr size_t kMaxPreloadOrcErrorLogs = 20;
+  std::atomic<bool> in_preload_{false};
+  std::atomic<size_t> preload_skip_logged_{0};
+  std::atomic<size_t> preload_orc_err_logged_{0};
+
   mutable std::mutex exclude_mu_;
   std::unordered_set<ModuleId> excluded_dirty_modules_;
   std::unordered_set<ModuleId> clean_verified_modules_;
@@ -6040,11 +6195,15 @@ Error JITEngine::initialize() {
 
   impl_->es_ = std::make_unique<llvm::orc::ExecutionSession>(
       std::move(*epc_or_err));
-  impl_->es_->setErrorReporter([verbose = impl_->cfg_.verbose](llvm::Error err) {
+  impl_->es_->setErrorReporter([impl = impl_.get()](llvm::Error err) {
     std::string msg = llvmErrToString(std::move(err));
-    if (verbose) {
-      std::cerr << "[llvmvm:jit] ORC error: " << msg << "\n";
+    if (!impl->cfg_.verbose) return;
+    if (impl->in_preload_.load(std::memory_order_relaxed)) {
+      const size_t idx =
+          impl->preload_orc_err_logged_.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= Impl::kMaxPreloadOrcErrorLogs) return;
     }
+    std::cerr << "[llvmvm:jit] ORC error: " << msg << "\n";
   });
 
   impl_->symbols_ = std::make_unique<SymbolRegistry>(
