@@ -65,6 +65,7 @@
 #include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/Triple.h>
 
+#include "llvmvm/core/util.h"
 #include "llvmvm/ir/loader.h"
 #include "llvmvm/ir/passes.h"
 #include "llvmvm/jit/crash_handler.h"
@@ -1505,7 +1506,7 @@ Result<std::unique_ptr<llvm::MemoryBuffer>> emitObjectFromModule(
 PreloadedFileStamp PreloadedFileStamp::read(std::string path) {
   PreloadedFileStamp stamp;
   struct stat st{};
-  if (::stat(path.c_str(), &st) == 0) {
+  if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
     stamp.mtime_sec = st.st_mtim.tv_sec;
     stamp.mtime_nsec = st.st_mtim.tv_nsec;
     stamp.size = st.st_size;
@@ -2352,6 +2353,12 @@ struct JITEngine::Impl {
                                      ctx.symbol_resource);
   }
 
+  static bool isRegularFile(const std::string& path) {
+    if (path.empty()) return false;
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+  }
+
   std::string resolveModulePath(const index::ModuleDescriptor& desc) const {
     std::filesystem::path p(desc.file_path);
     if (p.is_absolute() || !manifest_ || !manifest_->isOpen()) {
@@ -2360,6 +2367,45 @@ struct JITEngine::Impl {
     std::string_view base = manifest_->baseDir();
     if (base.empty()) return desc.file_path;
     return (std::filesystem::path(base) / p).string();
+  }
+
+  // Canonical absolute path of the base source file under manifest baseDir()
+  // (for thin archives, this is the member `.o` path).
+  std::string baseModuleSourceFile(const index::ModuleDescriptor& desc) const {
+    std::string path = resolveModulePath(desc);
+    if ((desc.flags & index::kModFlagIsArchiveMember) &&
+        (desc.flags & index::kModFlagIsThinArchive)) {
+      std::filesystem::path mp(desc.member_name);
+      if (!mp.is_absolute()) {
+        mp = std::filesystem::path(path).parent_path() / mp;
+      }
+      path = mp.string();
+    }
+    std::error_code ec;
+    auto absolute = std::filesystem::absolute(path, ec);
+    return ec ? path : absolute.lexically_normal().string();
+  }
+
+  // Candidate path in `obj_overlay_dir` mirroring `desc`'s relative path under baseDir().
+  std::string overlayPathForBase(const std::string& abs_base_source) const {
+    if (abs_overlay_dir_.empty() || abs_base_dir_.empty() || abs_base_source.empty()) {
+      return {};
+    }
+    std::string rel = util::makeRelativeIfUnder(abs_base_dir_, abs_base_source);
+    if (rel.empty() || rel == "." || rel[0] == '/' || rel.starts_with("..")) {
+      return {};
+    }
+    return (std::filesystem::path(abs_overlay_dir_) / rel).lexically_normal().string();
+  }
+
+  std::string overlayPathForModule(const index::ModuleDescriptor& desc) const {
+    if (abs_overlay_dir_.empty()) return {};
+    return overlayPathForBase(baseModuleSourceFile(desc));
+  }
+
+  bool hasOverlayFile(const index::ModuleDescriptor& desc) const {
+    if (abs_overlay_dir_.empty()) return false;
+    return isRegularFile(overlayPathForModule(desc));
   }
 
   bool isModuleAlreadyLoaded(ModuleId mid) const {
@@ -2508,6 +2554,19 @@ struct JITEngine::Impl {
 
   Result<std::unique_ptr<llvm::MemoryBuffer>> readModuleRawBytes(
       const index::ModuleDescriptor& desc) const {
+    // Check isolated object overlay first (applies to both direct .o and thin-archive .o).
+    if (!abs_overlay_dir_.empty()) {
+      std::string ov_path = overlayPathForModule(desc);
+      if (isRegularFile(ov_path)) {
+        auto ov_buf = llvm::MemoryBuffer::getFile(ov_path);
+        if (!ov_buf) {
+          return Error::make(ErrorCode::IOError,
+                             "Failed to read overlay module file '" + ov_path +
+                                 "': " + ov_buf.getError().message());
+        }
+        return std::move(*ov_buf);
+      }
+    }
     const std::string resolved_path = resolveModulePath(desc);
     if (desc.flags & index::kModFlagIsArchiveMember) {
       return ir::BitcodeLoader::readArchiveMemberBytes(
@@ -2813,27 +2872,26 @@ struct JITEngine::Impl {
     }
   }
 
-  // File whose contents `desc` is read from (the member itself for thin archives).
+  // File whose contents `desc` is currently read from (overlay if present, else base).
   std::string moduleSourceFile(const index::ModuleDescriptor& desc) const {
-    std::string path = resolveModulePath(desc);
-    if ((desc.flags & index::kModFlagIsArchiveMember) &&
-        (desc.flags & index::kModFlagIsThinArchive)) {
-      std::filesystem::path mp(desc.member_name);
-      if (!mp.is_absolute()) {
-        mp = std::filesystem::path(path).parent_path() / mp;
-      }
-      path = mp.string();
+    std::string base_path = baseModuleSourceFile(desc);
+    if (!abs_overlay_dir_.empty()) {
+      std::string ov = overlayPathForBase(base_path);
+      if (isRegularFile(ov)) return ov;
     }
-    return path;
+    return base_path;
   }
 
   // Checks that the on-disk `.o` / `.a` / thin-archive member predates the manifest
   // (using `<` so even modifications within the same coarse filesystem timer tick force
   // a fresh read & SHA-256 verification instead of serving a stale cached `.o`).
+  // Always returns false when an overlay file exists, because the manifest SHA-256 belongs
+  // to the base object rather than the overlay.
   bool isManifestShaFresh(const index::ModuleDescriptor& desc) const {
+    if (hasOverlayFile(desc)) return false;
     if (manifest_mtime_ns_ <= 0) return true;
     ScopedProfileNs prof_stat(profile_enabled_, prof_.cache_stat_ns);
-    const int64_t file_mtime_ns = getFileMtimeNs(moduleSourceFile(desc));
+    const int64_t file_mtime_ns = getFileMtimeNs(baseModuleSourceFile(desc));
     if (file_mtime_ns < 0) return true;
     if (file_mtime_ns < manifest_mtime_ns_) return true;
     prof_.stale_rehash_count.fetch_add(1, std::memory_order_relaxed);
@@ -4356,11 +4414,27 @@ struct JITEngine::Impl {
   // Warmset preload
   // ==========================================================================
 
-  std::string preloadPath(const index::ModuleDescriptor& desc) const {
-    std::string path = moduleSourceFile(desc);
-    std::error_code ec;
-    auto absolute = std::filesystem::absolute(path, ec);
-    return ec ? path : absolute.lexically_normal().string();
+  struct PreloadedFileEntry {
+    PreloadedFileStamp active;      // Effective path (overlay or base) + (mtime, size) loaded
+    std::string base_path;          // Canonical absolute base path under manifest baseDir()
+    std::string overlay_path;       // Canonical absolute overlay path (empty if overlay unset)
+    std::string canonical_base_id;  // Canonical module ID stripped of `#<sub_idx>`
+  };
+
+  PreloadedFileEntry makePreloadedEntry(const index::ModuleDescriptor& desc) const {
+    PreloadedFileEntry entry;
+    entry.base_path = baseModuleSourceFile(desc);
+    entry.overlay_path = overlayPathForBase(entry.base_path);
+    entry.canonical_base_id = std::string(stripSubModuleSuffix(desc.canonical_id));
+    if (!entry.overlay_path.empty()) {
+      auto ov_stamp = PreloadedFileStamp::read(entry.overlay_path);
+      if (ov_stamp.size >= 0) {
+        entry.active = std::move(ov_stamp);
+        return entry;
+      }
+    }
+    entry.active = PreloadedFileStamp::read(entry.base_path);
+    return entry;
   }
 
   uint32_t preloadThreadCount(size_t work_items) const {
@@ -4555,10 +4629,29 @@ struct JITEngine::Impl {
     struct timespec start_ts{};
     ::clock_gettime(CLOCK_REALTIME_COARSE, &start_ts);
 
+    // Snapshot already-loaded modules & stamped base paths so repeated incremental calls
+    // (FR-007a `preload_warmset` RPC) are 100% idempotent and O(delta).
+    std::unordered_set<ModuleId> already_loaded;
+    {
+      std::lock_guard<std::mutex> lock(mod_mu_);
+      for (const auto& [mid, ms] : mod_states_) {
+        if (ms.state == ModLoadState::Loaded) already_loaded.insert(mid);
+      }
+    }
+    std::unordered_set<std::string> already_stamped_bases;
+    {
+      std::lock_guard<std::mutex> lock(preload_mu_);
+      already_stamped_bases.reserve(preloaded_files_.size());
+      for (const auto& entry : preloaded_files_) {
+        already_stamped_bases.insert(entry.base_path);
+      }
+    }
+
     // 1. Match canonical IDs and stamp their files BEFORE reading them, so a concurrent
     //    rebuild can only make us report stale, never miss a change.
     std::vector<ModuleId> mods;
-    llvm::StringMap<PreloadedFileStamp> stamps;
+    llvm::StringMap<PreloadedFileEntry> stamps;
+    size_t matched_total = 0;
     {
       std::unordered_set<std::string_view> wanted(ws.module_canonical_ids.begin(),
                                                   ws.module_canonical_ids.end());
@@ -4567,17 +4660,20 @@ struct JITEngine::Impl {
       for (ModuleId mid = 0; mid < mc && !wanted.empty(); ++mid) {
         auto desc = manifest_->getModule(mid);
         if (!desc || !wanted.erase(desc->canonical_id)) continue;
+        ++matched_total;
+        if (already_loaded.count(mid)) continue;  // Already materialized in a prior preload.
         mods.push_back(mid);
-        std::string path = preloadPath(*desc);
-        auto [it, inserted] = stamps.try_emplace(path);
-        if (inserted) it->second = PreloadedFileStamp::read(std::move(path));
+        std::string base_path = baseModuleSourceFile(*desc);
+        if (already_stamped_bases.count(base_path)) continue;
+        auto [it, inserted] = stamps.try_emplace(base_path);
+        if (inserted) it->second = makePreloadedEntry(*desc);
       }
     }
-    st.matched_modules = mods.size();
-    st.skipped_errors += st.requested_modules - st.matched_modules;
+    st.matched_modules = matched_total;
+    st.skipped_errors += st.requested_modules - matched_total;
 
     // 2. Compile cache misses into the ObjectCache on all cores. Step 3 uses few threads.
-    if (cache_ && cache_->isEnabled()) {
+    if (cache_ && cache_->isEnabled() && !mods.empty()) {
       parallelFor(mods.size(), preloadThreadCount(mods.size()), [&](size_t i) {
         auto desc = manifest_->getModule(mods[i]);
         if (desc && !isCompiled(*desc)) (void)compileOrLoadCachedBitcode(*desc);
@@ -4591,40 +4687,43 @@ struct JITEngine::Impl {
     constexpr size_t kBlock = 64;
     constexpr uint32_t kMaxLinkWorkers = 4;
     std::atomic<size_t> materialized{0};
-    parallelFor(
-        (mods.size() + kBlock - 1) / kBlock,
-        std::min(kMaxLinkWorkers, preloadThreadCount(mods.size())), [&](size_t b) {
-          const size_t end = std::min(mods.size(), (b + 1) * kBlock);
-          std::vector<llvm::orc::SymbolStringPtr> probes;
-          for (size_t i = b * kBlock; i < end; ++i) {
-            if (!preloadModule(mods[i])) continue;
-            materialized.fetch_add(1, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lock(mod_mu_);
-            if (const auto& p = mod_states_[mods[i]].probe_sym) probes.push_back(p);
-          }
-          lookupBisecting(probes, llvm::orc::SymbolLookupFlags::RequiredSymbol);
-        });
+    if (!mods.empty()) {
+      parallelFor(
+          (mods.size() + kBlock - 1) / kBlock,
+          std::min(kMaxLinkWorkers, preloadThreadCount(mods.size())), [&](size_t b) {
+            const size_t end = std::min(mods.size(), (b + 1) * kBlock);
+            std::vector<llvm::orc::SymbolStringPtr> probes;
+            for (size_t i = b * kBlock; i < end; ++i) {
+              if (!preloadModule(mods[i])) continue;
+              materialized.fetch_add(1, std::memory_order_relaxed);
+              std::lock_guard<std::mutex> lock(mod_mu_);
+              if (const auto& p = mod_states_[mods[i]].probe_sym) probes.push_back(p);
+            }
+            lookupBisecting(probes, llvm::orc::SymbolLookupFlags::RequiredSymbol);
+          });
+    }
     st.materialized_modules = materialized.load(std::memory_order_relaxed);
-    st.skipped_errors += st.matched_modules - st.materialized_modules;
+    st.skipped_errors += mods.size() - st.materialized_modules;
     drainPendingCustomSectionTriggers();
     const double link_ms = elapsedMs(t0) - compile_ms;
 
-    // 4. Count what linked, including modules pulled in as dependencies.
+    // 4. Count what linked in this call, including modules pulled in as dependencies.
     std::vector<llvm::orc::SymbolStringPtr> probes;
     {
       std::lock_guard<std::mutex> lock(mod_mu_);
-      probes.reserve(mod_states_.size());
       for (const auto& [mid, ms] : mod_states_) {
-        if (ms.state == ModLoadState::Loaded && ms.probe_sym) {
+        if (ms.state == ModLoadState::Loaded && !already_loaded.count(mid) && ms.probe_sym) {
           probes.push_back(ms.probe_sym);
         }
       }
     }
-    const size_t link_failures = lookupReadyInBatches(
-        probes, llvm::orc::SymbolLookupFlags::RequiredSymbol, /*batch_size=*/256);
-    st.linked_modules = probes.size() - link_failures;
-    st.skipped_errors += link_failures;
-    drainPendingCustomSectionTriggers();
+    if (!probes.empty()) {
+      const size_t link_failures = lookupReadyInBatches(
+          probes, llvm::orc::SymbolLookupFlags::RequiredSymbol, /*batch_size=*/256);
+      st.linked_modules = probes.size() - link_failures;
+      st.skipped_errors += link_failures;
+      drainPendingCustomSectionTriggers();
+    }
 
     // 5. Create canonical stubs for recorded functions, then bypass all linked lazy stubs.
     if (!ws.resolved_symbols.empty()) {
@@ -4643,25 +4742,28 @@ struct JITEngine::Impl {
     }
     st.upgraded_slots = upgradeLinkedLazySlots(&st.skipped_errors);
 
-    // 6. Linking may have pulled in modules outside the warmset. Their files were stamped only
-    //    now, so treat any modified since we started as already stale.
+    // 6. Linking may have pulled in newly loaded modules outside the warmset. Their files
+    //    were stamped only now, so treat any modified since we started as already stale.
     bool stale = false;
     {
-      std::vector<ModuleId> loaded;
+      std::vector<ModuleId> newly_loaded;
       {
         std::lock_guard<std::mutex> lock(mod_mu_);
         for (const auto& [mid, ms] : mod_states_) {
-          if (ms.state == ModLoadState::Loaded) loaded.push_back(mid);
+          if (ms.state == ModLoadState::Loaded && !already_loaded.count(mid)) {
+            newly_loaded.push_back(mid);
+          }
         }
       }
-      for (ModuleId mid : loaded) {
+      for (ModuleId mid : newly_loaded) {
         auto desc = manifest_->getModule(mid);
         if (!desc) continue;
-        std::string path = preloadPath(*desc);
-        auto [it, inserted] = stamps.try_emplace(path);
+        std::string base_path = baseModuleSourceFile(*desc);
+        if (already_stamped_bases.count(base_path)) continue;
+        auto [it, inserted] = stamps.try_emplace(base_path);
         if (!inserted) continue;
-        it->second = PreloadedFileStamp::read(std::move(path));
-        const auto& s = it->second;
+        it->second = makePreloadedEntry(*desc);
+        const auto& s = it->second.active;
         stale |= s.size < 0 ||
                  std::pair(s.mtime_sec, s.mtime_nsec) >=
                      std::pair<int64_t, int64_t>(start_ts.tv_sec, start_ts.tv_nsec);
@@ -4671,7 +4773,11 @@ struct JITEngine::Impl {
       std::lock_guard<std::mutex> lock(preload_mu_);
       preload_raced_with_writer_ |= stale;
       preloaded_files_.reserve(preloaded_files_.size() + stamps.size());
-      for (auto& kv : stamps) preloaded_files_.push_back(std::move(kv.second));
+      for (auto& kv : stamps) {
+        if (already_stamped_bases.insert(kv.second.base_path).second) {
+          preloaded_files_.push_back(std::move(kv.second));
+        }
+      }
     }
 
     // pthread_join() returns slightly before the kernel drops the thread from
@@ -4710,13 +4816,21 @@ struct JITEngine::Impl {
       const size_t end = std::min(n, (b + 1) * kBlock);
       for (size_t i = b * kBlock; i < end; ++i) {
         if (!changes && stale.load(std::memory_order_relaxed)) break;
-        const auto& old = preloaded_files_[i];
-        auto current = PreloadedFileStamp::read(old.path);
-        if (old.size >= 0 && current == old) continue;
+        const auto& entry = preloaded_files_[i];
+        PreloadedFileStamp current;
+        if (!entry.overlay_path.empty()) {
+          current = PreloadedFileStamp::read(entry.overlay_path);
+        }
+        if (current.size < 0) {
+          current = PreloadedFileStamp::read(entry.base_path);
+        }
+        if (entry.active.size >= 0 && current == entry.active) continue;
         stale.store(true, std::memory_order_relaxed);
         if (changes) {
-          bool missing = old.size < 0 || current.size < 0;
-          dirty[b].push_back({old.path, old, std::move(current), missing});
+          bool missing = entry.active.size < 0 || current.size < 0;
+          std::string effective_path = current.path;
+          dirty[b].push_back({std::move(effective_path), entry.active, std::move(current),
+                              missing});
         }
       }
     });
@@ -4733,10 +4847,39 @@ struct JITEngine::Impl {
       if (stamp.size >= 0) by_path[stamp.path] = &stamp;
     }
     std::lock_guard<std::mutex> lock(preload_mu_);
-    for (auto& old : preloaded_files_) {
-      auto it = by_path.find(old.path);
-      if (it != by_path.end()) old = *it->second;
+    for (auto& entry : preloaded_files_) {
+      const PreloadedFileStamp* matched = nullptr;
+      if (auto it = by_path.find(entry.active.path); it != by_path.end()) {
+        matched = it->second;
+      } else if (!entry.overlay_path.empty()) {
+        if (auto it = by_path.find(entry.overlay_path); it != by_path.end()) {
+          matched = it->second;
+        }
+      }
+      if (!matched) {
+        if (auto it = by_path.find(entry.base_path); it != by_path.end()) {
+          matched = it->second;
+        }
+      }
+      if (matched) entry.active = *matched;
     }
+  }
+
+  std::optional<std::string> findModuleBySourcePath(std::string_view path,
+                                                    uint32_t sub_module_index) const {
+    if (path.empty()) return std::nullopt;
+    std::error_code ec;
+    auto abs_p = std::filesystem::absolute(std::filesystem::path(path), ec);
+    const std::string norm = ec ? std::string(path) : abs_p.lexically_normal().string();
+    std::lock_guard<std::mutex> lock(preload_mu_);
+    for (const auto& entry : preloaded_files_) {
+      if (entry.canonical_base_id.empty()) continue;
+      if (entry.active.path == norm || entry.base_path == norm ||
+          (!entry.overlay_path.empty() && entry.overlay_path == norm)) {
+        return entry.canonical_base_id + "#" + std::to_string(sub_module_index);
+      }
+    }
+    return std::nullopt;
   }
 
   WarmsetData exportWarmset(
@@ -4906,10 +5049,12 @@ struct JITEngine::Impl {
   std::mutex deferred_cb_mu_;
   std::function<void(size_t, size_t)> deferred_count_cb_;
 
-  // Warmset preload state
+  // Warmset preload state & resolved overlay directories
   mutable std::mutex preload_mu_;
-  std::vector<PreloadedFileStamp> preloaded_files_;
+  std::vector<PreloadedFileEntry> preloaded_files_;
   bool preload_raced_with_writer_ = false;
+  std::string abs_base_dir_;
+  std::string abs_overlay_dir_;
 
   // Manifest freshness, cold-miss opt level & profiling
   uint8_t cold_opt_level_ = 0;
@@ -5104,7 +5249,18 @@ Error JITEngine::initialize() {
   impl_->guest_jd_ = &impl_->es_->createBareJITDylib("llvmvm.guest");
 
   // Populate external libraries & native ELF TLS symbol set from open manifest.
+  if (!impl_->cfg_.obj_overlay_dir.empty()) {
+    std::error_code oec;
+    auto ov = std::filesystem::absolute(impl_->cfg_.obj_overlay_dir, oec);
+    impl_->abs_overlay_dir_ = oec ? impl_->cfg_.obj_overlay_dir : ov.lexically_normal().string();
+  }
   if (impl_->manifest_ && impl_->manifest_->isOpen()) {
+    std::string_view base = impl_->manifest_->baseDir();
+    if (!base.empty()) {
+      std::error_code bec;
+      auto bp = std::filesystem::absolute(std::filesystem::path(base), bec);
+      impl_->abs_base_dir_ = bec ? std::string(base) : bp.lexically_normal().string();
+    }
     const size_t mc = impl_->manifest_->moduleCount();
     if (mc > 0) {
       impl_->mod_kind_cache_ = std::make_unique<std::atomic<uint8_t>[]>(mc);
@@ -5477,6 +5633,13 @@ std::vector<StalePreloadedFile> JITEngine::collectStalePreloadedFiles() const {
 
 void JITEngine::updatePreloadedFileStamps(const std::vector<PreloadedFileStamp>& updated) {
   impl_->updatePreloadedFileStamps(updated);
+}
+
+std::optional<std::string> JITEngine::findModuleBySourcePath(
+    std::string_view path,
+    uint32_t sub_module_index) const {
+  if (!impl_->initialized_) return std::nullopt;
+  return impl_->findModuleBySourcePath(path, sub_module_index);
 }
 
 void JITEngine::reclaimResource(hotswap::GenerationResourceHandle handle) {

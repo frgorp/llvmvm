@@ -179,6 +179,12 @@ class JITEngine {
   std::vector<StalePreloadedFile> collectStalePreloadedFiles() const;
   void updatePreloadedFileStamps(const std::vector<PreloadedFileStamp>& updated);
 
+  // Resolves a preloaded base or overlay object path back to its canonical module ID
+  // (e.g. for `-g0` hotswaps of overlay or thin-archive `.o` files).
+  std::optional<std::string> findModuleBySourcePath(
+      std::string_view path,
+      uint32_t sub_module_index = 0) const;
+
   // Reclaims an orc::ResourceTracker handle once EpochReclaimer proves quiescence.
   void reclaimResource(hotswap::GenerationResourceHandle handle);
 

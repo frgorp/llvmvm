@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "llvmvm/core/logging.h"
+#include "llvmvm/core/util.h"
 #include "llvmvm/index/indexer.h"
 #include "llvmvm/ir/loader.h"
 #include "llvmvm/ir/passes.h"
@@ -326,6 +327,9 @@ Error LLVMVM::initialize() {
   if (cfg_.enable_object_cache && !cfg_.object_cache_dir.empty()) {
     setenv("LLVMVM_CACHE_DIR", cfg_.object_cache_dir.c_str(), 0);
   }
+  if (!cfg_.obj_overlay_dir.empty()) {
+    setenv("LLVMVM_OBJ_OVERLAY_DIR", cfg_.obj_overlay_dir.c_str(), 0);
+  }
 
   // Options that came from the command line must reach re-executed child processes too.
   if (!cfg_.enable_crash_symbolizer) setenv("LLVMVM_NO_CRASH_SYMBOLIZER", "1", 1);
@@ -494,6 +498,48 @@ Error LLVMVM::startPassiveControlServer() {
         }
         updatePreloadedFileStamps(updated);
       });
+  server->setPreloadWarmsetCallback(
+      [this](const std::vector<std::string>& paths,
+             const std::vector<std::string>& modules,
+             const std::vector<std::string>& symbols)
+          -> Result<hotswap::WarmsetPreloadSummary> {
+        std::vector<std::string> expanded_files;
+        std::error_code ec;
+        for (const auto& p : paths) {
+          if (std::filesystem::is_directory(p, ec)) {
+            auto dir_files = listWarmsetFilesInDir(p);
+            expanded_files.insert(expanded_files.end(), dir_files.begin(), dir_files.end());
+          } else {
+            expanded_files.push_back(p);
+          }
+        }
+        jit::WarmsetData ws;
+        if (!expanded_files.empty()) {
+          if (auto err = mergeWarmsetFiles(expanded_files, ws); err) return err;
+        }
+        if (!modules.empty()) {
+          std::unordered_set<std::string> seen(ws.module_canonical_ids.begin(),
+                                               ws.module_canonical_ids.end());
+          for (const auto& m : modules) {
+            if (seen.insert(m).second) ws.module_canonical_ids.push_back(m);
+          }
+        }
+        if (!symbols.empty()) {
+          std::unordered_set<std::string> seen(ws.resolved_symbols.begin(),
+                                               ws.resolved_symbols.end());
+          for (const auto& s : symbols) {
+            if (seen.insert(s).second) ws.resolved_symbols.push_back(s);
+          }
+        }
+        auto st_res = preloadWarmsetData(ws);
+        if (!st_res.ok()) return st_res.error();
+        const auto& s = st_res.value();
+        return hotswap::WarmsetPreloadSummary{
+            s.requested_modules,    s.matched_modules, s.materialized_modules,
+            s.linked_modules,       s.upgraded_slots,  s.skipped_errors,
+            s.elapsed_ms,
+        };
+      });
   if (auto err = server->startPassive(); err) return err;
   control_ = std::move(server);
   passive_control_ = true;
@@ -642,16 +688,12 @@ Error LLVMVM::materializeModuleTier0(ModuleId id) {
     return jit_->materializeModule(id);
   }
 
-  // Load raw bitcode bytes (direct file or archive member), resolving relative to manifest baseDir().
-  auto resolvePath = [&](const std::string& p) -> std::string {
-    std::filesystem::path fp(p);
-    if (fp.is_absolute() || manifest_->baseDir().empty()) return p;
-    return (std::filesystem::path(manifest_->baseDir()) / fp).lexically_normal().string();
-  };
-  const std::string abs_file_path = resolvePath(desc.file_path);
+  // Load raw bitcode bytes (direct file, overlay override, or archive member).
+  bool using_overlay = false;
+  const std::string abs_file_path = resolveModuleSourceFile(desc, &using_overlay);
 
   std::unique_ptr<llvm::MemoryBuffer> raw_buf;
-  if (desc.flags & index::kModFlagIsArchiveMember) {
+  if (!using_overlay && (desc.flags & index::kModFlagIsArchiveMember)) {
     const bool is_thin = (desc.flags & index::kModFlagIsThinArchive) != 0;
     auto mem_res = ir::BitcodeLoader::readArchiveMemberBytes(
         abs_file_path, desc.member_name, desc.member_offset, desc.member_size, is_thin);
@@ -971,6 +1013,45 @@ Result<jit::WarmsetPreloadStats> LLVMVM::preloadWarmsetFiles(
   return jit_->preloadWarmset(ws);
 }
 
+Result<jit::WarmsetPreloadStats> LLVMVM::preloadWarmsetData(const jit::WarmsetData& ws) {
+  if (auto err = initialize(); err) return err;
+  return jit_->preloadWarmset(ws);
+}
+
+Error LLVMVM::recordWarmsetToDir(const std::string& dir, ProcessRole role_hint) const {
+  if (dir.empty()) return Error::success();
+  // Read live /proc/self/cmdline so children forked by an inner zygote (which rewrite
+  // argv via SetProcessTitleFromCommandLine) report their true role (e.g. renderer).
+  ProcessRole effective_role =
+      (role_hint != ProcessRole::Standalone) ? role_hint : cfg_.role;
+  {
+    std::ifstream f("/proc/self/cmdline", std::ios::binary);
+    if (f) {
+      std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      std::vector<std::string> live_argv;
+      size_t start = 0;
+      for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\0' || raw[i] == ' ' || raw[i] == '\t') {
+          if (i > start) live_argv.push_back(raw.substr(start, i - start));
+          start = i + 1;
+        }
+      }
+      if (start < raw.size()) live_argv.push_back(raw.substr(start));
+      ProcessRole live_role = detectProcessRole(live_argv, /*is_chrome_launcher=*/false);
+      if (live_role == ProcessRole::Renderer || live_role == ProcessRole::Gpu ||
+          live_role == ProcessRole::Utility || live_role == ProcessRole::Zygote) {
+        effective_role = live_role;
+      }
+    }
+  }
+  const std::string out_path =
+      (std::filesystem::path(dir) /
+       (std::string(processRoleToString(effective_role)) + "_" +
+        std::to_string(static_cast<long>(getpid())) + ".warmset"))
+          .string();
+  return saveWarmsetFile(out_path, /*min_bitcode_modules=*/1);
+}
+
 Error LLVMVM::saveWarmsetFile(const std::string& path, size_t min_bitcode_modules) const {
   if (!initialized_ || !jit_) {
     return Error::make(ErrorCode::InternalError, "cannot save warmset before VM initialize");
@@ -1075,6 +1156,9 @@ void LLVMVM::resetForForkedChild(std::vector<std::string> guest_argv, ProcessRol
   if (cfg_.enable_object_cache && !cfg_.object_cache_dir.empty()) {
     setenv("LLVMVM_CACHE_DIR", cfg_.object_cache_dir.c_str(), 0);
   }
+  if (!cfg_.obj_overlay_dir.empty()) {
+    setenv("LLVMVM_OBJ_OVERLAY_DIR", cfg_.obj_overlay_dir.c_str(), 0);
+  }
   init_runner_ = std::make_unique<jit::InitRunner>();
   g_active_vm = this;
 }
@@ -1106,10 +1190,35 @@ std::string LLVMVM::resolveModuleIdForSwap(
   }
 
   // 2. Match by canonical file path in manifest (and hydrate just that module).
+  //    Also map overlay paths back to their manifest-relative path and check preloaded
+  //    entries so `-g0` overlay / thin-archive swaps resolve in O(1).
   if (auto mod_id = manifest_->findModuleByFilePath(input.bitcode_path, input.sub_module_index)) {
     if (auto desc = manifest_->getModule(*mod_id)) {
       if (jit_) jit_->hydrateModuleMetadata(desc->canonical_id);
       return desc->canonical_id;
+    }
+  }
+  if (!cfg_.obj_overlay_dir.empty()) {
+    std::error_code oec;
+    auto abs_ov = std::filesystem::absolute(cfg_.obj_overlay_dir, oec);
+    auto abs_in = std::filesystem::absolute(input.bitcode_path, oec);
+    std::string ov_str = oec ? cfg_.obj_overlay_dir : abs_ov.lexically_normal().string();
+    std::string in_str = oec ? input.bitcode_path : abs_in.lexically_normal().string();
+    std::string rel = util::makeRelativeIfUnder(ov_str, in_str);
+    if (!rel.empty() && rel != "." && rel[0] != '/' && !rel.starts_with("..")) {
+      if (auto mod_id = manifest_->findModuleByFilePath(rel, input.sub_module_index)) {
+        if (auto desc = manifest_->getModule(*mod_id)) {
+          if (jit_) jit_->hydrateModuleMetadata(desc->canonical_id);
+          return desc->canonical_id;
+        }
+      }
+    }
+  }
+  if (jit_) {
+    if (auto preloaded_id =
+            jit_->findModuleBySourcePath(input.bitcode_path, input.sub_module_index)) {
+      jit_->hydrateModuleMetadata(*preloaded_id);
+      return *preloaded_id;
     }
   }
 
@@ -1274,6 +1383,46 @@ Result<hotswap::CompiledSwapArtifact> LLVMVM::compileSwapCandidate(
   return artifact;
 }
 
+std::string LLVMVM::resolveModuleSourceFile(const index::ModuleDescriptor& desc,
+                                            bool* is_overlay_out) const {
+  if (is_overlay_out) *is_overlay_out = false;
+  std::filesystem::path fp(desc.file_path);
+  std::string base_path = (fp.is_absolute() || !manifest_ || manifest_->baseDir().empty())
+                              ? desc.file_path
+                              : (std::filesystem::path(manifest_->baseDir()) / fp)
+                                    .lexically_normal()
+                                    .string();
+  std::string member_path = base_path;
+  if ((desc.flags & index::kModFlagIsArchiveMember) &&
+      (desc.flags & index::kModFlagIsThinArchive)) {
+    std::filesystem::path mp(desc.member_name);
+    if (!mp.is_absolute()) {
+      mp = std::filesystem::path(base_path).parent_path() / mp;
+    }
+    member_path = mp.lexically_normal().string();
+  }
+  if (!cfg_.obj_overlay_dir.empty() && manifest_ && !manifest_->baseDir().empty()) {
+    std::error_code ec;
+    auto abs_base = std::filesystem::absolute(std::filesystem::path(manifest_->baseDir()), ec);
+    auto abs_mem = std::filesystem::absolute(std::filesystem::path(member_path), ec);
+    auto abs_ov = std::filesystem::absolute(std::filesystem::path(cfg_.obj_overlay_dir), ec);
+    if (!ec) {
+      std::string rel = util::makeRelativeIfUnder(abs_base.lexically_normal().string(),
+                                                  abs_mem.lexically_normal().string());
+      if (!rel.empty() && rel != "." && rel[0] != '/' && !rel.starts_with("..")) {
+        std::string ov_cand =
+            (abs_ov.lexically_normal() / rel).lexically_normal().string();
+        struct stat st{};
+        if (::stat(ov_cand.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+          if (is_overlay_out) *is_overlay_out = true;
+          return ov_cand;
+        }
+      }
+    }
+  }
+  return base_path;
+}
+
 Result<void*> LLVMVM::materializeSymbolForTier(std::string_view canonical_name,
                                                Tier target_tier) {
   auto sym_opt = metadata_->getSymbol(canonical_name);
@@ -1305,12 +1454,7 @@ Result<void*> LLVMVM::materializeSymbolForTier(std::string_view canonical_name,
   if (file_path.empty()) {
     if (auto mod_id = manifest_->findModuleByCanonicalId(module_id)) {
       if (auto desc = manifest_->getModule(*mod_id)) {
-        std::filesystem::path fp(desc->file_path);
-        file_path = (fp.is_absolute() || manifest_->baseDir().empty())
-                        ? desc->file_path
-                        : (std::filesystem::path(manifest_->baseDir()) / fp)
-                              .lexically_normal()
-                              .string();
+        file_path = resolveModuleSourceFile(*desc);
         sub_idx = desc->sub_module_index;
       }
     }

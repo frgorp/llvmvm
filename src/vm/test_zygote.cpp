@@ -371,6 +371,10 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
       warmset_paths.push_back(extra);
     }
   }
+  for (const auto& wdir : opts.warmset_dirs) {
+    auto dir_files = listWarmsetFilesInDir(wdir);
+    warmset_paths.insert(warmset_paths.end(), dir_files.begin(), dir_files.end());
+  }
   if (!warmset_paths.empty()) {
     auto ws_res = vm.preloadWarmsetFiles(warmset_paths);
     if (!ws_res.ok()) {
@@ -818,6 +822,16 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
             _exit(127);
           }
           const int rc = res.value();
+          if (rc == 0) {
+            if (const char* rec_dir = std::getenv("LLVMVM_RECORD_WARMSET_DIR");
+                rec_dir && *rec_dir) {
+              if (auto werr = vm.recordWarmsetToDir(rec_dir, child_role);
+                  werr && opts.vm_cfg.verbose) {
+                std::cerr << "[llvmvm:zygote-child] warning: recordWarmsetToDir failed: "
+                          << werr.message << "\n";
+              }
+            }
+          }
           vm.shutdown();
           std::cout.flush();
           std::cerr.flush();

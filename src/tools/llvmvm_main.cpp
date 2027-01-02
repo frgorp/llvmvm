@@ -37,7 +37,8 @@ void printUsage(const char* prog) {
       << "Usage:\n"
       << "  " << prog << " run [options] <manifest.llvmvm.manifest | inputs...> [-- guest_args...]\n"
       << "  " << prog << " zygote --manifest <m> --socket <sock> [--warmset <ws>]\n"
-      << "             [--extra-warmset <ws> ...] [--virtual-exe <p>] [--parent-pid <pid>]\n"
+      << "             [--extra-warmset <ws> ...] [--warmset-dir <dir> ...]\n"
+      << "             [--overlay-dir <dir>] [--virtual-exe <p>] [--parent-pid <pid>]\n"
       << "             [--idle-timeout <sec>] [--exit-on-stale] [--hotswap-on-stale]\n"
       << "             [--control] [--share-subproc-zygote] [--session <id>]\n"
       << "             [--control-dir <dir>] [vm_options...]\n"
@@ -48,8 +49,9 @@ void printUsage(const char* prog) {
       << "  Set LLVMVM_TEST_ZYGOTE=0 to disable automatic test zygote spawning/connection,\n"
       << "  LLVMVM_SUBPROC_ZYGOTE=0 to disable child subprocess zygote delegation,\n"
       << "  LLVMVM_SUBPROC_ZYGOTE_SOCK=<sock> to delegate eligible --type=<role> subprocesses,\n"
-      << "  LLVMVM_WARMSET_PATH=<path> to override <manifest>.warmset, or\n"
-      << "  LLVMVM_RECORD_WARMSET=<path> to record a warmset on exit.\n"
+      << "  LLVMVM_OBJ_OVERLAY_DIR=<dir> to overlay compiled .o files before manifest baseDir,\n"
+      << "  LLVMVM_WARMSET_PATH=<path> / LLVMVM_WARMSET_DIR=<dir> to override warmset loading,\n"
+      << "  LLVMVM_RECORD_WARMSET=<path> or LLVMVM_RECORD_WARMSET_DIR=<dir> to record warmsets.\n"
       << "\nOptions:\n"
       << "  --manifest <path>           Load pre-built binary *.llvmvm.manifest\n"
       << "  --tier=<0|1|auto>           Execution tier (default: 1)\n"
@@ -58,6 +60,7 @@ void printUsage(const char* prog) {
       << "  --trace-ir=<regex>          Trace IR instructions for matching Tier 0 functions\n"
       << "  --no-jit-fallback           Disallow Tier 1 fallback for inline asm in Tier 0\n"
       << "  --cache-dir=<dir>           Persistent disk object cache directory\n"
+      << "  --overlay-dir=<dir>         Isolated object overlay directory (also LLVMVM_OBJ_OVERLAY_DIR)\n"
       << "  --no-cache                  Disable persistent disk object cache\n"
       << "  --threads=<N> / -j <N>      Parallel JIT compile threads (0 = auto)\n"
       << "  --opt=<0|1|2|3>             CodeGen optimization level (default: 1)\n"
@@ -121,6 +124,9 @@ void applyEnvOverrides(llvmvm::VMConfig& cfg) {
   }
   if (const char* cd = std::getenv("LLVMVM_CACHE_DIR"); cd && *cd) {
     cfg.object_cache_dir = cd;
+  }
+  if (const char* ov = std::getenv("LLVMVM_OBJ_OVERLAY_DIR"); ov && *ov) {
+    cfg.obj_overlay_dir = ov;
   }
   if (const char* ctrl = std::getenv("LLVMVM_DISABLE_CONTROL"); ctrl && std::string_view(ctrl) == "1") {
     cfg.enable_control_server = false;
@@ -214,6 +220,18 @@ int runZygoteSubcommand(int argc, char** argv, llvmvm::VMConfig base_cfg) {
       opts.extra_warmset_paths.emplace_back(v);
     } else if (arg.starts_with("--extra-warmset=")) {
       opts.extra_warmset_paths.emplace_back(arg.substr(16));
+    } else if (arg == "--warmset-dir") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.warmset_dirs.emplace_back(v);
+    } else if (arg.starts_with("--warmset-dir=")) {
+      opts.warmset_dirs.emplace_back(arg.substr(14));
+    } else if (arg == "--overlay-dir") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.vm_cfg.obj_overlay_dir = std::string(v);
+    } else if (arg.starts_with("--overlay-dir=")) {
+      opts.vm_cfg.obj_overlay_dir = std::string(arg.substr(14));
     } else if (arg == "--virtual-exe") {
       std::string_view v;
       if (!requireVal(arg, v)) return 2;
@@ -362,6 +380,9 @@ int main(int argc, char** argv) {
     const char* ws_env = std::getenv("LLVMVM_WARMSET_PATH");
     const std::string warmset_path =
         (ws_env && *ws_env) ? std::string(ws_env) : (auto_manifest + ".warmset");
+    const char* ws_dir_env = std::getenv("LLVMVM_WARMSET_DIR");
+    const std::string warmset_dir =
+        (ws_dir_env && *ws_dir_env) ? std::string(ws_dir_env) : "";
 
     auto tryDelegateToZygote = [&](const std::string& sock_path) {
       auto cres = llvmvm::runTestZygoteClient(sock_path, argc, argv);
@@ -407,11 +428,14 @@ int main(int argc, char** argv) {
     std::string spawned_zygote_sock;
     bool set_subproc_sock_env = false;
     std::error_code ws_ec;
+    const bool has_warmset_source =
+        std::filesystem::exists(warmset_path, ws_ec) ||
+        (!warmset_dir.empty() && std::filesystem::is_directory(warmset_dir, ws_ec));
     const bool should_spawn_zygote =
         !tz_disabled && tz_sock.empty() && !has_single_process_tests &&
         !has_gtest_list_tests && !has_type_flag &&
         (has_gtest_filter || has_test_launcher_jobs || tz_forced) &&
-        std::filesystem::exists(warmset_path, ws_ec);
+        has_warmset_source;
 
     if (should_spawn_zygote) {
       if (cfg.enable_object_cache) {
@@ -451,6 +475,14 @@ int main(int argc, char** argv) {
             ppid_str,
             "--exit-on-stale",
         };
+        if (!warmset_dir.empty()) {
+          zargs.push_back("--warmset-dir");
+          zargs.push_back(warmset_dir);
+        }
+        if (!cfg.obj_overlay_dir.empty()) {
+          zargs.push_back("--overlay-dir");
+          zargs.push_back(cfg.obj_overlay_dir);
+        }
         if (sp_enabled) {
           zargs.push_back("--share-subproc-zygote");
           for (const char* role_suf : {"gpu", "renderer", "utility", "zygote"}) {
@@ -517,6 +549,13 @@ int main(int argc, char** argv) {
                                   launcher_role == llvmvm::ProcessRole::Gpu ||
                                   launcher_role == llvmvm::ProcessRole::Utility);
     if (rc == 0) {
+      if (const char* rec_dir_env = std::getenv("LLVMVM_RECORD_WARMSET_DIR");
+          rec_dir_env && *rec_dir_env) {
+        if (auto werr = vm.recordWarmsetToDir(rec_dir_env, launcher_role);
+            werr && verbose_flag) {
+          std::cerr << "[llvmvm] warning: recordWarmsetToDir failed: " << werr.message << "\n";
+        }
+      }
       const char* rec_env = std::getenv("LLVMVM_RECORD_WARMSET");
       const char* rec_role_env = std::getenv("LLVMVM_RECORD_WARMSET_ROLE");
       const bool rec_role = (rec_role_env && std::string_view(rec_role_env) == "1");
@@ -635,6 +674,12 @@ int main(int argc, char** argv) {
       std::string_view v;
       if (!requireVal(arg, v)) return 2;
       cfg.object_cache_dir = std::string(v);
+    } else if (arg.starts_with("--overlay-dir=")) {
+      cfg.obj_overlay_dir = std::string(arg.substr(14));
+    } else if (arg == "--overlay-dir") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      cfg.obj_overlay_dir = std::string(v);
     } else if (arg == "--no-cache") {
       cfg.enable_object_cache = false;
     } else if (arg == "-j" || arg == "--threads") {
@@ -752,6 +797,13 @@ int main(int argc, char** argv) {
     return 127;
   }
   if (res.value() == 0) {
+    if (const char* rec_dir_env = std::getenv("LLVMVM_RECORD_WARMSET_DIR");
+        rec_dir_env && *rec_dir_env) {
+      if (auto werr = vm.recordWarmsetToDir(rec_dir_env, vm.config().role);
+          werr && verbose_flag) {
+        std::cerr << "[llvmvm] warning: recordWarmsetToDir failed: " << werr.message << "\n";
+      }
+    }
     if (const char* rec_env = std::getenv("LLVMVM_RECORD_WARMSET"); rec_env && *rec_env) {
       if (auto werr = vm.saveWarmsetFile(rec_env, /*min_bitcode_modules=*/1);
           werr && verbose_flag) {

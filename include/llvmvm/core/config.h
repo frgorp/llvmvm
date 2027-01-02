@@ -34,9 +34,10 @@ struct VMConfig {
   uint32_t compile_threads = 0;                          // 0 = auto (min(16, hw_concurrency))
   uint8_t codegen_opt_level = 1;                         // 0=None, 1=Less(Fast), 2=Default, 3=Aggressive
 
-  // Persistent object cache
+  // Persistent object cache & isolated object overlay
   bool enable_object_cache = true;
   std::string object_cache_dir;  // Defaults to ~/.cache/llvmvm/objcache
+  std::string obj_overlay_dir;   // Optional overlay dir checked before manifest baseDir()
 
   // Hotswap & control plane
   bool enable_control_server = true;

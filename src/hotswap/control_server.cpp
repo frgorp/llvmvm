@@ -972,6 +972,66 @@ std::string ControlServer::handleJsonRpcRequest(std::string_view line) {
     return makeJsonRpcResult(id, res);
   }
 
+  // --- preload_warmset ---
+  if (method == "preload_warmset") {
+    if (!preload_warmset_cb_) {
+      return makeJsonRpcError(id, -32000,
+                              "preload_warmset is only supported on passive pre-main zygotes");
+    }
+    std::vector<std::string> paths;
+    std::vector<std::string> modules;
+    std::vector<std::string> symbols;
+    if (const auto* p = params.get("path"); p && p->isString() && !p->asString().empty()) {
+      paths.push_back(p->asString());
+    }
+    if (const auto* d = params.get("dir"); d && d->isString() && !d->asString().empty()) {
+      paths.push_back(d->asString());
+    }
+    if (const auto* ps = params.get("paths"); ps && ps->isArray()) {
+      for (const auto& item : ps->asArray()) {
+        if (item.isString() && !item.asString().empty()) {
+          paths.push_back(item.asString());
+        }
+      }
+    }
+    if (const auto* ms = params.get("modules"); ms && ms->isArray()) {
+      for (const auto& item : ms->asArray()) {
+        if (item.isString() && !item.asString().empty()) {
+          modules.push_back(item.asString());
+        }
+      }
+    }
+    if (const auto* ss = params.get("symbols"); ss && ss->isArray()) {
+      for (const auto& item : ss->asArray()) {
+        if (item.isString() && !item.asString().empty()) {
+          symbols.push_back(item.asString());
+        }
+      }
+    }
+    if (paths.empty() && modules.empty() && symbols.empty()) {
+      return makeJsonRpcError(
+          id, -32602,
+          "preload_warmset requires params.path, params.paths, params.dir, params.modules, or params.symbols");
+    }
+
+    auto res = preload_warmset_cb_(paths, modules, symbols);
+    if (!res.ok()) {
+      return makeJsonRpcError(id, -32001, res.error().message);
+    }
+    updateProcessDescriptor();
+    const auto& s = res.value();
+    json::Value out = json::Value::object();
+    out["ok"] = true;
+    out["requested_modules"] = static_cast<uint64_t>(s.requested_modules);
+    out["matched_modules"] = static_cast<uint64_t>(s.matched_modules);
+    out["materialized_modules"] = static_cast<uint64_t>(s.materialized_modules);
+    out["linked_modules"] = static_cast<uint64_t>(s.linked_modules);
+    out["upgraded_slots"] = static_cast<uint64_t>(s.upgraded_slots);
+    out["skipped_errors"] = static_cast<uint64_t>(s.skipped_errors);
+    out["elapsed_ms"] = std::round(s.elapsed_ms * 100.0) / 100.0;
+    return makeJsonRpcResult(id, std::move(out));
+  }
+
   // --- reclaim ---
   if (method == "reclaim") {
     if (!hotswap_) {

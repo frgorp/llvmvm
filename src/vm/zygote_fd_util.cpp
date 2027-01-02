@@ -7,6 +7,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <poll.h>
 #include <sys/socket.h>
@@ -244,6 +245,24 @@ Error mergeWarmsetFiles(const std::vector<std::string>& paths, jit::WarmsetData&
   }
   out = std::move(merged);
   return Error::success();
+}
+
+std::vector<std::string> listWarmsetFilesInDir(const std::string& dir) {
+  std::vector<std::string> files;
+  if (dir.empty()) return files;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec)) return files;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) break;
+    std::error_code fec;
+    if (!entry.is_regular_file(fec)) continue;
+    std::string fname = entry.path().filename().string();
+    if (fname.empty() || fname[0] == '.') continue;
+    if (!fname.ends_with(".warmset")) continue;
+    files.push_back(entry.path().string());
+  }
+  std::sort(files.begin(), files.end());
+  return files;
 }
 
 }  // namespace llvmvm

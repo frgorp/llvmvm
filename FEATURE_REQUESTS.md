@@ -84,7 +84,7 @@ In non-component ThinLTO bitcode builds (`is_component_build = false`), editing 
 
 ## FR-005: Multi-Role Unified Warmset Recording & Auto-Merge
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -102,7 +102,7 @@ Subprocess child delegation (`--share-subproc-zygote`) currently preloads a sing
 
 ## FR-006: Persistent Shadow Graph Cache & Isolated Object Overlay (`LLVMVM_OBJ_OVERLAY_DIR`)
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -123,7 +123,7 @@ Two build-integration frictions surfaced during multi-cycle benchmarks:
 
 ## FR-007: Incremental Warmset Growth & Post-Init Unit-Test Checkpointing
 
-- **Status:** Open
+- **Status:** In Progress (incremental `preload_warmset` RPC + CLI landed; `--checkpoint-after-ctors` open)
 - **Priority:** High
 
 ### Problem
@@ -141,7 +141,7 @@ A pre-`main()` persistent zygote slashes unit-test suites whose modules are alre
 
 ## FR-008: Cross-File Shared PCH Pre-Warming for First-Touch `.cc` Compiles
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** Medium
 
 ### Problem
@@ -159,7 +159,7 @@ A pre-`main()` persistent zygote slashes unit-test suites whose modules are alre
 
 ## FR-009: Zero-Link Android Native C++ / Bitcode Iteration Support
 
-- **Status:** Open
+- **Status:** In Progress (`solink` `.so` support in `build-objs` landed; Android runtime/bitcode exploration open)
 - **Priority:** Medium
 
 ### Problem

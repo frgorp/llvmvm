@@ -40,6 +40,17 @@ struct SymbolizedAddress {
   GenerationId generation = 1;
 };
 
+// Summary returned by the `preload_warmset` JSON-RPC on passive pre-main() zygotes.
+struct WarmsetPreloadSummary {
+  size_t requested_modules = 0;
+  size_t matched_modules = 0;
+  size_t materialized_modules = 0;
+  size_t linked_modules = 0;
+  size_t upgraded_slots = 0;
+  size_t skipped_errors = 0;
+  double elapsed_ms = 0.0;
+};
+
 // Unix domain socket JSON-RPC 2.0 server + process registry for live hotswap control.
 // Safe across Chromium's Zygote fork() via explicit beforeFork/afterForkParent/afterForkChild.
 class ControlServer {
@@ -61,6 +72,15 @@ class ControlServer {
   using PostSwapCallback = std::function<void(const std::vector<std::string>& swapped_paths,
                                               const SwapResult& result)>;
   void setPostSwapCallback(PostSwapCallback cb) { post_swap_cb_ = std::move(cb); }
+
+  // Optional hook for incremental warmset growth (`preload_warmset` RPC on passive zygotes).
+  using PreloadWarmsetCallback = std::function<Result<WarmsetPreloadSummary>(
+      const std::vector<std::string>& paths,
+      const std::vector<std::string>& modules,
+      const std::vector<std::string>& symbols)>;
+  void setPreloadWarmsetCallback(PreloadWarmsetCallback cb) {
+    preload_warmset_cb_ = std::move(cb);
+  }
 
   Error start();
   void stop();
@@ -97,6 +117,7 @@ class ControlServer {
   HotswapManager* hotswap_;
   Symbolizer symbolizer_;
   PostSwapCallback post_swap_cb_;
+  PreloadWarmsetCallback preload_warmset_cb_;
 
   std::string session_id_;
   std::string session_dir_;

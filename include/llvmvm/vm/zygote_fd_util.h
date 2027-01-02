@@ -55,4 +55,7 @@ bool isEligibleSubprocType(std::string_view type_val, bool has_no_sandbox);
 // Deduplicate modules and symbols in first-seen order. Leave out untouched on error.
 Error mergeWarmsetFiles(const std::vector<std::string>& paths, jit::WarmsetData& out);
 
+// Returns sorted regular `*.warmset` files inside `dir` (ignoring hidden & temp files).
+std::vector<std::string> listWarmsetFilesInDir(const std::string& dir);
+
 }  // namespace llvmvm

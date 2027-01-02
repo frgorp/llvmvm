@@ -51,7 +51,10 @@ class LLVMVM : public hotswap::ISwapBackend {
   // Pre-main() test zygote warmset support:
   Result<jit::WarmsetPreloadStats> preloadWarmsetFile(const std::string& path);
   Result<jit::WarmsetPreloadStats> preloadWarmsetFiles(const std::vector<std::string>& paths);
+  Result<jit::WarmsetPreloadStats> preloadWarmsetData(const jit::WarmsetData& ws);
   Error saveWarmsetFile(const std::string& path, size_t min_bitcode_modules = 1000) const;
+  Error recordWarmsetToDir(const std::string& dir,
+                           ProcessRole role_hint = ProcessRole::Standalone) const;
   bool isWarmsetStale() const;
   bool isManifestStale() const;
   std::vector<jit::StalePreloadedFile> collectStalePreloadedFiles() const;
@@ -104,6 +107,8 @@ class LLVMVM : public hotswap::ISwapBackend {
   std::string resolveModuleIdForSwap(
       const hotswap::SwapModuleInput& input,
       const hotswap::ModuleMetadataExtract& extract) const;
+  std::string resolveModuleSourceFile(const index::ModuleDescriptor& desc,
+                                      bool* is_overlay_out = nullptr) const;
   void handleTierUpRequest(std::string_view canonical_name,
                            const std::string& module_id);
 

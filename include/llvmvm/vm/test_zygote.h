@@ -14,6 +14,7 @@ struct TestZygoteServerOptions {
   std::string socket_path;
   std::string warmset_path;
   std::vector<std::string> extra_warmset_paths;
+  std::vector<std::string> warmset_dirs;  // Directories of `*.warmset` files to auto-merge
   pid_t parent_pid = 0;            // If > 0, arm PR_SET_PDEATHSIG(SIGTERM) & verify getppid()
   int idle_timeout_sec = 0;        // If > 0, exit cleanly after N seconds with 0 active workers
   bool exit_on_stale = false;      // Stop accepting & exit once active workers drain after staleness
