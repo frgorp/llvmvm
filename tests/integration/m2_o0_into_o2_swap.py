@@ -86,6 +86,8 @@ extern "C" int64_t tu1_eval(int64_t x);
 extern "C" int64_t tu2_eval(int64_t x);
 extern "C" int64_t tu3_eval(int64_t x);
 extern "C" int64_t tu4_eval(int64_t x);
+extern const char kSplitIdentityKey[];
+extern "C" const char* tu4_key_ptr();
 """,
         )
 
@@ -150,7 +152,9 @@ extern "C" int64_t {fn}(int64_t x) {{
         #   2. Abstract base class (`AbstractMixin`, no key function) whose `_ZTV` is elided
         #      at `-O2` (ctor inlined + dead vptr store eliminated), then newly emitted in `#1`
         #      and referenced from `#0` under `-O0 -fsplit-lto-unit`!
-        def write_split_tu(name: str, delta: int, reverse_box_order: bool) -> Path:
+        def write_split_tu(
+            name: str, delta: int, reverse_box_order: bool, key_str: str
+        ) -> Path:
             p = tmp / f"{name}.cc"
             if not reverse_box_order:
                 box_helpers = """
@@ -173,6 +177,12 @@ __attribute__((noinline)) int64_t use_big_box(const demo::InlinedBox<demo::BigVa
             tc.write_text(
                 p,
                 f"""#include "shared.h"
+
+extern const char kSplitIdentityKey[] = "{key_str}";
+
+extern "C" const char* tu4_key_ptr() {{
+  return kSplitIdentityKey;
+}}
 
 struct AbstractMixin {{
   AbstractMixin() = default;
@@ -204,19 +214,21 @@ extern "C" int64_t tu4_eval(int64_t x) {{
         split_o2_flags = ["-g1", "-gsimple-template-names", "-fvisibility=hidden", f"-I{tmp}"]
         split_o0_flags = ["-g0", "-gsimple-template-names", "-fvisibility=hidden", f"-I{tmp}"]
         tu4_v1 = tc.compile_cxx_bitcode(
-            write_split_tu("tu4_v1", 10, reverse_box_order=False),
+            write_split_tu("tu4_v1", 10, reverse_box_order=False, key_str="IdentityKeyV1"),
             tmp / "tu_split.o",
             opt_level="-O2",
             extra_flags=split_o2_flags,
         )
+        # Gen 2 keeps kSplitIdentityKey unchanged -> must preserve pointer identity with main.cc!
         tu4_v2 = tc.compile_cxx_bitcode(
-            write_split_tu("tu4_v2", 110, reverse_box_order=True),
+            write_split_tu("tu4_v2", 110, reverse_box_order=True, key_str="IdentityKeyV1"),
             tmp / "tu_split_v2.o",
             opt_level="-O0",
             extra_flags=split_o0_flags,
         )
+        # Gen 3 edits kSplitIdentityKey -> must version it fresh so updated value takes effect!
         tu4_v3 = tc.compile_cxx_bitcode(
-            write_split_tu("tu4_v3", 210, reverse_box_order=True),
+            write_split_tu("tu4_v3", 210, reverse_box_order=True, key_str="IdentityKeyV3"),
             tmp / "tu_split_v3.o",
             opt_level="-O0",
             extra_flags=split_o0_flags,
@@ -242,11 +254,14 @@ int main(int argc, char** argv) {
   std::string tmp_p = path + ".tmp";
   std::signal(SIGTERM, on_sig);
   while (!g_stop.load()) {
+    const char* kp = tu4_key_ptr();
     std::ofstream ofs(tmp_p);
     ofs << "{\"t1\":" << tu1_eval(5)
         << ",\"t2\":" << tu2_eval(5)
         << ",\"t3\":" << tu3_eval(5)
-        << ",\"t4\":" << tu4_eval(5) << "}\n";
+        << ",\"t4\":" << tu4_eval(5)
+        << ",\"key_same\":" << (kp == kSplitIdentityKey ? "true" : "false")
+        << ",\"key_val\":\"" << kp << "\"}\n";
     ofs.close();
     std::rename(tmp_p.c_str(), path.c_str());
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -286,7 +301,10 @@ int main(int argc, char** argv) {
         # Expected v1: t1=36, t2=48, t3=60, t4=(5+10+7)+(1+2+3)+4=32
         wait_state(
             state_file,
-            lambda s: s == {"t1": 36, "t2": 48, "t3": 60, "t4": 32},
+            lambda s: s == {
+                "t1": 36, "t2": 48, "t3": 60, "t4": 32,
+                "key_same": True, "key_val": "IdentityKeyV1",
+            },
             "v1 (-O2 -g1)",
         )
 
@@ -299,7 +317,10 @@ int main(int argc, char** argv) {
             print(f"Sequential -O0 -g0 swap {mod_id}: {r.stdout.strip()}")
         wait_state(
             state_file,
-            lambda s: s == {"t1": 136, "t2": 248, "t3": 360, "t4": 32},
+            lambda s: s == {
+                "t1": 136, "t2": 248, "t3": 360, "t4": 32,
+                "key_same": True, "key_val": "IdentityKeyV1",
+            },
             "v2 (-O0 -g0 sequential)",
         )
 
@@ -316,12 +337,17 @@ int main(int argc, char** argv) {
         print(f"Atomic 3-TU -O2 -g0 batch swap: {r_batch.stdout.strip()}")
         wait_state(
             state_file,
-            lambda s: s == {"t1": 1036, "t2": 2048, "t3": 3060, "t4": 32},
+            lambda s: s == {
+                "t1": 1036, "t2": 2048, "t3": 3060, "t4": 32,
+                "key_same": True, "key_val": "IdentityKeyV1",
+            },
             "v3 (-O2 -g0 atomic batch)",
         )
 
-        # 3. FR-020: -O0 -fsplit-lto-unit swap introducing abstract-base `_ZTV13AbstractMixin`
-        #    in `#1` + reversed `-gsimple-template-names` `demo::InlinedBox` emission order!
+        # 3. FR-020 + FR-022c: -O0 -fsplit-lto-unit swap introducing abstract-base
+        #    `_ZTV13AbstractMixin` in `#1`, reversed `-gsimple-template-names` `demo::InlinedBox`
+        #    emission order, AND unchanged external RO constant `kSplitIdentityKey` (preserving
+        #    cross-TU pointer identity `tu4_key_ptr() == kSplitIdentityKey`!).
         insp_pre = tc.parse_json_from_output(
             tc.run_cmd(
                 [str(bins.llvmvm_ctl), "inspect", str(pid), "--symbol", "_ZTV13AbstractMixin"],
@@ -345,8 +371,11 @@ int main(int argc, char** argv) {
         assert split_v2_json[0].get("ok") is True
         wait_state(
             state_file,
-            lambda s: s == {"t1": 1036, "t2": 2048, "t3": 3060, "t4": 132},
-            "tu_split v2 (-O0 -fsplit-lto-unit)",
+            lambda s: s == {
+                "t1": 1036, "t2": 2048, "t3": 3060, "t4": 132,
+                "key_same": True, "key_val": "IdentityKeyV1",
+            },
+            "tu_split v2 (-O0 -fsplit-lto-unit + preserved kSplitIdentityKey pointer identity)",
         )
 
         insp_v2 = tc.parse_json_from_output(
@@ -364,7 +393,8 @@ int main(int argc, char** argv) {
         )
 
         # Gen 3 swap of the same `-O0 -fsplit-lto-unit` TU must hit `#1` validation-only
-        # fast path and keep `_ZTV13AbstractMixin` pinned at the exact same address!
+        # fast path, keep `_ZTV13AbstractMixin` pinned at the exact same address, AND
+        # version the edited `kSplitIdentityKey` ("IdentityKeyV3") immediately!
         r_split_v3 = tc.run_cmd(
             [
                 str(bins.llvmvm_ctl), "swap", "--pid", str(pid), "--json",
@@ -382,8 +412,11 @@ int main(int argc, char** argv) {
         )
         wait_state(
             state_file,
-            lambda s: s == {"t1": 1036, "t2": 2048, "t3": 3060, "t4": 232},
-            "tu_split v3 (-O0 -fsplit-lto-unit gen 3)",
+            lambda s: s == {
+                "t1": 1036, "t2": 2048, "t3": 3060, "t4": 232,
+                "key_same": False, "key_val": "IdentityKeyV3",
+            },
+            "tu_split v3 (-O0 -fsplit-lto-unit gen 3 + edited kSplitIdentityKey versioned)",
         )
 
         insp_v3 = tc.parse_json_from_output(

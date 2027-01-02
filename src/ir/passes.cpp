@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <set>
 #include <sstream>
 #include <string>
@@ -40,6 +41,146 @@ std::string sha256OfString(llvm::StringRef s) {
       llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t*>(s.data()),
                               s.size()));
   return llvm::toHex(digest, /*LowerCase=*/true);
+}
+
+constexpr uint64_t kMaxPreservableConstBytes = 4096;
+
+bool typeContainsPointer(const llvm::Type* Ty,
+                         llvm::SmallPtrSetImpl<const llvm::Type*>& visited) {
+  if (!Ty) return true;
+  if (Ty->isPointerTy()) return true;
+  if (const auto* AT = llvm::dyn_cast<llvm::ArrayType>(Ty)) {
+    return typeContainsPointer(AT->getElementType(), visited);
+  }
+  if (const auto* VT = llvm::dyn_cast<llvm::VectorType>(Ty)) {
+    if (llvm::isa<llvm::ScalableVectorType>(VT)) return true;
+    return typeContainsPointer(VT->getElementType(), visited);
+  }
+  if (const auto* ST = llvm::dyn_cast<llvm::StructType>(Ty)) {
+    if (ST->isOpaque()) return true;
+    if (!visited.insert(ST).second) return false;
+    for (unsigned i = 0; i < ST->getNumElements(); ++i) {
+      if (typeContainsPointer(ST->getElementType(i), visited)) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+bool serializePointerFreeConstant(const llvm::Constant* C,
+                                  const llvm::DataLayout& DL,
+                                  size_t offset,
+                                  std::vector<uint8_t>& buf) {
+  if (!C || !DL.isLittleEndian()) return false;
+  llvm::Type* ty = C->getType();
+  if (!ty || !ty->isSized()) return false;
+  const llvm::TypeSize store_ts = DL.getTypeStoreSize(ty);
+  if (store_ts.isScalable()) return false;
+  const uint64_t store_sz = store_ts.getFixedValue();
+  if (offset > buf.size() || store_sz > buf.size() - offset) return false;
+
+  if (llvm::isa<llvm::ConstantAggregateZero>(C) || llvm::isa<llvm::UndefValue>(C)) {
+    // Buffer is pre-zeroed (matches ELF .rodata zero-fill for zero/undef initializers).
+    return true;
+  }
+  if (const auto* CI = llvm::dyn_cast<llvm::ConstantInt>(C)) {
+    const unsigned bw = CI->getBitWidth();
+    if (bw != 1 && bw != 8 && bw != 16 && bw != 32 && bw != 64 && bw != 128) {
+      return false;
+    }
+    const uint64_t expected_sz = (bw == 1) ? 1u : (bw / 8u);
+    const llvm::APInt& ap = CI->getValue();
+    if (store_sz != expected_sz ||
+        store_sz > ap.getNumWords() * sizeof(uint64_t)) {
+      return false;
+    }
+    std::memcpy(buf.data() + offset, ap.getRawData(), store_sz);
+    return true;
+  }
+  if (const auto* CFP = llvm::dyn_cast<llvm::ConstantFP>(C)) {
+    const llvm::APInt bits = CFP->getValueAPF().bitcastToAPInt();
+    const unsigned bw = bits.getBitWidth();
+    if (bw != 16 && bw != 32 && bw != 64) return false;
+    if (store_sz != bw / 8u ||
+        store_sz > bits.getNumWords() * sizeof(uint64_t)) {
+      return false;
+    }
+    std::memcpy(buf.data() + offset, bits.getRawData(), store_sz);
+    return true;
+  }
+  if (const auto* CDS = llvm::dyn_cast<llvm::ConstantDataSequential>(C)) {
+    llvm::StringRef raw = CDS->getRawDataValues();
+    if (raw.size() != store_sz) return false;
+    std::memcpy(buf.data() + offset, raw.data(), raw.size());
+    return true;
+  }
+  if (const auto* CA = llvm::dyn_cast<llvm::ConstantArray>(C)) {
+    const auto* AT = llvm::cast<llvm::ArrayType>(ty);
+    const llvm::TypeSize stride_ts = DL.getTypeAllocSize(AT->getElementType());
+    if (stride_ts.isScalable()) return false;
+    const uint64_t elem_stride = stride_ts.getFixedValue();
+    for (unsigned i = 0; i < CA->getNumOperands(); ++i) {
+      if (!serializePointerFreeConstant(CA->getOperand(i), DL,
+                                        offset + static_cast<size_t>(i) * elem_stride,
+                                        buf)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (const auto* CS = llvm::dyn_cast<llvm::ConstantStruct>(C)) {
+    auto* ST = llvm::cast<llvm::StructType>(ty);
+    const llvm::StructLayout* SL = DL.getStructLayout(ST);
+    for (unsigned i = 0; i < CS->getNumOperands(); ++i) {
+      const llvm::TypeSize fo = SL->getElementOffset(i);
+      if (fo.isScalable()) return false;
+      const uint64_t field_off = fo.getFixedValue();
+      if (!serializePointerFreeConstant(CS->getOperand(i), DL,
+                                        offset + static_cast<size_t>(field_off),
+                                        buf)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (const auto* CV = llvm::dyn_cast<llvm::ConstantVector>(C)) {
+    const auto* FVT = llvm::dyn_cast<llvm::FixedVectorType>(ty);
+    if (!FVT) return false;
+    const llvm::TypeSize stride_ts = DL.getTypeAllocSize(FVT->getElementType());
+    if (stride_ts.isScalable()) return false;
+    const uint64_t elem_stride = stride_ts.getFixedValue();
+    for (unsigned i = 0; i < CV->getNumOperands(); ++i) {
+      if (!serializePointerFreeConstant(CV->getOperand(i), DL,
+                                        offset + static_cast<size_t>(i) * elem_stride,
+                                        buf)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+std::optional<std::vector<uint8_t>> extractPreservableConstBytes(
+    const llvm::GlobalVariable& GV,
+    const llvm::DataLayout& DL,
+    uint64_t size_bytes) {
+  if (GV.hasLocalLinkage() || !GV.isConstant() || GV.isThreadLocal() ||
+      !GV.hasInitializer() || GV.hasGlobalUnnamedAddr()) {
+    return std::nullopt;
+  }
+  if (size_bytes == 0 || size_bytes > kMaxPreservableConstBytes) {
+    return std::nullopt;
+  }
+  llvm::SmallPtrSet<const llvm::Type*, 8> visited;
+  if (typeContainsPointer(GV.getValueType(), visited)) {
+    return std::nullopt;
+  }
+  std::vector<uint8_t> buf(static_cast<size_t>(size_bytes), 0);
+  if (!serializePointerFreeConstant(GV.getInitializer(), DL, 0, buf)) {
+    return std::nullopt;
+  }
+  return buf;
 }
 
 LinkageKind toLinkageKind(llvm::GlobalValue::LinkageTypes L) {
@@ -740,6 +881,9 @@ hotswap::ModuleMetadataExtract extractModuleMetadata(
       sym.size_bytes = DL.getTypeAllocSize(val_ty);
       sym.alignment = static_cast<uint32_t>(
           DL.getValueOrABITypeAlignment(GV.getAlign(), val_ty).value());
+    }
+    if (sym.kind == SymbolKind::GlobalConst) {
+      sym.const_init_bytes = extractPreservableConstBytes(GV, DL, sym.size_bytes);
     }
     llvm::SmallPtrSet<const llvm::Type*, 8> active;
     sym.type_fingerprint = computeTypeFingerprint(val_ty, DL, active, type_memo);

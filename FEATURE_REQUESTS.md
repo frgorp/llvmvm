@@ -417,7 +417,7 @@ After an ABI-breaking header or IDL edit, distributed builds fan out compilation
 
 ## FR-022: `.ninja_log` Preservation, Live `save_warmset` RPC, & Unchanged RO-Constant Identity Preservation
 
-- **Status:** In Progress
+- **Status:** Done
 - **Priority:** High
 
 ### Problem

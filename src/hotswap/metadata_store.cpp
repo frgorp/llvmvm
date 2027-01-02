@@ -688,6 +688,8 @@ void MetadataStore::registerModuleLocked(const ModuleMetadataExtract& extract) {
       }
     }
     mod_sym_list.push_back(sym.mangled_name);
+    // Drop transient candidate constant bytes once registered (only used during swap matching).
+    sym.const_init_bytes.reset();
     symbols_.insert_or_assign(sym.mangled_name, std::move(sym));
   }
 
@@ -1445,9 +1447,20 @@ std::unordered_map<std::string, void*> MetadataStore::collectPreservedGlobals(
       continue;
     }
 
-    // Read-only constants (string literals .str*, jump tables, constant pools) MUST NOT be
-    // preserved so HotswapRewritePass versions them fresh and new strings take effect immediately!
+    // Read-only constants (string literals .str*, jump tables, constant pools) MUST normally
+    // be versioned fresh so edited constants take effect immediately. However, for non-local,
+    // non-unnamed_addr, pointer-free RO constants whose live bytes match the candidate bytes
+    // identically (e.g. pointer-identity keys such as Supplement::kSupplementName), preserve
+    // `live.canonical_addr` so cross-TU pointer equality stays intact across hotswaps.
     if (cand.is_constant || cand.kind == SymbolKind::GlobalConst) {
+      if (cand.const_init_bytes.has_value() && !cand.const_init_bytes->empty() &&
+          live.size_bytes > 0 && cand.size_bytes == live.size_bytes &&
+          cand.const_init_bytes->size() == live.size_bytes &&
+          (cand.alignment == 0 || live.alignment == 0 || cand.alignment <= live.alignment) &&
+          std::memcmp(live.canonical_addr, cand.const_init_bytes->data(),
+                      cand.const_init_bytes->size()) == 0) {
+        preserved.emplace(cand.mangled_name, live.canonical_addr);
+      }
       continue;
     }
 

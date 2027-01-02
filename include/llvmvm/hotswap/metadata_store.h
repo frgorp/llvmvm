@@ -64,6 +64,11 @@ struct SymbolMetadata {
   std::vector<std::string> vtable_slots;  // Ordered canonical symbols for _ZTV*
   std::string source_file;
   uint32_t source_line = 0;
+  // Optional in-memory raw initializer bytes for non-local, non-unnamed_addr, pointer-free
+  // read-only constants (<= 4 KiB). Never serialized to `.meta` sidecars: compared via
+  // memcmp against live memory during hotswap to preserve cross-TU pointer identity when
+  // unchanged while still versioning edited constants immediately.
+  std::optional<std::vector<uint8_t>> const_init_bytes;
 };
 
 struct ModuleProvenance {
