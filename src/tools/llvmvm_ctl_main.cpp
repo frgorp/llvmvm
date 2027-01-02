@@ -63,8 +63,12 @@ void printUsage() {
       << "      Inspect retained metadata, types, symbols, and dependency/inlining graphs.\n\n"
       << "  symbolize <pid> <addr...> [--timeout <ms>] [--json]\n"
       << "      Symbolize one or more JIT slab addresses against a live process's address table.\n\n"
-      << "  warmset-preload <pid> <warmset_file...> [--timeout <ms>] [--json]\n"
-      << "      Incrementally preload one or more warmset files into a live process/zygote.\n\n"
+      << "  warmset-preload <pid> [warmset_file...] [--warmset <path> ...] [--reload-manifest]\n"
+      << "                  [--timeout <ms>] [--json]\n"
+      << "      Incrementally preload one or more warmset files into a live process/zygote.\n"
+      << "      With --reload-manifest, asks the process to clear any --exclude-dirty fence and\n"
+      << "      safely reload its manifest before preloading (may be run with no warmset paths\n"
+      << "      to reload and top up deferred modules).\n\n"
       << "  merge-warmsets <out.warmset> <in1.warmset | dir> [...] [--json]\n"
       << "      Deterministically merge and deduplicate LLVMWS01 warmset files (or directories\n"
       << "      containing *.warmset files) into a single canonical warmset file.\n\n"
@@ -78,8 +82,8 @@ void printUsage() {
       << "       [--reindex [--full-reindex]] [--manifest <path> ...] [--build-cmd <cmd>]\n"
       << "       [--jobs <N> | -j <N>] [--no-order-only] [--no-regen] [--skip-host-generators]\n"
       << "       [--lazy-dirty [--warmset <path> ...] [--warmset-dir <dir> ...]]\n"
-      << "       [--deps-log <filename>] [--overlay-dir <dir>] [--no-shadow-cache] [--dry-run | -n]\n"
-      << "       [--keep-ninja-file] [--json]\n"
+      << "       [--write-dirty-list <path>] [--deps-log <filename>] [--overlay-dir <dir>]\n"
+      << "       [--no-shadow-cache] [--dry-run | -n] [--keep-ninja-file] [--json]\n"
       << "      Rebuild ONLY the dirty link-step inputs (.o, .a, .rlib, .so, and order-only data deps)\n"
       << "      of one or more executable (`link`) or shared-library (`solink`) Ninja targets in a\n"
       << "      single merged pass, skipping the final LINK steps (useful after header edits). Repeat\n"
@@ -3307,6 +3311,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   std::vector<std::string> warmset_dirs;
   std::string build_cmd;
   std::string deps_log_opt;
+  std::string write_dirty_list_opt;
   std::string overlay_dir_opt;
   bool reindex = false;
   bool full_reindex = false;
@@ -3337,6 +3342,8 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     else if (a.starts_with("--build-cmd=")) build_cmd = a.substr(12);
     else if (a == "--deps-log" && i + 1 < args.size()) deps_log_opt = args[++i];
     else if (a.starts_with("--deps-log=")) deps_log_opt = a.substr(11);
+    else if (a == "--write-dirty-list" && i + 1 < args.size()) write_dirty_list_opt = args[++i];
+    else if (a.starts_with("--write-dirty-list=")) write_dirty_list_opt = a.substr(19);
     else if (a == "--overlay-dir" && i + 1 < args.size()) overlay_dir_opt = args[++i];
     else if (a.starts_with("--overlay-dir=")) overlay_dir_opt = a.substr(14);
     else if (a == "--reindex") reindex = true;
@@ -3794,73 +3801,56 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   uint64_t hot_objs_count = 0;
   uint64_t lazy_objs_count = 0;
   std::string dirty_tsv_path;
+  std::string dirty_list_path;
+  uint64_t dirty_list_count = 0;
 
-  if (!lazy_dirty) {
-    std::string cmd = buildNinjaInvocation(build_cmd, out_dir_str, wrapper_name, wrapper_path,
-                                           phony_root, jobs, dry_run, run_cwd);
-    if (!json_output) {
-      if (multi_target) {
-        std::cout << "Building merged link inputs for " << targets.size() << " targets (";
-        for (size_t i = 0; i < targets.size(); ++i) {
-          if (i > 0) std::cout << ", ";
-          std::cout << targets[i];
-        }
-        std::cout << "; " << meta.explicit_count << " explicit, "
-                  << meta.implicit_count << " implicit, "
-                  << meta.solibs_count << " solibs, "
-                  << meta.order_only_count << " order-only";
-      } else {
-        std::cout << "Building link inputs for '" << meta.link_output << "' ("
-                  << meta.explicit_count << " explicit, "
-                  << meta.implicit_count << " implicit, "
-                  << meta.solibs_count << " solibs, "
-                  << meta.order_only_count << " order-only; skipping '" << meta.link_rule << "'";
-      }
-      if (skip_host_generators) {
-        std::cout << ", " << meta.skipped_names.size() << " host generator(s)";
-      }
-      if (shadow_cache_hit) std::cout << ", cache hit";
-      std::cout << ")" << (dry_run ? " [dry-run]" : "") << "...\n";
+  struct TempFileGuard {
+    std::vector<fs::path> paths;
+    ~TempFileGuard() {
+      std::error_code e2;
+      for (const auto& p : paths) fs::remove_all(p, e2);
     }
+  } temp_files;
 
-    const auto t_build = std::chrono::steady_clock::now();
-    std::string build_out;
-    int rc = json_output ? runShellCommandInDir(run_cwd, cmd, build_out)
-                         : runShellCommandStreaming(run_cwd, cmd);
-    build_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_build)
-            .count();
-    if (rc != 0) {
-      std::string msg = "build-objs failed (exit " + std::to_string(rc) + ")";
-      if (!build_out.empty()) msg += ":\n" + build_out;
-      return emitError(msg);
+  const bool need_explain = lazy_dirty || !write_dirty_list_opt.empty();
+  std::string introspect_ninja;
+  std::string explain_wrapper_name = wrapper_name;
+  std::string exp1;
+  std::vector<std::string> p1_dirty;
+
+  auto explainIndicatesClean = [](std::string_view out) {
+    return out.find("no work to do") != std::string_view::npos ||
+           out.find("Nothing to do") != std::string_view::npos;
+  };
+  auto runExplain = [&](std::string& out_buf) -> int {
+    std::string ecmd = shellQuote(introspect_ninja) + " -C " + shellQuote(out_dir_str) +
+                       " -f " + shellQuote(explain_wrapper_name) + " -n -d explain " +
+                       shellQuote(phony_root);
+    return runShellCommandInDir("", ecmd, out_buf);
+  };
+  auto checkMissingLogEntries = [](std::string_view out, std::string& err_out) -> bool {
+    constexpr std::string_view kNeedle = "ninja explain: command line not found in log for ";
+    constexpr size_t kMaxMissingLog = 100;
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = out.find(kNeedle, pos)) != std::string_view::npos) {
+      ++count;
+      pos += kNeedle.size();
     }
-
-    // Full build-objs clears any prior lazy-dirty guard file.
-    if (!dry_run) {
-      fs::remove(abs_out / ".llvmvm_dirty_objs.tsv", ec);
-      if (!abs_overlay.empty()) fs::remove(abs_overlay / ".llvmvm_dirty_objs.tsv", ec);
+    if (count > kMaxMissingLog) {
+      err_out = "lazy-dirty aborted: " + std::to_string(count) +
+                " existing output(s) are missing from '.ninja_log' "
+                "(truncated or incomplete log). Restore/regenerate a complete "
+                "'.ninja_log' with a full build, or run build-objs without --lazy-dirty.";
+      return false;
     }
-  } else {
-    // Two-phase FR-017a lazy-dirty flow:
-    //   Phase 1: Eagerly build all dirty codegen/data outputs (non-.o/.a/.so/.stamp).
-    //   Phase 2: Post-restat split dirty .o files into D_hot (build now) vs D_lazy (defer to VM).
-    const std::string introspect_ninja = resolveIntrospectNinjaTool(abs_out);
-    std::unordered_set<std::string> excluded_p1;
-    for (const auto& to : meta.target_outputs) excluded_p1.insert(normalizeNinjaRelPath(to));
-    for (const auto& sn : meta.skipped_names) excluded_p1.insert(normalizeNinjaRelPath(sn));
+    return true;
+  };
 
-    struct TempFileGuard {
-      std::vector<fs::path> paths;
-      ~TempFileGuard() {
-        std::error_code e2;
-        for (const auto& p : paths) fs::remove_all(p, e2);
-      }
-    } temp_files;
-
+  if (need_explain) {
+    introspect_ninja = resolveIntrospectNinjaTool(abs_out);
     // Optional read-only deps-log bridge when an out-dir stores Ninja v4 deps under an
     // alternate filename (without creating a permanent `.ninja_deps` in `abs_out`).
-    std::string explain_wrapper_name = wrapper_name;
     if (!deps_log_opt.empty()) {
       fs::path dl_rel(deps_log_opt);
       if (!isSafeRelativeSubpath(dl_rel)) {
@@ -3899,53 +3889,109 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       }
     }
 
-    auto explainIndicatesClean = [](std::string_view out) {
-      return out.find("no work to do") != std::string_view::npos ||
-             out.find("Nothing to do") != std::string_view::npos;
-    };
-
-    auto runExplain = [&](std::string& out_buf) -> int {
-      std::string ecmd = shellQuote(introspect_ninja) + " -C " + shellQuote(out_dir_str) +
-                         " -f " + shellQuote(explain_wrapper_name) + " -n -d explain " +
-                         shellQuote(phony_root);
-      return runShellCommandInDir("", ecmd, out_buf);
-    };
-
-    auto checkMissingLogEntries = [](std::string_view out, std::string& err_out) -> bool {
-      constexpr std::string_view kNeedle = "ninja explain: command line not found in log for ";
-      constexpr size_t kMaxMissingLog = 100;
-      size_t count = 0;
-      size_t pos = 0;
-      while ((pos = out.find(kNeedle, pos)) != std::string_view::npos) {
-        ++count;
-        pos += kNeedle.size();
-      }
-      if (count > kMaxMissingLog) {
-        err_out = "lazy-dirty aborted: " + std::to_string(count) +
-                  " existing output(s) are missing from '.ninja_log' "
-                  "(truncated or incomplete log). Restore/regenerate a complete "
-                  "'.ninja_log' with a full build, or run build-objs without --lazy-dirty.";
-        return false;
-      }
-      return true;
-    };
-
     const auto t_p1 = std::chrono::steady_clock::now();
-    std::string exp1;
     int erc1 = runExplain(exp1);
     if (erc1 != 0) {
-      return emitError("lazy-dirty Phase 1 explain failed (exit " + std::to_string(erc1) +
-                       "):\n" + exp1);
+      return emitError("build-objs explain failed (exit " + std::to_string(erc1) + "):\n" + exp1);
     }
     if (std::string log_err; !checkMissingLogEntries(exp1, log_err)) {
       return emitError(log_err);
     }
-    std::vector<std::string> p1_dirty = parseNinjaExplainDirtyOutputs(exp1);
+    p1_dirty = parseNinjaExplainDirtyOutputs(exp1);
     if (p1_dirty.empty() && !explainIndicatesClean(exp1)) {
-      return emitError("lazy-dirty introspection tool '" + introspect_ninja +
+      return emitError("introspection tool '" + introspect_ninja +
                        "' did not emit 'ninja explain:' output; set LLVMVM_NINJA or NINJA "
                        "to a Ninja binary supporting `-n -d explain`.");
     }
+    if (!write_dirty_list_opt.empty()) {
+      std::vector<std::string> list_objs;
+      for (const auto& p : p1_dirty) {
+        if (isObjectPath(p)) list_objs.push_back(p);
+      }
+      std::sort(list_objs.begin(), list_objs.end());
+      list_objs.erase(std::unique(list_objs.begin(), list_objs.end()), list_objs.end());
+      std::string content;
+      content.reserve(list_objs.size() * 64);
+      for (const auto& o : list_objs) {
+        content.append(o).push_back('\n');
+      }
+      fs::path dl_path(write_dirty_list_opt);
+      if (!writeDirtyObjsTsvAtomic(dl_path, content)) {
+        return emitError("failed to write dirty object list '" + dl_path.string() + "'");
+      }
+      fs::path abs_dl = fs::absolute(dl_path, ec).lexically_normal();
+      dirty_list_path = ec ? dl_path.string() : abs_dl.string();
+      dirty_list_count = static_cast<uint64_t>(list_objs.size());
+    }
+    if (lazy_dirty) {
+      lazy_phase1_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p1)
+              .count();
+    }
+  }
+
+  if (!lazy_dirty) {
+    if (dry_run && !write_dirty_list_opt.empty()) {
+      if (!json_output) {
+        std::cout << "build-objs wrote " << dirty_list_count << " dirty object(s) to '"
+                  << dirty_list_path << "' [dry-run].\n";
+      }
+    } else {
+      std::string cmd = buildNinjaInvocation(build_cmd, out_dir_str, wrapper_name, wrapper_path,
+                                             phony_root, jobs, dry_run, run_cwd);
+      if (!json_output) {
+        if (multi_target) {
+          std::cout << "Building merged link inputs for " << targets.size() << " targets (";
+          for (size_t i = 0; i < targets.size(); ++i) {
+            if (i > 0) std::cout << ", ";
+            std::cout << targets[i];
+          }
+          std::cout << "; " << meta.explicit_count << " explicit, "
+                    << meta.implicit_count << " implicit, "
+                    << meta.solibs_count << " solibs, "
+                    << meta.order_only_count << " order-only";
+        } else {
+          std::cout << "Building link inputs for '" << meta.link_output << "' ("
+                    << meta.explicit_count << " explicit, "
+                    << meta.implicit_count << " implicit, "
+                    << meta.solibs_count << " solibs, "
+                    << meta.order_only_count << " order-only; skipping '" << meta.link_rule << "'";
+        }
+        if (skip_host_generators) {
+          std::cout << ", " << meta.skipped_names.size() << " host generator(s)";
+        }
+        if (shadow_cache_hit) std::cout << ", cache hit";
+        std::cout << ")" << (dry_run ? " [dry-run]" : "") << "...\n";
+      }
+
+      const auto t_build = std::chrono::steady_clock::now();
+      std::string build_out;
+      int rc = json_output ? runShellCommandInDir(run_cwd, cmd, build_out)
+                           : runShellCommandStreaming(run_cwd, cmd);
+      build_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_build)
+              .count();
+      if (rc != 0) {
+        std::string msg = "build-objs failed (exit " + std::to_string(rc) + ")";
+        if (!build_out.empty()) msg += ":\n" + build_out;
+        return emitError(msg);
+      }
+
+      // Full build-objs clears any prior lazy-dirty guard file.
+      if (!dry_run) {
+        fs::remove(abs_out / ".llvmvm_dirty_objs.tsv", ec);
+        if (!abs_overlay.empty()) fs::remove(abs_overlay / ".llvmvm_dirty_objs.tsv", ec);
+      }
+    }
+  } else {
+    // Two-phase FR-017a lazy-dirty flow:
+    //   Phase 1: Eagerly build all dirty codegen/data outputs (non-.o/.a/.so/.stamp).
+    //   Phase 2: Post-restat split dirty .o files into D_hot (build now) vs D_lazy (defer to VM).
+    std::unordered_set<std::string> excluded_p1;
+    for (const auto& to : meta.target_outputs) excluded_p1.insert(normalizeNinjaRelPath(to));
+    for (const auto& sn : meta.skipped_names) excluded_p1.insert(normalizeNinjaRelPath(sn));
+
+    const auto t_p1_build = std::chrono::steady_clock::now();
     std::vector<std::string> p1_targets;
     std::unordered_set<std::string> phase1_gen_sources;
     for (const auto& p : p1_dirty) {
@@ -3979,8 +4025,9 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
         return emitError(msg);
       }
     }
-    lazy_phase1_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p1).count();
+    lazy_phase1_ms +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p1_build)
+            .count();
 
     const auto t_split = std::chrono::steady_clock::now();
     const int64_t dirty_since_ns =
@@ -4302,6 +4349,10 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       o["dirty_objs_tsv"] = dirty_tsv_path;
       o["lazy_phase1_ms"] = std::round(lazy_phase1_ms * 100.0) / 100.0;
       o["lazy_split_ms"] = std::round(lazy_split_ms * 100.0) / 100.0;
+    }
+    if (!dirty_list_path.empty()) {
+      o["dirty_list_path"] = dirty_list_path;
+      o["dirty_list_count"] = dirty_list_count;
     }
     o["dry_run"] = dry_run;
     o["regenerated_ninja"] = regenerated_ninja;
@@ -5076,6 +5127,13 @@ int cmdSymbolize(const std::vector<std::string>& args) {
 int cmdWarmsetPreload(const std::vector<std::string>& args) {
   TargetFilter filter;
   std::vector<std::string> warmset_paths;
+  bool reload_manifest = false;
+
+  auto addWarmsetPath = [&](const std::string& p) {
+    std::error_code ec;
+    fs::path abs_p = fs::absolute(p, ec).lexically_normal();
+    warmset_paths.push_back(ec ? p : abs_p.string());
+  };
 
   for (size_t i = 0; i < args.size(); ++i) {
     const std::string& a = args[i];
@@ -5090,6 +5148,12 @@ int cmdWarmsetPreload(const std::vector<std::string>& args) {
       filter.session = args[++i];
     } else if (a == "--control-dir" && i + 1 < args.size()) {
       filter.control_dir = args[++i];
+    } else if (a == "--warmset" && i + 1 < args.size()) {
+      addWarmsetPath(args[++i]);
+    } else if (a.starts_with("--warmset=")) {
+      addWarmsetPath(a.substr(10));
+    } else if (a == "--reload-manifest") {
+      reload_manifest = true;
     } else if (parseKeyValIntFlag(args, i, "--timeout", filter.timeout_ms)) {
     } else if (a == "--json") {
       filter.json_output = true;
@@ -5106,9 +5170,7 @@ int cmdWarmsetPreload(const std::vector<std::string>& args) {
       }
       filter.pid = pid_val;
     } else {
-      std::error_code ec;
-      fs::path abs_p = fs::absolute(a, ec).lexically_normal();
-      warmset_paths.push_back(ec ? a : abs_p.string());
+      addWarmsetPath(a);
     }
   }
 
@@ -5116,8 +5178,8 @@ int cmdWarmsetPreload(const std::vector<std::string>& args) {
     std::cerr << "Error: warmset-preload requires <pid> <warmset_file...>.\n";
     return 1;
   }
-  if (warmset_paths.empty()) {
-    std::cerr << "Error: warmset-preload requires at least one warmset file path.\n";
+  if (warmset_paths.empty() && !reload_manifest) {
+    std::cerr << "Error: warmset-preload requires at least one warmset file path (or --reload-manifest).\n";
     return 1;
   }
 
@@ -5133,6 +5195,7 @@ int cmdWarmsetPreload(const std::vector<std::string>& args) {
   paths_arr.reserve(warmset_paths.size());
   for (const auto& p : warmset_paths) paths_arr.emplace_back(p);
   params["paths"] = std::move(paths_arr);
+  if (reload_manifest) params["reload_manifest"] = true;
 
   auto resp = ControlClient::sendRequest(
       target.socket_path, buildRpcRequest(1, "preload_warmset", params), filter.timeout_ms);
@@ -5164,10 +5227,11 @@ int cmdWarmsetPreload(const std::vector<std::string>& args) {
   uint64_t linked = res->get("linked_modules") ? res->get("linked_modules")->asUint() : 0;
   uint64_t upgraded = res->get("upgraded_slots") ? res->get("upgraded_slots")->asUint() : 0;
   double ms = res->get("elapsed_ms") ? res->get("elapsed_ms")->asDouble() : 0.0;
+  bool reloaded = res->get("manifest_reloaded") && res->get("manifest_reloaded")->asBool();
   std::cout << "[pid " << target.pid << "] preload_warmset " << (ok ? "OK" : "FAILED")
             << ": matched=" << matched << " materialized=" << mat << " linked=" << linked
-            << " upgraded=" << upgraded << " (" << std::fixed << std::setprecision(1) << ms
-            << " ms)\n";
+            << " upgraded=" << upgraded << (reloaded ? " [manifest reloaded]" : "")
+            << " (" << std::fixed << std::setprecision(1) << ms << " ms)\n";
   return ok ? 0 : 1;
 }
 

@@ -1617,7 +1617,70 @@ out_p.write_text(inp.read_text())
             assert not list(out.glob(".llvmvm_deps_*")), "stray .llvmvm_deps_* dir left behind"
             assert not list(out.glob("llvmvm_exp_*.ninja")), "stray explain wrapper left behind"
 
-        print("13. Lazy-dirty two-phase codegen + hot/lazy split + TSV clear + --deps-log OK")
+            # FR-021: --dry-run --write-dirty-list (without --lazy-dirty) writes sorted dirty
+            # .o rel-paths via the same deps-log bridge without running any build command.
+            dirty_list = tmp / "pre" / "dirty.lst"
+            mt_hot_pre = (out / "obj/hot.o").stat().st_mtime_ns
+            env_dl_fail = dict(env_dl)
+            env_dl_fail["LLVMVM_BUILD_CMD"] = "false"
+            j4 = json.loads(
+                run_ctl(
+                    bins,
+                    [
+                        "--out-dir", str(out),
+                        "--target", "my_app",
+                        "--write-dirty-list", str(dirty_list),
+                        "--no-regen",
+                        "--dry-run",
+                        "--json",
+                    ],
+                    env=env_dl_fail,
+                ).stdout
+            )
+            assert j4["ok"] is True and j4["lazy_dirty"] is False, j4
+            assert j4["dirty_list_path"] == str(dirty_list.resolve()), j4
+            assert j4["dirty_list_count"] == 4, j4
+            assert dirty_list.read_text().splitlines() == [
+                "obj/arch_mem.o",
+                "obj/cold.o",
+                "obj/hot.o",
+                "obj/space obj.o",
+            ], dirty_list.read_text()
+            assert (out / "obj/hot.o").stat().st_mtime_ns == mt_hot_pre
+            assert not ninja_deps.exists(), "must not create permanent .ninja_deps in out_dir"
+            assert not list(out.glob(".llvmvm_deps_*")), "stray .llvmvm_deps_* dir left behind"
+            assert not list(out.glob("llvmvm_exp_*.ninja")), "stray explain wrapper left behind"
+            alt_deps.rename(ninja_deps)
+
+        # Rebuild cleanly, then verify an empty dirty list overwrites any stale file.
+        j_clean_build = json.loads(
+            run_ctl(
+                bins,
+                ["--out-dir", str(out), "--target", "my_app", "--no-regen", "--json"],
+                env=base_env,
+            ).stdout
+        )
+        assert j_clean_build["ok"] is True, j_clean_build
+        dirty_clean = tmp / "dirty_clean.lst"
+        dirty_clean.write_text("obj/stale.o\n")
+        j5 = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "my_app",
+                    "--write-dirty-list", str(dirty_clean),
+                    "--no-regen",
+                    "--dry-run",
+                    "--json",
+                ],
+                env=base_env,
+            ).stdout
+        )
+        assert j5["ok"] is True and j5["dirty_list_count"] == 0, j5
+        assert dirty_clean.read_text() == "", dirty_clean.read_text()
+
+        print("13. Lazy-dirty two-phase codegen + hot/lazy split + TSV clear + --deps-log + --write-dirty-list OK")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
