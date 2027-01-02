@@ -84,7 +84,7 @@ void printUsage() {
       << "  build-objs [--out-dir <out/LlvmVm>] --target <name> [--target <name2> ...]\n"
       << "       [--reindex [--full-reindex]] [--manifest <path> ...] [--build-cmd <cmd>]\n"
       << "       [--jobs <N> | -j <N>] [--no-order-only] [--no-regen] [--skip-host-generators]\n"
-      << "       [--lazy-dirty [--phase1-only] [--input-dirty-list <path>]\n"
+      << "       [--lazy-dirty [--phase1-only] [--input-dirty-list <path>] [--lazy-threshold <N>]\n"
       << "        [--warmset <path> ...] [--warmset-dir <dir> ...]]\n"
       << "       [--explain-cmd <cmd>] [--write-dirty-list <path>] [--deps-log <filename>]\n"
       << "       [--overlay-dir <dir>] [--no-shadow-cache] [--dry-run | -n]\n"
@@ -3788,6 +3788,8 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   bool skip_host_generators = false;
   bool lazy_dirty = false;
   bool phase1_only = false;
+  uint64_t lazy_threshold = 0;
+  bool lazy_threshold_explicit = false;
   bool use_shadow_cache = true;
   bool dry_run = false;
   bool keep_ninja_file = false;
@@ -3826,6 +3828,32 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     else if (a == "--skip-host-generators") skip_host_generators = true;
     else if (a == "--lazy-dirty") lazy_dirty = true;
     else if (a == "--phase1-only") phase1_only = true;
+    else if (a == "--lazy-threshold" || a.starts_with("--lazy-threshold=")) {
+      std::string val;
+      if (a == "--lazy-threshold") {
+        if (i + 1 >= args.size()) {
+          std::cerr << "Error: --lazy-threshold requires a non-negative integer.\n";
+          return 1;
+        }
+        val = args[++i];
+      } else {
+        val = a.substr(17);
+      }
+      if (val.empty() ||
+          !std::all_of(val.begin(), val.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        std::cerr << "Error: invalid --lazy-threshold value '" << val << "'.\n";
+        return 1;
+      }
+      errno = 0;
+      char* endp = nullptr;
+      unsigned long long parsed = std::strtoull(val.c_str(), &endp, 10);
+      if (errno != 0 || !endp || *endp != '\0') {
+        std::cerr << "Error: invalid --lazy-threshold value '" << val << "'.\n";
+        return 1;
+      }
+      lazy_threshold = static_cast<uint64_t>(parsed);
+      lazy_threshold_explicit = true;
+    }
     else if (a == "--no-shadow-cache") use_shadow_cache = false;
     else if (a == "--dry-run" || a == "-n") dry_run = true;
     else if (a == "--keep-ninja-file") keep_ninja_file = true;
@@ -4265,6 +4293,20 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       deps_log_opt = env_dl;
     }
   }
+  if (!lazy_threshold_explicit) {
+    if (const char* env_lt = std::getenv("LLVMVM_LAZY_THRESHOLD"); env_lt && *env_lt) {
+      std::string_view sv(env_lt);
+      if (!sv.empty() &&
+          std::all_of(sv.begin(), sv.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        errno = 0;
+        char* endp = nullptr;
+        unsigned long long parsed = std::strtoull(env_lt, &endp, 10);
+        if (errno == 0 && endp && *endp == '\0') {
+          lazy_threshold = static_cast<uint64_t>(parsed);
+        }
+      }
+    }
+  }
   if (phase1_only && !lazy_dirty) {
     return emitError("--phase1-only requires --lazy-dirty");
   }
@@ -4297,6 +4339,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   uint64_t dirty_objs_total = 0;
   uint64_t hot_objs_count = 0;
   uint64_t lazy_objs_count = 0;
+  bool lazy_threshold_promoted = false;
   std::string dirty_tsv_path;
   std::string dirty_list_path;
   uint64_t dirty_list_count = 0;
@@ -4846,19 +4889,9 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     split_archive_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ar).count();
 
-    const auto t_src = std::chrono::steady_clock::now();
-    auto obj_inputs = dirty_objs.empty()
-                          ? std::unordered_map<std::string, std::vector<std::string>>{}
-                          : queryExplicitInputsFast(abs_out, wrapper_name, introspect_ninja,
-                                                    dirty_objs);
-    split_source_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_src).count();
-
-    const auto t_ws = std::chrono::steady_clock::now();
-    const std::unordered_set<std::string> warmset_objs =
-        loadWarmsetObjPaths(warmset_files, warmset_dirs);
-    split_warmset_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ws).count();
+    const bool promote_all_dirty =
+        (lazy_threshold > 0 && !dirty_objs.empty() && dirty_objs.size() <= lazy_threshold);
+    lazy_threshold_promoted = promote_all_dirty;
 
     std::vector<std::string> hot_objs;
     struct LazyEntry {
@@ -4866,29 +4899,49 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       std::string source;
     };
     std::vector<LazyEntry> lazy_entries;
-    for (const auto& obj : dirty_objs) {
-      std::string src;
-      if (auto it = obj_inputs.find(obj); it != obj_inputs.end() && !it->second.empty()) {
-        src = it->second.front();
-      }
-      int64_t obj_mtime_ns = 0;
-      int64_t src_mtime_ns = 0;
-      const bool obj_exists = getFileMtimeNs(abs_out / obj, obj_mtime_ns);
-      const bool src_newer = !src.empty() && obj_exists &&
-                             getFileMtimeNs(abs_out / src, src_mtime_ns) &&
-                             src_mtime_ns > obj_mtime_ns;
-      const bool is_gen_src = !src.empty() &&
-                              (phase1_gen_sources.contains(src) || src.starts_with("gen/"));
-      const bool is_hot =
-          !obj_exists ||
-          warmset_objs.contains(obj) ||
-          is_gen_src ||
-          src_newer ||
-          non_thin_members.contains(obj);
-      if (is_hot) {
-        hot_objs.push_back(obj);
-      } else {
-        lazy_entries.push_back(LazyEntry{obj, std::move(src)});
+    if (promote_all_dirty) {
+      hot_objs = dirty_objs;
+    } else {
+      const auto t_src = std::chrono::steady_clock::now();
+      auto obj_inputs = dirty_objs.empty()
+                            ? std::unordered_map<std::string, std::vector<std::string>>{}
+                            : queryExplicitInputsFast(abs_out, wrapper_name, introspect_ninja,
+                                                      dirty_objs);
+      split_source_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_src)
+              .count();
+
+      const auto t_ws = std::chrono::steady_clock::now();
+      const std::unordered_set<std::string> warmset_objs =
+          loadWarmsetObjPaths(warmset_files, warmset_dirs);
+      split_warmset_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ws)
+              .count();
+
+      for (const auto& obj : dirty_objs) {
+        std::string src;
+        if (auto it = obj_inputs.find(obj); it != obj_inputs.end() && !it->second.empty()) {
+          src = it->second.front();
+        }
+        int64_t obj_mtime_ns = 0;
+        int64_t src_mtime_ns = 0;
+        const bool obj_exists = getFileMtimeNs(abs_out / obj, obj_mtime_ns);
+        const bool src_newer = !src.empty() && obj_exists &&
+                               getFileMtimeNs(abs_out / src, src_mtime_ns) &&
+                               src_mtime_ns > obj_mtime_ns;
+        const bool is_gen_src = !src.empty() &&
+                                (phase1_gen_sources.contains(src) || src.starts_with("gen/"));
+        const bool is_hot =
+            !obj_exists ||
+            warmset_objs.contains(obj) ||
+            is_gen_src ||
+            src_newer ||
+            non_thin_members.contains(obj);
+        if (is_hot) {
+          hot_objs.push_back(obj);
+        } else {
+          lazy_entries.push_back(LazyEntry{obj, std::move(src)});
+        }
       }
     }
     hot_objs_count = static_cast<uint64_t>(hot_objs.size());
@@ -5115,6 +5168,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       o["dirty_objs_total"] = dirty_objs_total;
       o["hot_objs"] = hot_objs_count;
       o["lazy_objs"] = lazy_objs_count;
+      o["lazy_threshold_promoted"] = lazy_threshold_promoted;
       o["dirty_objs_tsv"] = dirty_tsv_path;
       o["lazy_phase1_ms"] = std::round(lazy_phase1_ms * 100.0) / 100.0;
       o["p1_explain_ms"] = std::round(p1_explain_ms * 100.0) / 100.0;

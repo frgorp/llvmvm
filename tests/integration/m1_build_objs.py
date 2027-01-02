@@ -1988,7 +1988,79 @@ explain_file.write_text("\\n".join(lines) + ("\\n" if lines else ""))
             ).stdout
         )
         assert j3["ok"] is True and j3["dirty_objs_total"] == 0, j3
-        print("15. FR-023a --explain-cmd fixed-point Phase 1 + restat guard + --phase1-only + --input-dirty-list OK")
+
+        # Step 4: FR-026 --lazy-threshold promotes all dirty objs when <= N, splits when > N.
+        # Note: j2 left obj/cold.o deferred in .llvmvm_dirty_objs.tsv; dirty stage1/2 again.
+        mt_cold2 = (out / "obj/cold.o").stat().st_mtime_ns
+        mt_hot2 = (out / "obj/hot.o").stat().st_mtime_ns
+        tc.write_text(schema, "3\n")
+        ensure_newer_present(schema, max(mt_cold2, mt_hot2))
+        j4_below = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "my_app",
+                    "--lazy-dirty",
+                    "--lazy-threshold", "2",
+                    "--explain-cmd", explain_cmd,
+                    "--warmset", str(ws),
+                    "--no-regen",
+                    "--dry-run",
+                    "--json",
+                ],
+                env=base_env,
+            ).stdout
+        )
+        assert j4_below["ok"] is True and j4_below["lazy_threshold_promoted"] is False, j4_below
+
+        j4_split = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "my_app",
+                    "--lazy-dirty",
+                    "--lazy-threshold", "2",
+                    "--input-dirty-list", str(dirty_list),
+                    "--warmset", str(ws),
+                    "--no-regen",
+                    "--dry-run",
+                    "--json",
+                ],
+                env=base_env,
+            ).stdout
+        )
+        assert j4_split["ok"] is True and j4_split["lazy_threshold_promoted"] is False, j4_split
+        assert j4_split["hot_objs"] == 2 and j4_split["lazy_objs"] == 1, j4_split
+
+        # Pre-seed a stale TSV and verify --lazy-threshold >= dirty_objs promotes all & clears TSV.
+        stale_tsv = out / ".llvmvm_dirty_objs.tsv"
+        stale_tsv.write_text("obj/cold.o\t../src/cold.cc\t" + str(out.resolve()) + "\t1\n")
+        env_lt = dict(base_env)
+        env_lt["LLVMVM_LAZY_THRESHOLD"] = "3"
+        j4_prom = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "my_app",
+                    "--lazy-dirty",
+                    "--input-dirty-list", str(dirty_list),
+                    "--warmset", str(ws),
+                    "--overlay-dir", str(ov),
+                    "--no-regen",
+                    "--json",
+                ],
+                env=env_lt,
+            ).stdout
+        )
+        assert j4_prom["ok"] is True and j4_prom["lazy_threshold_promoted"] is True, j4_prom
+        assert j4_prom["hot_objs"] == 3 and j4_prom["lazy_objs"] == 0, j4_prom
+        assert not stale_tsv.exists(), "promoted build must clear stale .llvmvm_dirty_objs.tsv"
+        assert (out / "obj/cold.o").stat().st_mtime_ns > mt_cold2
+
+        print("15. FR-023a --explain-cmd fixed-point Phase 1 + restat guard + --phase1-only + --input-dirty-list + FR-026 --lazy-threshold OK")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
