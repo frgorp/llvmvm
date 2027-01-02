@@ -150,6 +150,14 @@ struct CompiledSwapArtifact {
   SwapTimings timings;
 };
 
+struct SwapCompileCandidateRequest {
+  SwapModuleInput input;
+  GenerationId new_generation = 2;
+  std::unordered_map<std::string, void*> preserved_globals;
+  std::optional<Tier> target_tier;
+  std::optional<uint8_t> codegen_opt_level;
+};
+
 // Dependency-inversion interface implemented by `LLVMVM` (wiring JITEngine + IRInterpreter)
 // so `llvmvm_hotswap` has zero circular dependency on `llvmvm_jit` or `llvmvm_interp`.
 class ISwapBackend {
@@ -173,6 +181,13 @@ class ISwapBackend {
       GenerationId new_generation,
       const std::unordered_map<std::string, void*>& preserved_globals,
       std::optional<Tier> target_tier) = 0;
+
+  // Compiles a batch of swap candidates so mutually referencing modules (such as
+  // `-fsplit-lto-unit` `#0` code and `#1` vtables/RTTI) have all LinkGraphs added before
+  // probing symbols. Default fallback invokes compileSwapCandidate() per item.
+  virtual std::vector<Result<CompiledSwapArtifact>> compileSwapCandidatesBatch(
+      const std::vector<SwapCompileCandidateRequest>& requests,
+      bool parallel = true);
 
   // Switches a live symbol between Tier 0 and Tier 1, returning the new impl target pointer.
   virtual Result<void*> materializeSymbolForTier(std::string_view canonical_name,

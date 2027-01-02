@@ -359,7 +359,7 @@ Workflows spanning multiple test suites (e.g., `components_unittests` + `browser
 
 ## FR-019: Persistent Learned Warmset Save (`--save-warmset`) & Ninja Escaping / Log-Truncation Guards
 
-- **Status:** In Progress
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -378,7 +378,7 @@ Workflows spanning multiple test suites (e.g., `components_unittests` + `browser
 
 ## FR-020: Template-Safe `MetadataStore` ABI Validation & Fast `--opt=0`/`-O1` Hotswap Compatibility
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** High
 
 ### Problem

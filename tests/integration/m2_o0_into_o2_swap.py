@@ -62,9 +62,30 @@ struct Widget {
   int32_t area() const { return width * height; }
 };
 
+namespace demo {
+template <typename T>
+struct InlinedBox {
+  T storage;
+  int64_t checksum() const { return storage.sum(); }
+};
+
+struct SmallVal {
+  uint64_t a;
+  int64_t sum() const { return static_cast<int64_t>(a); }
+};
+
+struct BigVal {
+  uint64_t a;
+  uint64_t b;
+  uint64_t c;
+  int64_t sum() const { return static_cast<int64_t>(a + b + c); }
+};
+}  // namespace demo
+
 extern "C" int64_t tu1_eval(int64_t x);
 extern "C" int64_t tu2_eval(int64_t x);
 extern "C" int64_t tu3_eval(int64_t x);
+extern "C" int64_t tu4_eval(int64_t x);
 """,
         )
 
@@ -121,6 +142,86 @@ extern "C" int64_t {fn}(int64_t x) {{
             write_tu("tu3_v3", 3, 30, 3000), tmp / "tu3_v3.o", opt_level="-O2", extra_flags=fast_o2
         )
 
+        # FR-020 regression TU (`tu_split`):
+        # - Exercises `-fsplit-lto-unit` + `-O2` -> `-O0` swaps with:
+        #   1. Colliding non-std template instantiations (`demo::InlinedBox<BigVal>` 24B vs
+        #      `demo::InlinedBox<SmallVal>` 8B) emitted in opposite order under `-O2` vs `-O0`
+        #      with `-gsimple-template-names`.
+        #   2. Abstract base class (`AbstractMixin`, no key function) whose `_ZTV` is elided
+        #      at `-O2` (ctor inlined + dead vptr store eliminated), then newly emitted in `#1`
+        #      and referenced from `#0` under `-O0 -fsplit-lto-unit`!
+        def write_split_tu(name: str, delta: int, reverse_box_order: bool) -> Path:
+            p = tmp / f"{name}.cc"
+            if not reverse_box_order:
+                box_helpers = """
+__attribute__((noinline)) int64_t use_big_box(const demo::InlinedBox<demo::BigVal>& b) {
+  return b.checksum();
+}
+__attribute__((noinline)) int64_t use_small_box(const demo::InlinedBox<demo::SmallVal>& s) {
+  return s.checksum();
+}
+"""
+            else:
+                box_helpers = """
+__attribute__((noinline)) int64_t use_small_box(const demo::InlinedBox<demo::SmallVal>& s) {
+  return s.checksum();
+}
+__attribute__((noinline)) int64_t use_big_box(const demo::InlinedBox<demo::BigVal>& b) {
+  return b.checksum();
+}
+"""
+            tc.write_text(
+                p,
+                f"""#include "shared.h"
+
+struct AbstractMixin {{
+  AbstractMixin() = default;
+  virtual ~AbstractMixin() = default;
+  virtual int64_t pure_compute(int64_t x) const = 0;
+  virtual int64_t mixin_trace() const {{ return 7; }}
+}};
+
+struct ConcreteImpl final : public AbstractMixin {{
+  int64_t delta;
+  explicit ConcreteImpl(int64_t d) : delta(d) {{}}
+  int64_t pure_compute(int64_t x) const override {{ return x + delta; }}
+}};
+
+__attribute__((noinline)) int64_t dispatch_mixin(const AbstractMixin* m, int64_t x) {{
+  return m->pure_compute(x) + m->mixin_trace();
+}}
+{box_helpers}
+extern "C" int64_t tu4_eval(int64_t x) {{
+  ConcreteImpl impl({delta});
+  demo::InlinedBox<demo::BigVal> big{{{{1, 2, 3}}}};
+  demo::InlinedBox<demo::SmallVal> small{{{{4}}}};
+  return dispatch_mixin(&impl, x) + use_big_box(big) + use_small_box(small);
+}}
+""",
+            )
+            return p
+
+        split_o2_flags = ["-g1", "-gsimple-template-names", "-fvisibility=hidden", f"-I{tmp}"]
+        split_o0_flags = ["-g0", "-gsimple-template-names", "-fvisibility=hidden", f"-I{tmp}"]
+        tu4_v1 = tc.compile_cxx_bitcode(
+            write_split_tu("tu4_v1", 10, reverse_box_order=False),
+            tmp / "tu_split.o",
+            opt_level="-O2",
+            extra_flags=split_o2_flags,
+        )
+        tu4_v2 = tc.compile_cxx_bitcode(
+            write_split_tu("tu4_v2", 110, reverse_box_order=True),
+            tmp / "tu_split_v2.o",
+            opt_level="-O0",
+            extra_flags=split_o0_flags,
+        )
+        tu4_v3 = tc.compile_cxx_bitcode(
+            write_split_tu("tu4_v3", 210, reverse_box_order=True),
+            tmp / "tu_split_v3.o",
+            opt_level="-O0",
+            extra_flags=split_o0_flags,
+        )
+
         tc.write_text(
             tmp / "main.cc",
             r"""#include "shared.h"
@@ -144,7 +245,8 @@ int main(int argc, char** argv) {
     std::ofstream ofs(tmp_p);
     ofs << "{\"t1\":" << tu1_eval(5)
         << ",\"t2\":" << tu2_eval(5)
-        << ",\"t3\":" << tu3_eval(5) << "}\n";
+        << ",\"t3\":" << tu3_eval(5)
+        << ",\"t4\":" << tu4_eval(5) << "}\n";
     ofs.close();
     std::rename(tmp_p.c_str(), path.c_str());
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -162,7 +264,7 @@ int main(int argc, char** argv) {
             str(bins.llvmvm_index),
             "-o", str(manifest),
             "--base-dir", str(tmp),
-            str(main_o), str(tu1_v1), str(tu2_v1), str(tu3_v1),
+            str(main_o), str(tu1_v1), str(tu2_v1), str(tu3_v1), str(tu4_v1),
             "-lstdc++",
         ])
 
@@ -181,8 +283,12 @@ int main(int argc, char** argv) {
         procs = tc.wait_for_procs(ctrl_dir, sid, min_count=1)
         pid = procs[0]["pid"]
 
-        # Expected v1: t1=(5+1)*2+2+12+10=36, t2=(5+2)*2+2+12+20=48, t3=(5+3)*2+2+12+30=60
-        wait_state(state_file, lambda s: s == {"t1": 36, "t2": 48, "t3": 60}, "v1 (-O2 -g1)")
+        # Expected v1: t1=36, t2=48, t3=60, t4=(5+10+7)+(1+2+3)+4=32
+        wait_state(
+            state_file,
+            lambda s: s == {"t1": 36, "t2": 48, "t3": 60, "t4": 32},
+            "v1 (-O2 -g1)",
+        )
 
         # 1. Sequential 3-TU swap with -O0 -g0 bitcode (shared linkonce_odr templates!)
         for mod_id, obj in [("tu1.o#0", tu1_v2), ("tu2.o#0", tu2_v2), ("tu3.o#0", tu3_v2)]:
@@ -191,7 +297,11 @@ int main(int argc, char** argv) {
                 env=env,
             )
             print(f"Sequential -O0 -g0 swap {mod_id}: {r.stdout.strip()}")
-        wait_state(state_file, lambda s: s == {"t1": 136, "t2": 248, "t3": 360}, "v2 (-O0 -g0 sequential)")
+        wait_state(
+            state_file,
+            lambda s: s == {"t1": 136, "t2": 248, "t3": 360, "t4": 32},
+            "v2 (-O0 -g0 sequential)",
+        )
 
         # 2. Atomic 3-TU batch swap with -O2 -g0 bitcode (gen 3!)
         r_batch = tc.run_cmd(
@@ -204,12 +314,95 @@ int main(int argc, char** argv) {
             env=env,
         )
         print(f"Atomic 3-TU -O2 -g0 batch swap: {r_batch.stdout.strip()}")
-        wait_state(state_file, lambda s: s == {"t1": 1036, "t2": 2048, "t3": 3060}, "v3 (-O2 -g0 atomic batch)")
+        wait_state(
+            state_file,
+            lambda s: s == {"t1": 1036, "t2": 2048, "t3": 3060, "t4": 32},
+            "v3 (-O2 -g0 atomic batch)",
+        )
+
+        # 3. FR-020: -O0 -fsplit-lto-unit swap introducing abstract-base `_ZTV13AbstractMixin`
+        #    in `#1` + reversed `-gsimple-template-names` `demo::InlinedBox` emission order!
+        insp_pre = tc.parse_json_from_output(
+            tc.run_cmd(
+                [str(bins.llvmvm_ctl), "inspect", str(pid), "--symbol", "_ZTV13AbstractMixin"],
+                env=env,
+            ).stdout
+        )
+        assert isinstance(insp_pre, dict) and insp_pre.get("found") is False, (
+            f"Expected _ZTV13AbstractMixin elided in -O2 gen 1, got: {insp_pre}"
+        )
+
+        r_split_v2 = tc.run_cmd(
+            [
+                str(bins.llvmvm_ctl), "swap", "--pid", str(pid), "--json",
+                "--module", "tu_split.o#0", str(tu4_v2),
+            ],
+            env=env,
+        )
+        split_v2_json = tc.parse_json_from_output(r_split_v2.stdout)
+        print(f"FR-020 split-LTO -O0 gen 2 swap: {split_v2_json}")
+        assert isinstance(split_v2_json, list) and len(split_v2_json) == 1
+        assert split_v2_json[0].get("ok") is True
+        wait_state(
+            state_file,
+            lambda s: s == {"t1": 1036, "t2": 2048, "t3": 3060, "t4": 132},
+            "tu_split v2 (-O0 -fsplit-lto-unit)",
+        )
+
+        insp_v2 = tc.parse_json_from_output(
+            tc.run_cmd(
+                [str(bins.llvmvm_ctl), "inspect", str(pid), "--symbol", "_ZTV13AbstractMixin"],
+                env=env,
+            ).stdout
+        )
+        assert isinstance(insp_v2, dict) and insp_v2.get("found") is True, (
+            f"Expected _ZTV13AbstractMixin registered after gen 2 swap, got: {insp_v2}"
+        )
+        ztv_addr_v2 = insp_v2.get("canonical_addr")
+        assert ztv_addr_v2 and ztv_addr_v2 != "0x0", (
+            f"Expected non-null canonical_addr for _ZTV13AbstractMixin, got: {insp_v2}"
+        )
+
+        # Gen 3 swap of the same `-O0 -fsplit-lto-unit` TU must hit `#1` validation-only
+        # fast path and keep `_ZTV13AbstractMixin` pinned at the exact same address!
+        r_split_v3 = tc.run_cmd(
+            [
+                str(bins.llvmvm_ctl), "swap", "--pid", str(pid), "--json",
+                "--module", "tu_split.o#0", str(tu4_v3),
+            ],
+            env=env,
+        )
+        split_v3_json = tc.parse_json_from_output(r_split_v3.stdout)
+        print(f"FR-020 split-LTO -O0 gen 3 swap: {split_v3_json}")
+        assert isinstance(split_v3_json, list) and len(split_v3_json) == 1
+        assert split_v3_json[0].get("ok") is True
+        v3_mods = split_v3_json[0].get("swapped_modules", [])
+        assert "tu_split.o#1" not in v3_mods, (
+            f"Expected tu_split.o#1 to hit validation_only on gen 3, got swapped_modules={v3_mods}"
+        )
+        wait_state(
+            state_file,
+            lambda s: s == {"t1": 1036, "t2": 2048, "t3": 3060, "t4": 232},
+            "tu_split v3 (-O0 -fsplit-lto-unit gen 3)",
+        )
+
+        insp_v3 = tc.parse_json_from_output(
+            tc.run_cmd(
+                [str(bins.llvmvm_ctl), "inspect", str(pid), "--symbol", "_ZTV13AbstractMixin"],
+                env=env,
+            ).stdout
+        )
+        assert isinstance(insp_v3, dict) and insp_v3.get("canonical_addr") == ztv_addr_v2, (
+            f"Expected invariant _ZTV13AbstractMixin address {ztv_addr_v2}, got: {insp_v3}"
+        )
 
         proc.send_signal(signal.SIGTERM)
         out, err = proc.communicate(timeout=10)
         assert proc.returncode == 0, f"Process exited rc={proc.returncode}\nstderr={err}"
-        print("PASS: m2_o0_into_o2_swap (-O0 -g0 sequential 3-TU + -O2 -g0 atomic batch swap OK)")
+        print(
+            "PASS: m2_o0_into_o2_swap (-O0 -g0 sequential 3-TU + -O2 -g0 batch + "
+            "FR-020 template-collision & split-LTO abstract-base _ZTV gen2/gen3 OK)"
+        )
         return 0
     finally:
         if proc is not None and proc.poll() is None:

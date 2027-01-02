@@ -803,18 +803,52 @@ hotswap::ModuleMetadataExtract extractModuleMetadata(
     ext.types.push_back(std::move(schema));
   }
 
-  for (llvm::StructType* ST : M.getIdentifiedStructTypes()) {
-    if (!ST || ST->isOpaque() || !ST->isSized() || !ST->hasName()) continue;
-    std::string raw_name = ST->getName().str();
-    // Normalize LLVM struct name ("struct.Foo" / "class.Foo" / "union.Foo").
-    std::string norm_name = raw_name;
-    if (norm_name.starts_with("struct.")) {
-      norm_name = norm_name.substr(7);
-    } else if (norm_name.starts_with("class.")) {
-      norm_name = norm_name.substr(6);
-    } else if (norm_name.starts_with("union.")) {
-      norm_name = norm_name.substr(6);
+  auto normalizeStructName = [](llvm::StringRef raw) -> llvm::StringRef {
+    if (raw.starts_with("struct.")) return raw.substr(7);
+    if (raw.starts_with("class.")) return raw.substr(6);
+    if (raw.starts_with("union.")) return raw.substr(6);
+    return raw;
+  };
+  auto splitNumericSuffix = [](llvm::StringRef name) -> std::pair<llvm::StringRef, bool> {
+    const size_t dot = name.rfind('.');
+    if (dot == llvm::StringRef::npos || dot == 0 || dot + 1 >= name.size()) {
+      return {name, false};
     }
+    for (size_t i = dot + 1; i < name.size(); ++i) {
+      if (name[i] < '0' || name[i] > '9') return {name, false};
+    }
+    return {name.substr(0, dot), true};
+  };
+
+  // Pre-scan all identified structs (including opaque forward declarations) to detect
+  // LLVM per-module numbered collision families (`Foo`, `Foo.0`, `Foo.1`) or duplicate
+  // normalized names (`struct.Foo` + `class.Foo`). Distinct C++ template instantiations
+  // share one bare LLVM struct name in emission order, so emitting the unnumbered entry
+  // would falsely collide when -O0 emits instantiations in a different order than -O2.
+  const auto identified_structs = M.getIdentifiedStructTypes();
+  std::unordered_set<std::string> seen_struct_bases;
+  std::unordered_set<std::string> collided_struct_bases;
+  seen_struct_bases.reserve(identified_structs.size());
+  for (llvm::StructType* ST : identified_structs) {
+    if (!ST || !ST->hasName()) continue;
+    llvm::StringRef norm_ref = normalizeStructName(ST->getName());
+    auto [base_ref, has_num] = splitNumericSuffix(norm_ref);
+    if (base_ref.empty()) continue;
+    if (has_num) {
+      collided_struct_bases.emplace(base_ref.data(), base_ref.size());
+    } else if (!seen_struct_bases.emplace(base_ref.data(), base_ref.size()).second) {
+      collided_struct_bases.emplace(base_ref.data(), base_ref.size());
+    }
+  }
+
+  for (llvm::StructType* ST : identified_structs) {
+    if (!ST || ST->isOpaque() || !ST->isSized() || !ST->hasName()) continue;
+    llvm::StringRef norm_ref = normalizeStructName(ST->getName());
+    auto [base_ref, has_num] = splitNumericSuffix(norm_ref);
+    (void)base_ref;
+    if (has_num) continue;
+    std::string norm_name(norm_ref.data(), norm_ref.size());
+    if (collided_struct_bases.count(norm_name)) continue;
     if (!seen_type_names.insert(norm_name).second) continue;
 
     const llvm::StructLayout* SL = DL.getStructLayout(ST);
@@ -1074,7 +1108,9 @@ Result<RewriteResult> runHotswapRewritePass(llvm::Module& M,
       if (GV->isConstant() && opts.generation >= 2 &&
           !GV->getName().starts_with("_ZTV") &&
           !GV->getName().starts_with("_ZTI") &&
-          !GV->getName().starts_with("_ZTS")) {
+          !GV->getName().starts_with("_ZTS") &&
+          !GV->getName().starts_with("_ZTT") &&
+          !GV->getName().starts_with("_ZTC")) {
         // Unpreserved non-local RO constant in gen >= 2: version as internal so updated
         // constant data takes effect in gen >= 2 without colliding with gen 1 in JITDylib.
         std::string ver_name = "__llvmvm_const_v" +

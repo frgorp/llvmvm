@@ -102,6 +102,10 @@ class LLVMVM : public hotswap::ISwapBackend {
       const std::unordered_map<std::string, void*>& preserved_globals,
       std::optional<Tier> target_tier) override;
 
+  std::vector<Result<hotswap::CompiledSwapArtifact>> compileSwapCandidatesBatch(
+      const std::vector<hotswap::SwapCompileCandidateRequest>& requests,
+      bool parallel = true) override;
+
   Result<void*> materializeSymbolForTier(std::string_view canonical_name,
                                          Tier target_tier) override;
 

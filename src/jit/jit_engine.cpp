@@ -1712,6 +1712,7 @@ struct JITEngine::Impl {
     std::shared_ptr<GraphLinkContext> graph_ctx;
     std::unordered_map<std::string, std::string> body_remap;
     llvm::orc::SymbolLookupSet probe_set;
+    std::vector<std::string> newly_claimed;
     hotswap::GenerationResourceHandle handle = hotswap::kInvalidResourceHandle;
   };
 
@@ -4314,10 +4315,10 @@ struct JITEngine::Impl {
 
     llvm::orc::SymbolLookupSet probe_set;
     std::unordered_map<std::string, std::string> body_remap;
+    std::vector<std::string> newly_claimed;
     Error add_err = Error::success();
     {
       std::lock_guard<std::mutex> lock(sym_claim_mu_);
-      std::vector<std::string> newly_claimed;
       std::vector<std::pair<std::string, std::string>> new_fn_canons;
       std::unordered_set<std::string> body_names;
 
@@ -4418,6 +4419,7 @@ struct JITEngine::Impl {
             if (Sym->getScope() == llvm::jitlink::Scope::Hidden) {
               Sym->setScope(llvm::jitlink::Scope::Default);
             }
+            Sym->setLive(true);
             claimSymLocked(sname);
             newly_claimed.push_back(sname);
             probe_set.add(es_->intern(sname));
@@ -4466,8 +4468,21 @@ struct JITEngine::Impl {
     out.graph_ctx = std::move(graph_ctx);
     out.body_remap = std::move(body_remap);
     out.probe_set = std::move(probe_set);
+    out.newly_claimed = std::move(newly_claimed);
     out.handle = handle;
     return out;
+  }
+
+  void abandonLinkedSwap(LinkedSwapHandle& linked) {
+    if (linked.handle != hotswap::kInvalidResourceHandle) {
+      reclaimResourceInternal(linked.handle);
+      linked.handle = hotswap::kInvalidResourceHandle;
+    }
+    if (!linked.newly_claimed.empty()) {
+      std::lock_guard<std::mutex> lock(sym_claim_mu_);
+      for (const auto& s : linked.newly_claimed) unclaimSymLocked(s);
+      linked.newly_claimed.clear();
+    }
   }
 
   Result<hotswap::CompiledSwapArtifact> finalizeLinkedSwap(
@@ -4479,16 +4494,22 @@ struct JITEngine::Impl {
     // SymbolState::Ready BEFORE returning to HotswapManager!
     auto t_lk = SteadyClock::now();
     if (!linked.probe_set.empty()) {
-      std::lock_guard<std::recursive_mutex> orc_lock(orc_lookup_mu_);
-      auto probe_res = es_->lookup(
-          llvm::orc::JITDylibSearchOrder{
-              {guest_jd_, llvm::orc::JITDylibLookupFlags::MatchAllSymbols}},
-          std::move(linked.probe_set));
-      if (!probe_res) {
-        reclaimResourceInternal(linked.handle);
+      std::optional<llvm::Error> probe_err;
+      {
+        std::lock_guard<std::recursive_mutex> orc_lock(orc_lookup_mu_);
+        auto probe_res = es_->lookup(
+            llvm::orc::JITDylibSearchOrder{
+                {guest_jd_, llvm::orc::JITDylibLookupFlags::MatchAllSymbols}},
+            std::move(linked.probe_set));
+        if (!probe_res) {
+          probe_err.emplace(probe_res.takeError());
+        }
+      }
+      if (probe_err) {
+        abandonLinkedSwap(linked);
         return Error::make(ErrorCode::LinkError,
                            "compileModuleForSwap: linking swap generation failed: " +
-                               llvmErrToString(probe_res.takeError()));
+                               llvmErrToString(std::move(*probe_err)));
       }
     }
     if (timings_out) timings_out->lookup_ms = elapsedMs(t_lk);
@@ -4500,6 +4521,19 @@ struct JITEngine::Impl {
     artifact.code_ranges = linked.graph_ctx->captured_code_ranges;
     artifact.approx_bytes = linked.graph_ctx->captured_bytes;
     artifact.resource_handle = linked.handle;
+
+    // Populate live addresses for newly linked non-function symbols (e.g. newly introduced
+    // `_ZTV*`/`_ZTI*`/`_ZTS*` vtables/RTTI or new mutable globals) so MetadataStore tracks
+    // them and gen 3+ swaps preserve their addresses in place!
+    for (auto& sym : artifact.metadata.symbols) {
+      if (sym.kind == SymbolKind::Function) continue;
+      auto it = linked.graph_ctx->captured_symbols.find(sym.mangled_name);
+      if (it != linked.graph_ctx->captured_symbols.end() && it->second) {
+        sym.canonical_addr = it->second;
+        sym.current_impl_addr = it->second;
+        sym.current_tier = Tier::Tier1Jit;
+      }
+    }
 
     auto resolveBodyName = [&](const std::string& body) -> const std::string& {
       auto rit = linked.body_remap.find(body);
@@ -5799,7 +5833,8 @@ Result<hotswap::CompiledSwapArtifact> JITEngine::compileModuleForSwap(
 std::vector<Result<hotswap::CompiledSwapArtifact>>
 JITEngine::compileModulesForSwapBatch(
     const std::vector<SwapCompileRequest>& requests,
-    std::vector<SwapCompileTimings>* timings_out) {
+    std::vector<SwapCompileTimings>* timings_out,
+    bool parallel) {
   std::vector<Result<hotswap::CompiledSwapArtifact>> results;
   if (requests.empty()) {
     if (timings_out) timings_out->clear();
@@ -5849,12 +5884,15 @@ JITEngine::compileModulesForSwapBatch(
 
   // 2. Run parse + metadata + IR passes + CodeGen + ELF normalization in parallel.
   std::vector<std::optional<Impl::PreparedSwapObject>> prepared(n);
-  uint32_t num_threads = impl_->cfg_.compile_threads;
-  if (num_threads == 0) {
-    unsigned hw = std::thread::hardware_concurrency();
-    num_threads = std::min<uint32_t>(32, hw ? hw : 4);
+  uint32_t num_threads = 1;
+  if (parallel) {
+    num_threads = impl_->cfg_.compile_threads;
+    if (num_threads == 0) {
+      unsigned hw = std::thread::hardware_concurrency();
+      num_threads = std::min<uint32_t>(32, hw ? hw : 4);
+    }
+    num_threads = std::min<uint32_t>(num_threads, static_cast<uint32_t>(n));
   }
-  num_threads = std::min<uint32_t>(num_threads, static_cast<uint32_t>(n));
   if (num_threads > 1) {
     std::atomic<size_t> next{0};
     std::vector<std::thread> threads;
@@ -5889,28 +5927,70 @@ JITEngine::compileModulesForSwapBatch(
     }
   }
 
-  // 3. Add all LinkGraphs before probing symbols so mutually referencing new functions
-  //    introduced across modules in the same batch resolve cleanly.
-  std::vector<std::optional<Impl::LinkedSwapHandle>> linked(n);
+  bool any_prep_err = false;
   for (size_t i = 0; i < n; ++i) {
-    if (errs[i] || !prepared[i]) continue;
+    if (errs[i] || !prepared[i]) {
+      any_prep_err = true;
+      break;
+    }
+  }
+  if (any_prep_err) {
+    for (size_t i = 0; i < n; ++i) {
+      if (errs[i]) {
+        results.push_back(*errs[i]);
+      } else {
+        results.push_back(Error::make(
+            ErrorCode::CompileError,
+            "compileModulesForSwapBatch aborted due to peer module error"));
+      }
+    }
+    if (timings_out) *timings_out = std::move(timings);
+    return results;
+  }
+
+  // 3. Add all LinkGraphs before probing symbols so mutually referencing new symbols
+  //    introduced across modules in the same batch (e.g. split-LTO #0 <-> #1) resolve cleanly.
+  std::vector<std::optional<Impl::LinkedSwapHandle>> linked(n);
+  bool any_add_err = false;
+  for (size_t i = 0; i < n; ++i) {
     auto res = impl_->addPreparedSwapGraph(
         std::move(*prepared[i]), requests[i].preserved_globals, &timings[i]);
     if (!res.ok()) {
       errs[i] = res.error();
-    } else {
-      linked[i] = std::move(res.value());
+      any_add_err = true;
+      break;
     }
+    linked[i] = std::move(res.value());
+  }
+  if (any_add_err) {
+    for (size_t i = 0; i < n; ++i) {
+      if (linked[i]) impl_->abandonLinkedSwap(*linked[i]);
+      if (errs[i]) {
+        results.push_back(*errs[i]);
+      } else {
+        results.push_back(Error::make(
+            ErrorCode::LinkError,
+            "compileModulesForSwapBatch aborted due to peer module link error"));
+      }
+    }
+    if (timings_out) *timings_out = std::move(timings);
+    return results;
   }
 
   // 4. Wait per-module for all winning symbols to reach SymbolState::Ready.
+  bool any_finalize_err = false;
   for (size_t i = 0; i < n; ++i) {
-    if (errs[i]) {
-      results.push_back(*errs[i]);
+    if (any_finalize_err) {
+      if (linked[i]) impl_->abandonLinkedSwap(*linked[i]);
+      results.push_back(Error::make(
+          ErrorCode::LinkError,
+          "compileModulesForSwapBatch aborted due to peer module finalize error"));
       continue;
     }
-    results.push_back(
-        impl_->finalizeLinkedSwap(std::move(*linked[i]), &timings[i], t_total));
+    auto res =
+        impl_->finalizeLinkedSwap(std::move(*linked[i]), &timings[i], t_total);
+    if (!res.ok()) any_finalize_err = true;
+    results.push_back(std::move(res));
   }
   if (timings_out) *timings_out = std::move(timings);
   return results;

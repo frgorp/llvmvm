@@ -1531,6 +1531,70 @@ Result<hotswap::CompiledSwapArtifact> LLVMVM::compileSwapCandidate(
   return artifact;
 }
 
+std::vector<Result<hotswap::CompiledSwapArtifact>> LLVMVM::compileSwapCandidatesBatch(
+    const std::vector<hotswap::SwapCompileCandidateRequest>& requests,
+    bool parallel) {
+  std::vector<Result<hotswap::CompiledSwapArtifact>> results;
+  if (requests.empty()) return results;
+  results.reserve(requests.size());
+
+  std::vector<size_t> tier1_indices;
+  std::vector<jit::SwapCompileRequest> tier1_reqs;
+  tier1_indices.reserve(requests.size());
+  tier1_reqs.reserve(requests.size());
+
+  std::vector<std::optional<Result<hotswap::CompiledSwapArtifact>>> out(requests.size());
+  for (size_t i = 0; i < requests.size(); ++i) {
+    const auto& r = requests[i];
+    Tier effective_tier = r.target_tier.value_or(
+        cfg_.tier_policy == TierPolicy::Tier0Only ? Tier::Tier0Interp : Tier::Tier1Jit);
+    if (effective_tier == Tier::Tier1Jit) {
+      jit::SwapCompileRequest jr;
+      jr.input = r.input;
+      jr.new_generation = r.new_generation;
+      jr.preserved_globals = r.preserved_globals;
+      jr.codegen_opt_level = r.codegen_opt_level.has_value()
+                                 ? static_cast<int8_t>(*r.codegen_opt_level)
+                                 : int8_t{-1};
+      tier1_indices.push_back(i);
+      tier1_reqs.push_back(std::move(jr));
+    } else {
+      out[i].emplace(compileSwapCandidate(
+          r.input, r.new_generation, r.preserved_globals, Tier::Tier0Interp));
+    }
+  }
+
+  if (!tier1_reqs.empty()) {
+    std::vector<jit::SwapCompileTimings> jtimings;
+    auto batch_res = jit_->compileModulesForSwapBatch(tier1_reqs, &jtimings, parallel);
+    for (size_t k = 0; k < tier1_indices.size(); ++k) {
+      const size_t idx = tier1_indices[k];
+      auto& res = batch_res[k];
+      if (res.ok()) {
+        auto& art = res.value();
+        if (k < jtimings.size()) {
+          art.timings.load_ms = jtimings[k].read_ms + jtimings[k].load_ms;
+          art.timings.meta_ms = jtimings[k].meta_ms;
+          art.timings.passes_ms = jtimings[k].passes_ms;
+          art.timings.codegen_ms = jtimings[k].codegen_ms;
+          art.timings.jitlink_ms = jtimings[k].normalize_ms + jtimings[k].jitlink_ms;
+          art.timings.lookup_ms = jtimings[k].lookup_ms;
+          art.timings.compile_ms = jtimings[k].total_ms;
+        }
+        std::lock_guard<std::mutex> lk(vm_mu_);
+        module_id_to_file_path_[art.module_id] = requests[idx].input.bitcode_path;
+        module_id_to_sub_index_[art.module_id] = requests[idx].input.sub_module_index;
+      }
+      out[idx].emplace(std::move(res));
+    }
+  }
+
+  for (size_t i = 0; i < requests.size(); ++i) {
+    results.push_back(std::move(*out[i]));
+  }
+  return results;
+}
+
 std::string LLVMVM::resolveModuleSourceFile(const index::ModuleDescriptor& desc,
                                             bool* is_overlay_out) const {
   if (is_overlay_out) *is_overlay_out = false;

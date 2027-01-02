@@ -542,6 +542,19 @@ Result<std::vector<ModuleMetadataExtract>> ISwapBackend::inspectAllCandidateSubM
   return out;
 }
 
+std::vector<Result<CompiledSwapArtifact>> ISwapBackend::compileSwapCandidatesBatch(
+    const std::vector<SwapCompileCandidateRequest>& requests,
+    bool /*parallel*/) {
+  std::vector<Result<CompiledSwapArtifact>> out;
+  out.reserve(requests.size());
+  for (const auto& req : requests) {
+    out.push_back(compileSwapCandidate(
+        req.input, req.new_generation, req.preserved_globals, req.target_tier));
+    if (!out.back().ok()) break;
+  }
+  return out;
+}
+
 HotswapManager::HotswapManager(TrampolineTable* trampolines,
                                MetadataStore* metadata,
                                EpochReclaimer* reclaimer,
@@ -729,9 +742,7 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
         std::string sibling =
             primary_mod_id.substr(0, primary_mod_id.size() - 2) + "#" + std::to_string(s);
         metadata_->hydrate(sibling);
-        if (metadata_->hasModule(sibling)) {
-          sub_in.module_id = std::move(sibling);
-        }
+        sub_in.module_id = std::move(sibling);
       }
       resolveAndStage(sub_in, std::move(sub_mods[s]), /*auto_expanded=*/true);
     }
@@ -805,7 +816,9 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
 
     // For auto-expanded split-LTO companion sub-modules (typically #1 holding only `_ZTV*`
     // vtables / `_ZTI*` RTTI), skip redundant JIT recompilation if there are no functions,
-    // no ctors, and every defined mutable global is already preserved in place.
+    // no ctors, every defined mutable global is preserved in place, and every defined
+    // vtable/RTTI symbol already has a live address (e.g. an `-O0` swap may introduce an
+    // abstract-base `_ZTV*` that `-O2` elided from gen 1 and `#0` now references!).
     if (sm.auto_expanded) {
       bool has_functions = false;
       bool has_unpreserved_symbol = false;
@@ -814,9 +827,21 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
           has_functions = true;
           break;
         }
-        if (!sm.preserved_globals.count(sym.mangled_name) && !sym.is_constant &&
-            sym.kind != SymbolKind::GlobalConst) {
+        if (sm.preserved_globals.count(sym.mangled_name)) continue;
+        const bool is_vtable_or_rtti =
+            sym.kind == SymbolKind::VTable || sym.kind == SymbolKind::TypeInfo ||
+            sym.mangled_name.starts_with("_ZTV") || sym.mangled_name.starts_with("_ZTI") ||
+            sym.mangled_name.starts_with("_ZTS") || sym.mangled_name.starts_with("_ZTT") ||
+            sym.mangled_name.starts_with("_ZTC");
+        if (is_vtable_or_rtti) {
+          auto live_sym = metadata_->getSymbol(sym.mangled_name);
+          if (!live_sym.has_value() || live_sym->canonical_addr == nullptr) {
+            has_unpreserved_symbol = true;
+            break;
+          }
+        } else if (!sym.is_constant && sym.kind != SymbolKind::GlobalConst) {
           has_unpreserved_symbol = true;
+          break;
         }
       }
       if (!has_functions && !has_unpreserved_symbol && sm.candidate_meta.ctors.empty()) {
@@ -833,44 +858,37 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
     to_compile.push_back(i);
   }
 
-  std::vector<std::optional<Result<CompiledSwapArtifact>>> compile_results(to_compile.size());
-  auto compileOne = [&](size_t pos) {
-    const auto& sm = staged[to_compile[pos]];
-    compile_results[pos].emplace(backend_->compileSwapCandidate(
-        sm.resolved_input, sm.new_generation, sm.preserved_globals, opts.target_tier));
-  };
+  std::vector<SwapCompileCandidateRequest> batch_reqs;
+  batch_reqs.reserve(to_compile.size());
+  for (size_t idx : to_compile) {
+    const auto& sm = staged[idx];
+    SwapCompileCandidateRequest req;
+    req.input = sm.resolved_input;
+    req.new_generation = sm.new_generation;
+    req.preserved_globals = sm.preserved_globals;
+    req.target_tier = opts.target_tier;
+    req.codegen_opt_level = opts.codegen_opt_level;
+    batch_reqs.push_back(std::move(req));
+  }
 
   const bool run_parallel =
       to_compile.size() > 1 && opts.parallel_compile &&
       (!opts.target_tier.has_value() || *opts.target_tier != Tier::Tier0Interp);
-  if (run_parallel) {
-    const size_t nthreads = std::min<size_t>(
-        to_compile.size(), std::max<size_t>(1, std::thread::hardware_concurrency()));
-    std::atomic<size_t> next_pos{0};
-    std::vector<std::thread> workers;
-    workers.reserve(nthreads);
-    for (size_t t = 0; t < nthreads; ++t) {
-      workers.emplace_back([&]() {
-        while (true) {
-          size_t pos = next_pos.fetch_add(1, std::memory_order_relaxed);
-          if (pos >= to_compile.size()) break;
-          compileOne(pos);
-        }
-      });
-    }
-    for (auto& w : workers) w.join();
-  } else {
-    for (size_t pos = 0; pos < to_compile.size(); ++pos) {
-      compileOne(pos);
-      if (!compile_results[pos]->ok()) break;
-    }
+  std::vector<Result<CompiledSwapArtifact>> compile_results;
+  if (!batch_reqs.empty()) {
+    compile_results = backend_->compileSwapCandidatesBatch(batch_reqs, run_parallel);
   }
 
   std::string compile_err_msg;
   for (size_t pos = 0; pos < to_compile.size(); ++pos) {
-    if (!compile_results[pos].has_value()) continue;
     auto& sm = staged[to_compile[pos]];
-    auto& comp_res = *compile_results[pos];
+    if (pos >= compile_results.size()) {
+      if (compile_err_msg.empty()) {
+        compile_err_msg = "swap backend returned incomplete compile batch results";
+      }
+      continue;
+    }
+    auto& comp_res = compile_results[pos];
     if (!comp_res.ok()) {
       if (compile_err_msg.empty()) {
         compile_err_msg = "failed to compile swap candidate '" +
@@ -1086,7 +1104,13 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
       }
     }
 
-    if (!sm.validation_only && (sm.old_generation > 0 || !outgoing.slot_snapshot.empty())) {
+    // Keep vtable/RTTI-only auto-expanded companions (typically split-LTO `#1`) pinned
+    // permanently so newly emitted `_ZTV*`/`_ZTI*` addresses can never dangle across
+    // subsequent swaps or stack-scan reclamation.
+    const bool pin_companion_data =
+        sm.auto_expanded && sm.artifact.compiled_functions.empty();
+    if (!sm.validation_only && !pin_companion_data &&
+        (sm.old_generation > 0 || !outgoing.slot_snapshot.empty())) {
       pending_retirements.push_back(std::move(outgoing));
     }
   }
@@ -1111,9 +1135,13 @@ SwapResult HotswapManager::swapModules(const std::vector<SwapModuleInput>& input
     const std::string& mod_id = sm.resolved_input.module_id;
     metadata_->registerModule(sm.artifact.metadata);
     if (!sm.validation_only) {
-      active_resources_[mod_id] = sm.artifact.resource_handle;
-      active_code_ranges_[mod_id] = sm.artifact.code_ranges;
-      active_bytes_[mod_id] = sm.artifact.approx_bytes;
+      const bool pin_companion_data =
+          sm.auto_expanded && sm.artifact.compiled_functions.empty();
+      if (!pin_companion_data) {
+        active_resources_[mod_id] = sm.artifact.resource_handle;
+        active_code_ranges_[mod_id] = sm.artifact.code_ranges;
+        active_bytes_[mod_id] = sm.artifact.approx_bytes;
+      }
       result.swapped_modules.push_back(mod_id);
     }
   }

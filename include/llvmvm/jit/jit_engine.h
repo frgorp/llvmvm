@@ -177,7 +177,8 @@ class JITEngine {
   // links each module into guest_jd_ and waits for every winning symbol to reach Ready.
   std::vector<Result<hotswap::CompiledSwapArtifact>> compileModulesForSwapBatch(
       const std::vector<SwapCompileRequest>& requests,
-      std::vector<SwapCompileTimings>* timings_out = nullptr);
+      std::vector<SwapCompileTimings>* timings_out = nullptr,
+      bool parallel = true);
 
   // Lazy `.meta` hydration (keeps warm startup free of full MetadataStore deserialization):
   // When enabled, cached gen-1 modules load only trampoline bindings & ctors at boot and

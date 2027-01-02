@@ -172,7 +172,23 @@ bool isVTableSymbol(std::string_view name, SymbolKind kind) {
 }
 
 bool isTypeInfoSymbol(std::string_view name, SymbolKind kind) {
-  return kind == SymbolKind::TypeInfo || name.starts_with("_ZTI") || name.starts_with("_ZTS");
+  return kind == SymbolKind::TypeInfo || name.starts_with("_ZTI") ||
+         name.starts_with("_ZTS") || name.starts_with("_ZTT") ||
+         name.starts_with("_ZTC");
+}
+
+// Splits an LLVM StructType numbered-collision suffix `.<digits>` if present.
+// Returns `{base_name, true}` for `"foo::Bar.12"`, or `{name, false}` for `"foo::Bar"`
+// or `"foo::Bar.base"`.
+std::pair<std::string_view, bool> splitNumericSuffix(std::string_view name) {
+  auto dot = name.rfind('.');
+  if (dot == std::string_view::npos || dot == 0 || dot + 1 >= name.size()) {
+    return {name, false};
+  }
+  for (size_t i = dot + 1; i < name.size(); ++i) {
+    if (name[i] < '0' || name[i] > '9') return {name, false};
+  }
+  return {name.substr(0, dot), true};
 }
 
 bool isStaticLocalGuard(std::string_view name, bool flag) {
@@ -205,16 +221,7 @@ bool isEphemeralOrTemplateCollisionType(std::string_view name, bool from_dwarf) 
   if (!from_dwarf) {
     // LLVMContext appends `.<digits>` when multiple distinct structs/template instantiations
     // share a name inside one module (e.g. `blink::Vector.5`, `anon.19`, `std::__Cr::pair.3`).
-    if (auto dot = name.rfind('.'); dot != std::string_view::npos && dot + 1 < name.size()) {
-      bool all_digits = true;
-      for (size_t i = dot + 1; i < name.size(); ++i) {
-        if (name[i] < '0' || name[i] > '9') {
-          all_digits = false;
-          break;
-        }
-      }
-      if (all_digits) return true;
-    }
+    if (splitNumericSuffix(name).second) return true;
     // Under `-g1 -gsimple-template-names`, C++ stdlib templates lose their `<...>` args
     // in LLVM StructType names (e.g. `std::__Cr::unique_ptr`, `std::__Cr::pair`).
     if ((name.starts_with("std::__Cr::") || name.starts_with("std::")) &&
@@ -684,6 +691,21 @@ void MetadataStore::registerModuleLocked(const ModuleMetadataExtract& extract) {
     symbols_.insert_or_assign(sym.mangled_name, std::move(sym));
   }
 
+  // Pre-scan non-DWARF TypeSchemas so any `<base>.<digits>` sibling (or duplicate `<base>`
+  // within the same module, e.g. from existing cached `.meta` sidecars on disk) marks
+  // `<base>` ambiguous before we register or later compare it.
+  std::unordered_set<std::string_view> seen_bare_types_in_mod;
+  for (const auto& ts : extract.types) {
+    if (ts.from_dwarf || ts.type_name.empty()) continue;
+    auto [base, has_num] = splitNumericSuffix(ts.type_name);
+    if (base.empty()) continue;
+    if (has_num) {
+      ambiguous_types_.emplace(base.data(), base.size());
+    } else if (!seen_bare_types_in_mod.insert(base).second) {
+      ambiguous_types_.emplace(base.data(), base.size());
+    }
+  }
+
   for (TypeSchema ts : extract.types) {
     if (ts.type_name.empty()) continue;
     if (isEphemeralOrTemplateCollisionType(ts.type_name, ts.from_dwarf)) continue;
@@ -1008,11 +1030,27 @@ std::vector<CompatibilityDiff> MetadataStore::validateSwapCandidate(
   }
 
   // 1. Validate TypeSchema struct/class layouts against live TypeSchemaRegistry.
+  std::unordered_set<std::string_view> cand_seen_bare_types;
+  std::unordered_set<std::string_view> cand_collided_types;
+  for (const auto& t : candidate.types) {
+    if (t.from_dwarf || t.type_name.empty()) continue;
+    auto [base, has_num] = splitNumericSuffix(t.type_name);
+    if (base.empty()) continue;
+    if (has_num) {
+      cand_collided_types.insert(base);
+    } else if (!cand_seen_bare_types.insert(base).second) {
+      cand_collided_types.insert(base);
+    }
+  }
+
   const bool module_already_loaded = modules_.contains(module_id);
   const bool simple_template_names_detected = ambiguous_types_.size() >= 3;
   for (const auto& cand_type : candidate.types) {
     if (cand_type.type_name.empty()) continue;
     if (isEphemeralOrTemplateCollisionType(cand_type.type_name, cand_type.from_dwarf)) {
+      continue;
+    }
+    if (!cand_type.from_dwarf && cand_collided_types.contains(cand_type.type_name)) {
       continue;
     }
     if (ambiguous_types_.contains(cand_type.type_name)) {

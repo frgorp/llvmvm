@@ -8,6 +8,7 @@
 #include <unordered_set>
 
 #include "llvm/AsmParser/Parser.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
@@ -157,6 +158,62 @@ define i64 @compute(i32 %x) {
   auto* gv = M2->getNamedGlobal("g_state");
   ASSERT_NE(gv, nullptr);
   EXPECT_TRUE(gv->isDeclaration());
+}
+
+LLVMVM_TEST(IRPasses, ExtractMetadataSkipsCollidedTemplateStructs) {
+  const char* kIR = R"(
+target triple = "x86_64-unknown-linux-gnu"
+
+%"class.demo::InlinedBox" = type { i64, i64, i64 }
+%"class.demo::InlinedBox.1" = type { i64 }
+%"class.demo::OpaqueCollision" = type { i64, i64 }
+%"class.demo::OpaqueCollision.0" = type opaque
+%struct.PlainData = type { i32, i32 }
+
+@g_opaque = external global %"class.demo::OpaqueCollision.0"
+
+define i64 @use_structs(ptr %a, ptr %b, ptr %c, ptr %d) {
+  %p1 = getelementptr inbounds %"class.demo::InlinedBox", ptr %a, i32 0, i32 0
+  %v1 = load i64, ptr %p1, align 8
+  %p2 = getelementptr inbounds %"class.demo::InlinedBox.1", ptr %b, i32 0, i32 0
+  %v2 = load i64, ptr %p2, align 8
+  %p3 = getelementptr inbounds %"class.demo::OpaqueCollision", ptr %c, i32 0, i32 0
+  %v3 = load i64, ptr %p3, align 8
+  %p4 = getelementptr inbounds %struct.PlainData, ptr %d, i32 0, i32 0
+  %v4 = load i32, ptr %p4, align 4
+  %e4 = sext i32 %v4 to i64
+  %s1 = add i64 %v1, %v2
+  %s2 = add i64 %v3, %e4
+  %res = add i64 %s1, %s2
+  ret i64 %res
+}
+)";
+  llvm::LLVMContext ctx;
+  auto M = parseIR(ctx, kIR);
+  ASSERT_NE(M.get(), nullptr);
+  // Keep %"class.demo::OpaqueCollision.0" referenced as an identified struct type in the module.
+  auto* opaque_ty = llvm::StructType::getTypeByName(ctx, "class.demo::OpaqueCollision.0");
+  ASSERT_NE(opaque_ty, nullptr);
+
+  auto meta = extractModuleMetadata(*M, "obj/tpl.o#0", "cafebabe");
+  bool saw_plain = false;
+  bool saw_box = false;
+  bool saw_opaque = false;
+  for (const auto& t : meta.types) {
+    if (t.type_name == "PlainData") {
+      saw_plain = true;
+      EXPECT_EQ(t.size_bytes, 8u);
+    }
+    if (t.type_name == "demo::InlinedBox" || t.type_name == "demo::InlinedBox.1") {
+      saw_box = true;
+    }
+    if (t.type_name == "demo::OpaqueCollision" || t.type_name == "demo::OpaqueCollision.0") {
+      saw_opaque = true;
+    }
+  }
+  EXPECT_TRUE(saw_plain);
+  EXPECT_FALSE(saw_box);
+  EXPECT_FALSE(saw_opaque);
 }
 
 LLVMVM_TEST(BitcodeLoader, NormalizeNativeElfShtCrelToRela) {

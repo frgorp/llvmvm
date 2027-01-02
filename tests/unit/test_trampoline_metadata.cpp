@@ -340,6 +340,89 @@ LLVMVM_TEST(MetadataStore, SidecarRoundtripAndValidationDiffs) {
   EXPECT_TRUE(found_vt_break);
 }
 
+LLVMVM_TEST(MetadataStore, TemplateStructCollisionAndRealBreak) {
+  auto makeLlvmType = [](const std::string& name, uint64_t size,
+                         std::vector<StructFieldSchema> fields) {
+    TypeSchema ts;
+    ts.type_name = name;
+    ts.size_bytes = size;
+    ts.alignment = 8;
+    ts.from_dwarf = false;
+    ts.fields = std::move(fields);
+    ts.layout_hash = MetadataStore::computeTypeLayoutHash(ts);
+    return ts;
+  };
+
+  // Gen-1 extract simulating an existing cached `.meta` sidecar on disk:
+  // - `foo::Box` + `foo::Box.1` (collided template instantiations in -O2 emission order)
+  // - `bar::Wrapper` (only 1 instantiation emitted at -O2)
+  // - `PlainData` (unique non-template struct, 8 bytes)
+  ModuleMetadataExtract gen1;
+  gen1.provenance.module_id = "obj/demo/tpl.o#0";
+  gen1.provenance.source_file = "demo/tpl.cc";
+  gen1.provenance.generation = 1;
+  gen1.types.push_back(makeLlvmType(
+      "foo::Box", 24, {{"field_0", 0, 64, "i64"}, {"field_1", 64, 128, "[2xi64]"}}));
+  gen1.types.push_back(makeLlvmType("foo::Box.1", 8, {{"field_0", 0, 64, "ptr"}}));
+  gen1.types.push_back(makeLlvmType(
+      "bar::Wrapper", 24, {{"field_0", 0, 64, "i64"}, {"field_1", 64, 128, "[2xi64]"}}));
+  gen1.types.push_back(
+      makeLlvmType("PlainData", 8, {{"field_0", 0, 32, "i32"}, {"field_1", 32, 32, "i32"}}));
+
+  MetadataStore store;
+  store.registerModule(gen1);
+
+  auto hasBreakingStructDiff = [](const std::vector<CompatibilityDiff>& diffs,
+                                  std::string_view type_name) {
+    for (const auto& d : diffs) {
+      if (d.severity == CompatibilityDiff::Severity::Breaking &&
+          d.category == "struct_layout" && d.name == type_name) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // 1) Reversed -O0 emission order for `foo::Box` (8B + .1=24B) AND newly split
+  //    `bar::Wrapper` (8B + .1=24B) with unchanged `PlainData` (8B) -> 0 Breaking diffs!
+  ModuleMetadataExtract cand_ok;
+  cand_ok.provenance.module_id = gen1.provenance.module_id;
+  cand_ok.provenance.source_file = gen1.provenance.source_file;
+  cand_ok.provenance.generation = 2;
+  cand_ok.types.push_back(makeLlvmType("foo::Box", 8, {{"field_0", 0, 64, "ptr"}}));
+  cand_ok.types.push_back(makeLlvmType(
+      "foo::Box.1", 24, {{"field_0", 0, 64, "i64"}, {"field_1", 64, 128, "[2xi64]"}}));
+  cand_ok.types.push_back(makeLlvmType("bar::Wrapper", 8, {{"field_0", 0, 64, "ptr"}}));
+  cand_ok.types.push_back(makeLlvmType(
+      "bar::Wrapper.1", 24, {{"field_0", 0, 64, "i64"}, {"field_1", 64, 128, "[2xi64]"}}));
+  cand_ok.types.push_back(
+      makeLlvmType("PlainData", 8, {{"field_0", 0, 32, "i32"}, {"field_1", 32, 32, "i32"}}));
+
+  auto diffs_ok = store.validateSwapCandidate(gen1.provenance.module_id, cand_ok);
+  for (const auto& d : diffs_ok) {
+    EXPECT_NE(static_cast<int>(d.severity),
+              static_cast<int>(CompatibilityDiff::Severity::Breaking));
+  }
+
+  // 2) Candidate referencing only a single instantiation of `foo::Box` (8B, no .1)
+  //    still passes because gen-1's `.1` marked `foo::Box` ambiguous!
+  ModuleMetadataExtract cand_single = cand_ok;
+  cand_single.types.clear();
+  cand_single.types.push_back(makeLlvmType("foo::Box", 8, {{"field_0", 0, 64, "ptr"}}));
+  auto diffs_single = store.validateSwapCandidate(gen1.provenance.module_id, cand_single);
+  EXPECT_FALSE(hasBreakingStructDiff(diffs_single, "foo::Box"));
+
+  // 3) Genuine layout change on non-template `PlainData` (8B -> 12B) MUST still reject!
+  ModuleMetadataExtract cand_bad = cand_ok;
+  cand_bad.types.back() = makeLlvmType(
+      "PlainData", 12,
+      {{"field_0", 0, 32, "i32"}, {"field_1", 32, 32, "i32"}, {"field_2", 64, 32, "i32"}});
+  auto diffs_bad = store.validateSwapCandidate(gen1.provenance.module_id, cand_bad);
+  EXPECT_TRUE(hasBreakingStructDiff(diffs_bad, "PlainData"));
+  EXPECT_FALSE(hasBreakingStructDiff(diffs_bad, "foo::Box"));
+  EXPECT_FALSE(hasBreakingStructDiff(diffs_bad, "bar::Wrapper"));
+}
+
 LLVMVM_TEST(EpochReclaimer, Tier0RefcountAndPinnedRollback) {
   EpochReclaimer rec(ReclaimMode::StackScan, 1024);
   std::vector<GenerationResourceHandle> reclaimed;
