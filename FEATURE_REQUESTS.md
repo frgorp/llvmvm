@@ -247,7 +247,7 @@ Interactive UI/Views C++ files (e.g., `browser_view_tabbed_layout_impl.cc`) take
 
 ## FR-014: 2 MiB Hugepage JIT Slabs & Contiguous Metadata/String Bump Arenas
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -268,7 +268,7 @@ Gen-1 JIT code and data already use 2 MiB per-protection `memfd` bump slabs, cut
 
 ## FR-015: Multi-Target `build-objs` (`--target A --target B`) with Parallel Incremental Reindex
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** High
 
 ### Problem

@@ -74,16 +74,18 @@ void printUsage() {
       << "       [--allow-state-reset] [--force-breaking] [--json] <file.o|file.bc|file.ll> [...]\n"
       << "      Atomically swap one or more bitcode modules into matching live processes.\n"
       << "      Repeat --module once per input file to pin explicit module IDs.\n\n"
-      << "  build-objs [--out-dir <out/LlvmVm>] --target <name>\n"
-      << "       [--reindex [--full-reindex]] [--manifest <path>] [--build-cmd <cmd>]\n"
+      << "  build-objs [--out-dir <out/LlvmVm>] --target <name> [--target <name2> ...]\n"
+      << "       [--reindex [--full-reindex]] [--manifest <path> ...] [--build-cmd <cmd>]\n"
       << "       [--jobs <N> | -j <N>] [--no-order-only] [--no-regen] [--skip-host-generators]\n"
       << "       [--overlay-dir <dir>] [--no-shadow-cache] [--dry-run | -n]\n"
       << "       [--keep-ninja-file] [--json]\n"
       << "      Rebuild ONLY the dirty link-step inputs (.o, .a, .rlib, .so, and order-only data deps)\n"
-      << "      of an executable (`link`) or shared-library (`solink`) Ninja target, skipping the\n"
-      << "      final LINK step (useful after header edits). Before parsing link edges, checks\n"
-      << "      `build.ninja`'s generator rule/depfile (unless --no-regen) and regenerates\n"
-      << "      `build.ninja` automatically when build files change (e.g. BUILD.gn or\n"
+      << "      of one or more executable (`link`) or shared-library (`solink`) Ninja targets in a\n"
+      << "      single merged pass, skipping the final LINK steps (useful after header edits). Repeat\n"
+      << "      --target (and optionally --manifest 1-to-1) to merge multiple targets into one cached\n"
+      << "      wrapper and run incremental `llvmvm-index` in parallel across targets. Before parsing\n"
+      << "      link edges, checks `build.ninja`'s generator rule/depfile (unless --no-regen) and\n"
+      << "      regenerates `build.ninja` automatically when build files change (e.g. BUILD.gn or\n"
       << "      CMakeLists.txt). With --skip-host-generators, omits executable link edges for any\n"
       << "      other executable that already exists on disk (e.g. snapshot/code-cache generators) via\n"
       << "      a cached shadow Ninja graph under `<out-dir>/.llvmvm_nolink_cache/` (disable caching\n"
@@ -2455,14 +2457,19 @@ struct ShadowNinjaResult {
 
 // Rewrites `build.ninja` (and only affected level-1 toolchain files plus basename-matched
 // leaf subninjas) into `abs_out / tmp_rel_name`, commenting out executable link edges whose
-// outputs already exist on disk and are not the requested target.
-Result<ShadowNinjaResult> shadowNinjaWithoutHostGenerators(const fs::path& abs_out,
-                                                           const std::string& tmp_rel_name,
-                                                           const std::string& target_output) {
+// outputs already exist on disk and are not any requested target.
+Result<ShadowNinjaResult> shadowNinjaWithoutHostGenerators(
+    const fs::path& abs_out,
+    const std::string& tmp_rel_name,
+    const std::vector<std::string>& target_outputs) {
   const auto t0 = std::chrono::steady_clock::now();
   ShadowNinjaResult result;
   const fs::path tmp_dir = abs_out / tmp_rel_name;
-  const std::string canonical_target = normalizeNinjaRelPath(target_output);
+  std::unordered_set<std::string> canonical_targets;
+  for (const auto& to : target_outputs) {
+    std::string norm = normalizeNinjaRelPath(to);
+    if (!norm.empty()) canonical_targets.insert(std::move(norm));
+  }
   const auto exec_basenames = collectExistingExecBasenames(abs_out);
   result.exec_basenames.assign(exec_basenames.begin(), exec_basenames.end());
   std::sort(result.exec_basenames.begin(), result.exec_basenames.end());
@@ -2642,7 +2649,7 @@ Result<ShadowNinjaResult> shadowNinjaWithoutHostGenerators(const fs::path& abs_o
             bool is_requested_target = false;
             bool all_exist = true;
             for (const auto& lo : link_outs) {
-              if (!canonical_target.empty() && lo == canonical_target) {
+              if (canonical_targets.contains(lo)) {
                 is_requested_target = true;
                 break;
               }
@@ -2727,12 +2734,13 @@ struct NoLinkCacheMeta {
   uint64_t solibs_count = 0;
   uint64_t order_only_count = 0;
   bool rewrote_root = false;
+  std::vector<std::string> target_outputs;
   std::vector<std::string> skipped_names;
 };
 
 bool tryLoadNoLinkCache(const fs::path& abs_out,
                         const fs::path& cache_entry_dir,
-                        const std::string& target,
+                        const std::vector<std::string>& sorted_targets,
                         bool include_order_only,
                         bool skip_host_generators,
                         NoLinkCacheMeta& out_meta) {
@@ -2755,8 +2763,16 @@ bool tryLoadNoLinkCache(const fs::path& abs_out,
     return (v && v->isString()) ? v->asString() : "";
   };
 
-  if (getInt("version") != 1) return false;
-  if (getStr("target") != target) return false;
+  if (getInt("version") != 2) return false;
+  const auto* t_v = obj.get("targets");
+  if (!t_v || !t_v->isArray()) return false;
+  std::vector<std::string> cached_targets;
+  cached_targets.reserve(t_v->asArray().size());
+  for (const auto& tv : t_v->asArray()) {
+    if (!tv.isString()) return false;
+    cached_targets.push_back(tv.asString());
+  }
+  if (cached_targets != sorted_targets) return false;
   if (getBool("include_order_only") != include_order_only) return false;
   if (getBool("skip_host_generators") != skip_host_generators) return false;
 
@@ -2791,6 +2807,15 @@ bool tryLoadNoLinkCache(const fs::path& abs_out,
     }
   }
 
+  std::vector<std::string> cached_outputs;
+  if (const auto* to_v = obj.get("target_outputs"); to_v && to_v->isArray()) {
+    for (const auto& tv : to_v->asArray()) {
+      if (!tv.isString()) return false;
+      cached_outputs.push_back(tv.asString());
+    }
+  }
+  if (cached_outputs.size() != sorted_targets.size()) return false;
+
   if (skip_host_generators) {
     for (const auto& srel : skipped) {
       struct stat st {};
@@ -2820,20 +2845,24 @@ bool tryLoadNoLinkCache(const fs::path& abs_out,
   out_meta.order_only_count =
       obj.get("order_only_inputs") ? obj.get("order_only_inputs")->asUint() : 0;
   out_meta.rewrote_root = rewrote_root;
+  out_meta.target_outputs = std::move(cached_outputs);
   out_meta.skipped_names = std::move(skipped);
   return true;
 }
 
 bool writeNoLinkCacheMeta(const fs::path& cache_entry_dir,
-                          const std::string& target,
+                          const std::vector<std::string>& sorted_targets,
                           bool include_order_only,
                           bool skip_host_generators,
                           const NoLinkCacheMeta& meta,
                           const std::vector<std::string>& exec_basenames,
                           const std::vector<ShadowFileStamp>& stamps) {
   json::Value o = json::Value::object();
-  o["version"] = 1;
-  o["target"] = target;
+  o["version"] = 2;
+  json::Value::Array tg;
+  tg.reserve(sorted_targets.size());
+  for (const auto& t : sorted_targets) tg.emplace_back(t);
+  o["targets"] = std::move(tg);
   o["include_order_only"] = include_order_only;
   o["skip_host_generators"] = skip_host_generators;
   o["link_output"] = meta.link_output;
@@ -2844,6 +2873,11 @@ bool writeNoLinkCacheMeta(const fs::path& cache_entry_dir,
   o["solibs"] = meta.solibs_count;
   o["order_only_inputs"] = meta.order_only_count;
   o["rewrote_root"] = meta.rewrote_root;
+
+  json::Value::Array to_arr;
+  to_arr.reserve(meta.target_outputs.size());
+  for (const auto& s : meta.target_outputs) to_arr.emplace_back(s);
+  o["target_outputs"] = std::move(to_arr);
 
   json::Value::Array sk;
   sk.reserve(meta.skipped_names.size());
@@ -2942,8 +2976,8 @@ uint64_t pruneRebuiltOverlayFiles(const std::vector<OverlayBaseSnapshot>& snaps)
 
 int cmdBuildObjs(const std::vector<std::string>& args) {
   std::string out_dir_opt = "out/LlvmVm";
-  std::string target;
-  std::string manifest_path;
+  std::vector<std::string> targets;
+  std::vector<std::string> manifest_paths;
   std::string build_cmd;
   std::string overlay_dir_opt;
   bool reindex = false;
@@ -2962,10 +2996,10 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     const std::string& a = args[i];
     if (a == "--out-dir" && i + 1 < args.size()) out_dir_opt = args[++i];
     else if (a.starts_with("--out-dir=")) out_dir_opt = a.substr(10);
-    else if (a == "--target" && i + 1 < args.size()) target = args[++i];
-    else if (a.starts_with("--target=")) target = a.substr(9);
-    else if (a == "--manifest" && i + 1 < args.size()) manifest_path = args[++i];
-    else if (a.starts_with("--manifest=")) manifest_path = a.substr(11);
+    else if (a == "--target" && i + 1 < args.size()) targets.push_back(args[++i]);
+    else if (a.starts_with("--target=")) targets.push_back(a.substr(9));
+    else if (a == "--manifest" && i + 1 < args.size()) manifest_paths.push_back(args[++i]);
+    else if (a.starts_with("--manifest=")) manifest_paths.push_back(a.substr(11));
     else if (a == "--build-cmd" && i + 1 < args.size()) build_cmd = args[++i];
     else if (a.starts_with("--build-cmd=")) build_cmd = a.substr(12);
     else if (a == "--overlay-dir" && i + 1 < args.size()) overlay_dir_opt = args[++i];
@@ -2987,8 +3021,8 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     } else if (a == "-h" || a == "--help") {
       printUsage();
       return 0;
-    } else if (!a.starts_with("-") && target.empty()) {
-      target = a;
+    } else if (!a.starts_with("-") && targets.empty()) {
+      targets.push_back(a);
     }
   }
 
@@ -3004,8 +3038,38 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     return 1;
   };
 
-  if (target.empty()) {
+  if (targets.empty()) {
     return emitError("build-objs requires --target <name>.");
+  }
+  if (!manifest_paths.empty() && manifest_paths.size() != targets.size()) {
+    return emitError("--manifest was passed " + std::to_string(manifest_paths.size()) +
+                     " time(s) for " + std::to_string(targets.size()) +
+                     " target(s); specify --manifest once per target or omit it.");
+  }
+
+  // Deduplicate repeated identical targets while preserving order (and paired manifests).
+  {
+    std::unordered_set<std::string> seen_t;
+    std::vector<std::string> dedup_t;
+    std::vector<std::string> dedup_m;
+    for (size_t i = 0; i < targets.size(); ++i) {
+      if (seen_t.insert(targets[i]).second) {
+        dedup_t.push_back(targets[i]);
+        if (!manifest_paths.empty()) dedup_m.push_back(manifest_paths[i]);
+      }
+    }
+    targets = std::move(dedup_t);
+    manifest_paths = std::move(dedup_m);
+  }
+  const std::string& primary_target = targets.front();
+  const bool multi_target = (targets.size() > 1);
+  // Build sorted canonical target list for cache key lookup (order-independent caching).
+  std::vector<std::string> sorted_targets = targets;
+  std::sort(sorted_targets.begin(), sorted_targets.end());
+  // Map original target index -> sorted_targets index so outputs line up deterministically.
+  std::unordered_map<std::string, size_t> target_to_sorted_idx;
+  for (size_t i = 0; i < sorted_targets.size(); ++i) {
+    target_to_sorted_idx[sorted_targets[i]] = i;
   }
 
   std::error_code ec;
@@ -3042,7 +3106,12 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
             json::Value o = json::Value::object();
             o["ok"] = true;
             o["out_dir"] = abs_out.string();
-            o["target"] = target;
+            o["target"] = primary_target;
+            if (multi_target) {
+              json::Value::Array ta;
+              for (const auto& t : targets) ta.emplace_back(t);
+              o["targets"] = std::move(ta);
+            }
             o["dry_run"] = true;
             o["regenerated_ninja"] = false;
             o["would_regenerate"] = true;
@@ -3089,7 +3158,8 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     }
   }
 
-  const std::string safe_name = sanitizeNinjaIdent(stripDotSlash(target));
+  const std::string safe_name =
+      multi_target ? "multi" : sanitizeNinjaIdent(stripDotSlash(primary_target));
   const std::string pid_str = std::to_string(getpid());
   const std::string phony_root = "__llvmvm_nolink_" + safe_name;
 
@@ -3120,35 +3190,71 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   bool shadow_cache_hit = false;
   double shadow_ms = 0.0;
 
-  auto writeWrapperFile = [&](const fs::path& dst,
-                              const std::string& root_subninja,
-                              const NinjaLinkEdge& edge,
-                              std::vector<std::string>& oo_inputs_out) -> bool {
-    std::vector<std::string> primary_inputs;
-    primary_inputs.reserve(edge.explicit_inputs.size() + edge.implicit_inputs.size() +
-                           edge.solibs.size());
-    std::unordered_set<std::string> seen;
-    auto pushUnique = [&](const std::vector<std::string>& src, std::vector<std::string>& dst_vec) {
-      for (const auto& tok : src) {
-        if (!tok.empty() && seen.insert(tok).second) dst_vec.push_back(tok);
-      }
-    };
-    pushUnique(edge.explicit_inputs, primary_inputs);
-    pushUnique(edge.implicit_inputs, primary_inputs);
-    pushUnique(edge.solibs, primary_inputs);
-
-    oo_inputs_out.clear();
-    if (include_order_only) {
-      oo_inputs_out.reserve(edge.order_only_inputs.size());
-      pushUnique(edge.order_only_inputs, oo_inputs_out);
+  auto discoverAllEdges = [&](std::vector<NinjaLinkEdge>& edges_out,
+                              std::vector<std::string>& sorted_outputs_out) -> Error {
+    edges_out.clear();
+    edges_out.reserve(sorted_targets.size());
+    sorted_outputs_out.clear();
+    sorted_outputs_out.reserve(sorted_targets.size());
+    for (const auto& t : sorted_targets) {
+      auto er = findNinjaLinkEdge(abs_out, t);
+      if (!er.ok()) return er.error();
+      sorted_outputs_out.push_back(er.value().output);
+      edges_out.push_back(std::move(er.value()));
     }
+    return Error::success();
+  };
+
+  auto writeMergedWrapperFile = [&](const fs::path& dst,
+                                    const std::string& root_subninja,
+                                    const std::vector<NinjaLinkEdge>& edges,
+                                    uint64_t& explicit_cnt_out,
+                                    uint64_t& implicit_cnt_out,
+                                    uint64_t& solibs_cnt_out,
+                                    uint64_t& oo_cnt_out) -> bool {
+    std::vector<std::string> primary_inputs;
+    std::vector<std::string> oo_inputs;
+    std::unordered_set<std::string> seen_primary;
+    std::unordered_set<std::string> seen_oo;
+    std::unordered_set<std::string> seen_exp, seen_imp, seen_sol;
+    for (const auto& edge : edges) {
+      for (const auto& tok : edge.explicit_inputs) {
+        if (tok.empty()) continue;
+        seen_exp.insert(tok);
+        if (seen_primary.insert(tok).second) primary_inputs.push_back(tok);
+      }
+      for (const auto& tok : edge.implicit_inputs) {
+        if (tok.empty()) continue;
+        seen_imp.insert(tok);
+        if (seen_primary.insert(tok).second) primary_inputs.push_back(tok);
+      }
+      for (const auto& tok : edge.solibs) {
+        if (tok.empty()) continue;
+        seen_sol.insert(tok);
+        if (seen_primary.insert(tok).second) primary_inputs.push_back(tok);
+      }
+    }
+    if (include_order_only) {
+      for (const auto& edge : edges) {
+        for (const auto& tok : edge.order_only_inputs) {
+          if (tok.empty()) continue;
+          if (!seen_primary.contains(tok) && seen_oo.insert(tok).second) {
+            oo_inputs.push_back(tok);
+          }
+        }
+      }
+    }
+    explicit_cnt_out = static_cast<uint64_t>(seen_exp.size());
+    implicit_cnt_out = static_cast<uint64_t>(seen_imp.size());
+    solibs_cnt_out = static_cast<uint64_t>(seen_sol.size());
+    oo_cnt_out = static_cast<uint64_t>(oo_inputs.size());
 
     // Use `subninja` (not `include`) so both standard ninja and alternate Ninja-compatible
     // build drivers load the graph cleanly without mutating scope, and chunk phony edges into
     // <=256 inputs each to avoid single-line or ARG_MAX limits.
     constexpr size_t kChunkSize = 256;
     std::string ninja_src;
-    ninja_src.reserve(1024 + (primary_inputs.size() + oo_inputs_out.size()) * 64);
+    ninja_src.reserve(1024 + (primary_inputs.size() + oo_inputs.size()) * 64);
     ninja_src.append("ninja_required_version = 1.7.2\nsubninja ")
         .append(root_subninja)
         .push_back('\n');
@@ -3167,14 +3273,14 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     }
 
     std::vector<std::string> oo_chunks;
-    for (size_t idx = 0; idx < oo_inputs_out.size(); idx += kChunkSize) {
+    for (size_t idx = 0; idx < oo_inputs.size(); idx += kChunkSize) {
       std::string cname = phony_root + "_oo_" + std::to_string(idx / kChunkSize);
       oo_chunks.push_back(cname);
       ninja_src.append("build ").append(cname).append(": phony");
-      size_t end = std::min(oo_inputs_out.size(), idx + kChunkSize);
+      size_t end = std::min(oo_inputs.size(), idx + kChunkSize);
       for (size_t k = idx; k < end; ++k) {
         ninja_src.push_back(' ');
-        ninja_src.append(oo_inputs_out[k]);
+        ninja_src.append(oo_inputs[k]);
       }
       ninja_src.push_back('\n');
     }
@@ -3191,9 +3297,13 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   };
 
   if (persistent_cache) {
-    const std::string key_seed = std::string("llvmvm-nolink-cache-v1\0", 23) + target + "\0" +
-                                 (include_order_only ? "1" : "0") +
-                                 (skip_host_generators ? "1" : "0");
+    std::string key_seed("llvmvm-nolink-cache-v2\0", 23);
+    for (const auto& t : sorted_targets) {
+      key_seed.append(t);
+      key_seed.push_back('\0');
+    }
+    key_seed.push_back(include_order_only ? '1' : '0');
+    key_seed.push_back(skip_host_generators ? '1' : '0');
     const std::string entry_name = safe_name + "_" + sha256Hex(key_seed).substr(0, 16);
     const std::string cache_rel_dir = ".llvmvm_nolink_cache/" + entry_name;
     const fs::path cache_root = abs_out / ".llvmvm_nolink_cache";
@@ -3213,18 +3323,19 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     }
 
     const auto t_cache = std::chrono::steady_clock::now();
-    if (tryLoadNoLinkCache(abs_out, cache_entry_dir, target, include_order_only,
+    if (tryLoadNoLinkCache(abs_out, cache_entry_dir, sorted_targets, include_order_only,
                            skip_host_generators, meta)) {
       shadow_cache_hit = true;
+      meta.link_output = meta.target_outputs[target_to_sorted_idx[primary_target]];
       shadow_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cache)
               .count();
     } else {
-      auto edge_res = findNinjaLinkEdge(abs_out, target);
-      if (!edge_res.ok()) {
-        return emitError(edge_res.error().message);
+      std::vector<NinjaLinkEdge> edges;
+      std::vector<std::string> sorted_outputs;
+      if (Error derr = discoverAllEdges(edges, sorted_outputs); !derr.ok()) {
+        return emitError(derr.message);
       }
-      const NinjaLinkEdge& edge = edge_res.value();
 
       std::string root_subninja = "build.ninja";
       std::vector<std::string> exec_basenames;
@@ -3234,7 +3345,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
 
       if (skip_host_generators) {
         const std::string shadow_rel_name = cache_rel_dir + "/shadow";
-        auto sh_res = shadowNinjaWithoutHostGenerators(abs_out, shadow_rel_name, edge.output);
+        auto sh_res = shadowNinjaWithoutHostGenerators(abs_out, shadow_rel_name, sorted_outputs);
         if (!sh_res.ok()) {
           return emitError(sh_res.error().message);
         }
@@ -3253,20 +3364,21 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
         }
       }
 
-      std::vector<std::string> oo_inputs;
-      if (!writeWrapperFile(wrapper_path, root_subninja, edge, oo_inputs)) {
+      if (!writeMergedWrapperFile(wrapper_path, root_subninja, edges, meta.explicit_count,
+                                  meta.implicit_count, meta.solibs_count,
+                                  meta.order_only_count)) {
         return emitError("failed to write cached ninja wrapper '" + wrapper_path.string() + "'");
       }
 
-      meta.link_output = edge.output;
-      meta.link_rule = edge.rule;
-      meta.source_ninja = edge.source_ninja;
-      meta.explicit_count = static_cast<uint64_t>(edge.explicit_inputs.size());
-      meta.implicit_count = static_cast<uint64_t>(edge.implicit_inputs.size());
-      meta.solibs_count = static_cast<uint64_t>(edge.solibs.size());
-      meta.order_only_count = static_cast<uint64_t>(oo_inputs.size());
+      const size_t primary_sidx = target_to_sorted_idx[primary_target];
+      meta.link_output = edges[primary_sidx].output;
+      meta.link_rule = edges[primary_sidx].rule;
+      meta.source_ninja = edges[primary_sidx].source_ninja;
+      meta.target_outputs = sorted_outputs;
 
-      if (!edge.source_ninja.empty()) touched_files.push_back(edge.source_ninja);
+      for (const auto& edge : edges) {
+        if (!edge.source_ninja.empty()) touched_files.push_back(edge.source_ninja);
+      }
       std::sort(touched_files.begin(), touched_files.end());
       touched_files.erase(std::unique(touched_files.begin(), touched_files.end()),
                           touched_files.end());
@@ -3276,15 +3388,15 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
         ShadowFileStamp st;
         if (statRelFileStamp(abs_out, rf, st)) stamps.push_back(std::move(st));
       }
-      (void)writeNoLinkCacheMeta(cache_entry_dir, target, include_order_only, skip_host_generators,
-                                 meta, exec_basenames, stamps);
+      (void)writeNoLinkCacheMeta(cache_entry_dir, sorted_targets, include_order_only,
+                                 skip_host_generators, meta, exec_basenames, stamps);
     }
   } else {
-    auto edge_res = findNinjaLinkEdge(abs_out, target);
-    if (!edge_res.ok()) {
-      return emitError(edge_res.error().message);
+    std::vector<NinjaLinkEdge> edges;
+    std::vector<std::string> sorted_outputs;
+    if (Error derr = discoverAllEdges(edges, sorted_outputs); !derr.ok()) {
+      return emitError(derr.message);
     }
-    const NinjaLinkEdge& edge = edge_res.value();
 
     wrapper_name = "llvmvm_nolink_" + safe_name + "_" + pid_str + ".ninja";
     wrapper_path = abs_out / wrapper_name;
@@ -3294,7 +3406,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
 
     std::string root_subninja = "build.ninja";
     if (skip_host_generators) {
-      auto sh_res = shadowNinjaWithoutHostGenerators(abs_out, shadow_dir_name, edge.output);
+      auto sh_res = shadowNinjaWithoutHostGenerators(abs_out, shadow_dir_name, sorted_outputs);
       if (!sh_res.ok()) {
         return emitError(sh_res.error().message);
       }
@@ -3306,18 +3418,17 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       }
     }
 
-    std::vector<std::string> oo_inputs;
-    if (!writeWrapperFile(wrapper_path, root_subninja, edge, oo_inputs)) {
+    if (!writeMergedWrapperFile(wrapper_path, root_subninja, edges, meta.explicit_count,
+                                meta.implicit_count, meta.solibs_count,
+                                meta.order_only_count)) {
       return emitError("failed to write temporary ninja wrapper '" + wrapper_path.string() + "'");
     }
 
-    meta.link_output = edge.output;
-    meta.link_rule = edge.rule;
-    meta.source_ninja = edge.source_ninja;
-    meta.explicit_count = static_cast<uint64_t>(edge.explicit_inputs.size());
-    meta.implicit_count = static_cast<uint64_t>(edge.implicit_inputs.size());
-    meta.solibs_count = static_cast<uint64_t>(edge.solibs.size());
-    meta.order_only_count = static_cast<uint64_t>(oo_inputs.size());
+    const size_t primary_sidx = target_to_sorted_idx[primary_target];
+    meta.link_output = edges[primary_sidx].output;
+    meta.link_rule = edges[primary_sidx].rule;
+    meta.source_ninja = edges[primary_sidx].source_ninja;
+    meta.target_outputs = sorted_outputs;
   }
 
   if (build_cmd.empty()) {
@@ -3361,11 +3472,23 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   }
 
   if (!json_output) {
-    std::cout << "Building link inputs for '" << meta.link_output << "' ("
-              << meta.explicit_count << " explicit, "
-              << meta.implicit_count << " implicit, "
-              << meta.solibs_count << " solibs, "
-              << meta.order_only_count << " order-only; skipping '" << meta.link_rule << "'";
+    if (multi_target) {
+      std::cout << "Building merged link inputs for " << targets.size() << " targets (";
+      for (size_t i = 0; i < targets.size(); ++i) {
+        if (i > 0) std::cout << ", ";
+        std::cout << targets[i];
+      }
+      std::cout << "; " << meta.explicit_count << " explicit, "
+                << meta.implicit_count << " implicit, "
+                << meta.solibs_count << " solibs, "
+                << meta.order_only_count << " order-only";
+    } else {
+      std::cout << "Building link inputs for '" << meta.link_output << "' ("
+                << meta.explicit_count << " explicit, "
+                << meta.implicit_count << " implicit, "
+                << meta.solibs_count << " solibs, "
+                << meta.order_only_count << " order-only; skipping '" << meta.link_rule << "'";
+    }
     if (skip_host_generators) {
       std::cout << ", " << meta.skipped_names.size() << " host generator(s)";
     }
@@ -3391,35 +3514,100 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   bool did_reindex = false;
   double reindex_ms = 0.0;
   std::string final_manifest;
+  struct TargetReindexResult {
+    std::string target;
+    std::string manifest_path;
+    bool ok = false;
+    double reindex_ms = 0.0;
+    std::string error;
+  };
+  std::vector<TargetReindexResult> reindex_results;
   if (reindex && !dry_run) {
     auto indexer = findLlvmvmIndexBinary();
     if (!indexer) {
       return emitError("could not locate 'llvmvm-index' next to llvmvm-ctl or on PATH");
     }
-    if (manifest_path.empty()) {
-      std::string base = fs::path(stripDotSlash(meta.link_output)).filename().string();
-      final_manifest = (abs_out / (base + "-vm.llvmvm.manifest")).string();
+    reindex_results.resize(targets.size());
+    for (size_t i = 0; i < targets.size(); ++i) {
+      reindex_results[i].target = targets[i];
+      if (!manifest_paths.empty()) {
+        reindex_results[i].manifest_path = manifest_paths[i];
+      } else {
+        const size_t sidx = target_to_sorted_idx[targets[i]];
+        std::string base = fs::path(stripDotSlash(meta.target_outputs[sidx])).filename().string();
+        reindex_results[i].manifest_path = (abs_out / (base + "-vm.llvmvm.manifest")).string();
+      }
+    }
+    final_manifest = reindex_results.front().manifest_path;
+
+    const auto t_idx_all = std::chrono::steady_clock::now();
+    if (!multi_target) {
+      auto& rr = reindex_results[0];
+      std::string idx_cmd = shellQuote(*indexer);
+      if (!full_reindex) idx_cmd += " --incremental";
+      idx_cmd += " --ninja-dir " + shellQuote(out_dir_str) +
+                 " --target " + shellQuote(rr.target) + " -o " + shellQuote(rr.manifest_path);
+      if (!json_output) {
+        std::cout << "Re-indexing manifest -> " << rr.manifest_path << "...\n";
+      }
+      const auto t_idx = std::chrono::steady_clock::now();
+      std::string idx_out;
+      int irc = json_output ? runShellCommandInDir("", idx_cmd, idx_out)
+                            : runShellCommandStreaming("", idx_cmd);
+      rr.reindex_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_idx)
+              .count();
+      rr.ok = (irc == 0);
+      if (!rr.ok) {
+        std::string msg = "llvmvm-index failed (exit " + std::to_string(irc) + ")";
+        if (!idx_out.empty()) msg += ":\n" + idx_out;
+        return emitError(msg);
+      }
     } else {
-      final_manifest = manifest_path;
+      const size_t max_par = (jobs == 1) ? 1 : std::min<size_t>(targets.size(), 4);
+      if (!json_output) {
+        std::cout << "Re-indexing " << targets.size() << " manifests (concurrency=" << max_par
+                  << ")...\n";
+      }
+      std::atomic<size_t> next_i{0};
+      auto idx_worker = [&]() {
+        while (true) {
+          size_t idx = next_i.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= reindex_results.size()) break;
+          auto& rr = reindex_results[idx];
+          std::string idx_cmd = shellQuote(*indexer);
+          if (!full_reindex) idx_cmd += " --incremental";
+          idx_cmd += " --ninja-dir " + shellQuote(out_dir_str) +
+                     " --target " + shellQuote(rr.target) + " -o " + shellQuote(rr.manifest_path);
+          const auto t_idx = std::chrono::steady_clock::now();
+          std::string idx_out;
+          int irc = runShellCommandInDir("", idx_cmd, idx_out);
+          rr.reindex_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_idx)
+                  .count();
+          rr.ok = (irc == 0);
+          if (!rr.ok) {
+            rr.error = "llvmvm-index failed for '" + rr.target + "' (exit " +
+                       std::to_string(irc) + ")";
+            if (!idx_out.empty()) rr.error += ":\n" + idx_out;
+          }
+        }
+      };
+      if (max_par > 1) {
+        std::vector<std::thread> threads;
+        threads.reserve(max_par);
+        for (size_t t = 0; t < max_par; ++t) threads.emplace_back(idx_worker);
+        for (auto& th : threads) th.join();
+      } else {
+        idx_worker();
+      }
+      for (const auto& rr : reindex_results) {
+        if (!rr.ok) return emitError(rr.error);
+      }
     }
-    std::string idx_cmd = shellQuote(*indexer);
-    if (!full_reindex) idx_cmd += " --incremental";
-    idx_cmd += " --ninja-dir " + shellQuote(out_dir_str) +
-               " --target " + shellQuote(target) + " -o " + shellQuote(final_manifest);
-    if (!json_output) {
-      std::cout << "Re-indexing manifest -> " << final_manifest << "...\n";
-    }
-    const auto t_idx = std::chrono::steady_clock::now();
-    std::string idx_out;
-    int irc = json_output ? runShellCommandInDir("", idx_cmd, idx_out)
-                          : runShellCommandStreaming("", idx_cmd);
     reindex_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_idx).count();
-    if (irc != 0) {
-      std::string msg = "llvmvm-index failed (exit " + std::to_string(irc) + ")";
-      if (!idx_out.empty()) msg += ":\n" + idx_out;
-      return emitError(msg);
-    }
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_idx_all)
+            .count();
     did_reindex = true;
   }
 
@@ -3427,7 +3615,16 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     json::Value o = json::Value::object();
     o["ok"] = true;
     o["out_dir"] = out_dir_str;
-    o["target"] = target;
+    o["target"] = primary_target;
+    if (multi_target) {
+      json::Value::Array ta, oa;
+      for (const auto& t : targets) {
+        ta.emplace_back(t);
+        oa.emplace_back(meta.target_outputs[target_to_sorted_idx[t]]);
+      }
+      o["targets"] = std::move(ta);
+      o["target_outputs"] = std::move(oa);
+    }
     o["link_output"] = meta.link_output;
     o["link_rule"] = meta.link_rule;
     o["source_ninja"] = meta.source_ninja;
@@ -3453,6 +3650,19 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     o["incremental_reindex"] = (did_reindex && !full_reindex);
     o["reindex_ms"] = std::round(reindex_ms * 100.0) / 100.0;
     o["manifest_path"] = final_manifest;
+    if (did_reindex && multi_target) {
+      json::Value::Array rarr;
+      rarr.reserve(reindex_results.size());
+      for (const auto& rr : reindex_results) {
+        json::Value ro = json::Value::object();
+        ro["target"] = rr.target;
+        ro["manifest_path"] = rr.manifest_path;
+        ro["ok"] = rr.ok;
+        ro["reindex_ms"] = std::round(rr.reindex_ms * 100.0) / 100.0;
+        rarr.emplace_back(std::move(ro));
+      }
+      o["reindexes"] = std::move(rarr);
+    }
     std::cout << json::dump(o, 2) << "\n";
   } else {
     std::cout << "build-objs OK in " << std::fixed << std::setprecision(1) << build_ms << " ms";

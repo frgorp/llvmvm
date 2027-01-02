@@ -474,9 +474,10 @@ build app_alias: phony phony/app/my_app
         test_auto_regen(bins, ninja_bin, base_env)
         test_skip_host_generators(bins, ninja_bin, base_env)
         test_shadow_cache_and_solink_and_overlay_prune(bins, ninja_bin, base_env)
+        test_multi_target_build_objs(bins, ninja_bin, base_env)
         test_symbolize_cli_errors(bins, base_env)
 
-        print("PASS: m1_build_objs (8 builder + 3 auto-regen + 4 skip-host-gen + shadow-cache/solink/overlay + CLI checks)")
+        print("PASS: m1_build_objs (8 builder + 3 auto-regen + 4 skip-host-gen + shadow-cache/solink/overlay + multi-target + CLI checks)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1255,6 +1256,154 @@ subprocess.check_call(cmd + ["-o", out_bin])
         assert ov_b.is_file(), "untouched b.o should have kept overlay b.o"
         assert_no_link_or_stray_wrappers(out, "solink-overlay-prune")
         print("11. Shadow cache + solink .so + overlay pruning OK")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_multi_target_build_objs(
+    bins: tc.BuildBins, ninja_bin: str, base_env: dict[str, str]
+) -> None:
+    """Tests FR-015 multi-target `build-objs --target A --target B` dedup, shadow cache, skip-host-gen, and parallel reindex."""
+    gcc_flag = f"--gcc-install-dir={tc.GCC_INSTALL_DIR}" if tc.GCC_INSTALL_DIR else ""
+    py = sys.executable
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m1_multi_target_"))
+    try:
+        src = tmp / "src"
+        out = tmp / "out"
+        src.mkdir()
+        (out / "obj/tools/gen_t").mkdir(parents=True)
+        (out / "obj/apps").mkdir(parents=True)
+        (out / "gen").mkdir(parents=True)
+
+        tc.write_text(src / "shared.h", "#pragma once\ninline constexpr int kM = 11;\n")
+        tc.write_text(
+            src / "gen_t.cc",
+            '#include <fstream>\nint main(int argc, char** argv) { std::ofstream(argv[1]) << "#pragma once\\ninline constexpr int kG = 2;\\n"; return 0; }\n',
+        )
+        tc.write_text(src / "common.cc", '#include "shared.h"\n#include "g.h"\nextern "C" int common_fn() { return kM + kG; }\n')
+        tc.write_text(src / "app_a.cc", 'extern "C" int common_fn();\nint main() { return common_fn() + 1; }\n')
+        tc.write_text(src / "app_b.cc", 'extern "C" int common_fn();\nint main() { return common_fn() + 2; }\n')
+
+        gen_cnt = out / "gen_cnt.txt"
+        lw = tmp / "lw.py"
+        tc.write_text(
+            lw,
+            """import pathlib, subprocess, sys
+out_bin, cp, *cmd = sys.argv[1:]
+p = pathlib.Path(cp)
+p.write_text(f"{(int(p.read_text().strip()) if p.exists() else 0) + 1}\\n")
+subprocess.check_call(cmd + ["-o", out_bin])
+""",
+        )
+        tc.write_text(
+            out / "obj/tools/gen_t/gen_t.ninja",
+            "build obj/tools/gen_t/gen_t.o: cxx_host ../src/gen_t.cc\n"
+            f"build ./gen_t: host_link obj/tools/gen_t/gen_t.o\n"
+            f"  cnt = {shlex.quote(str(gen_cnt))}\n",
+        )
+        tc.write_text(
+            out / "obj/apps/apps.ninja",
+            "build gen/g.h: run_gen ./gen_t\n"
+            "build obj/apps/common.o: cxx_bc ../src/common.cc | gen/g.h\n"
+            "build obj/apps/app_a.o: cxx_bc ../src/app_a.cc\n"
+            "build obj/apps/app_b.o: cxx_bc ../src/app_b.cc\n"
+            "build ./app_a: link obj/apps/app_a.o obj/apps/common.o\n"
+            "  libs = -lstdc++\n"
+            "build ./app_b: link obj/apps/app_b.o obj/apps/common.o\n"
+            "  libs = -lstdc++\n",
+        )
+        tc.write_text(
+            out / "toolchain.ninja",
+            "subninja obj/tools/gen_t/gen_t.ninja\n"
+            "subninja obj/apps/apps.ninja\n",
+        )
+        tc.write_text(
+            out / "build.ninja",
+            f"rule cxx_host\n"
+            f"  command = {tc.CLANGXX} {gcc_flag} -std=c++23 -O0 -c $in -o $out\n"
+            f"rule cxx_bc\n"
+            f"  command = {tc.CLANGXX} {gcc_flag} -std=c++23 -fPIC -O2 -flto=thin -I../src -Igen -c $in -o $out\n"
+            f"rule host_link\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(lw))} $out $cnt {tc.CLANGXX} {gcc_flag} $in\n"
+            f"rule run_gen\n"
+            f"  command = ./$in $out\n"
+            f"rule link\n"
+            f"  command = touch LINK_WAS_RUN && exit 99\n"
+            f"subninja toolchain.ninja\n",
+        )
+
+        # Pre-build gen_t AND dummy existing app_a / app_b binaries to confirm neither requested target is skipped!
+        tc.run_cmd([ninja_bin, "-C", str(out), "gen_t"])
+        (out / "app_a").write_text("existing")
+        (out / "app_a").chmod(0o755)
+        (out / "app_b").write_text("existing")
+        (out / "app_b").chmod(0o755)
+        assert int(gen_cnt.read_text().strip()) == 1
+
+        man_a = tmp / "a.llvmvm.manifest"
+        man_b = tmp / "b.llvmvm.manifest"
+
+        # Mismatched single --manifest for two targets must fail clearly.
+        r_bad = run_ctl(
+            bins,
+            ["--out-dir", str(out), "--target", "app_a", "--target", "app_b", "--manifest", str(man_a), "--json"],
+            env=base_env,
+            expect_ok=False,
+        )
+        assert "once per target" in json.loads(r_bad.stdout)["error"], r_bad.stdout
+
+        # 1. Cold merged build + skip-host-generators + parallel multi-manifest reindex.
+        j1 = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "app_a",
+                    "--target", "app_b",
+                    "--target", "app_a",  # duplicate ignored cleanly
+                    "--skip-host-generators",
+                    "--reindex",
+                    "--manifest", str(man_a),
+                    "--manifest", str(man_b),
+                    "--manifest", str(man_a),
+                    "--no-regen",
+                    "--json",
+                ],
+                env=base_env,
+            ).stdout
+        )
+        assert j1["ok"] is True and j1["targets"] == ["app_a", "app_b"], j1
+        assert j1["explicit_inputs"] == 3, f"expected deduped 3 inputs (common, app_a, app_b), got {j1}"
+        assert j1["shadow_cache_hit"] is False, j1
+        assert j1["skipped_host_generator_names"] == ["gen_t"], j1
+        assert man_a.is_file() and man_b.is_file()
+        assert len(j1["reindexes"]) == 2 and all(r["ok"] for r in j1["reindexes"]), j1
+        assert int(gen_cnt.read_text().strip()) == 1
+        assert not (out / "LINK_WAS_RUN").exists()
+        assert_no_link_or_stray_wrappers(out, "multi-target-cold")
+
+        # 2. Reversed target order hits the EXACT same cache entry!
+        j2 = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "app_b",
+                    "--target", "app_a",
+                    "--skip-host-generators",
+                    "--reindex",
+                    "--no-regen",
+                    "--json",
+                ],
+                env=base_env,
+            ).stdout
+        )
+        assert j2["ok"] is True and j2["shadow_cache_hit"] is True, j2
+        assert j2["targets"] == ["app_b", "app_a"], j2
+        assert Path(j2["reindexes"][0]["manifest_path"]).name == "app_b-vm.llvmvm.manifest", j2
+        assert Path(j2["reindexes"][1]["manifest_path"]).name == "app_a-vm.llvmvm.manifest", j2
+        assert (out / "app_a-vm.llvmvm.manifest").is_file() and (out / "app_b-vm.llvmvm.manifest").is_file()
+        print("12. Multi-target build-objs (dedup, order-independent cache hit, skip-host-gen, parallel reindex) OK")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
