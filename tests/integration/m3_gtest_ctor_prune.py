@@ -196,12 +196,24 @@ int main() {
         run_case(bins, manifest, tmp, "catchall-dot", [], ["--gtest_filter=*.*"], ALL_CTORS)
         run_case(bins, manifest, tmp, "catchall-mixed", [], ["--gtest_filter=FooSuite.*:*"], ALL_CTORS)
 
-        # 5. --gtest_list_tests -> runs all ctors (never hides tests from discovery)
+        # 5. Discovery respects positive filters; only consult the launcher's hint
+        # when no explicit filter was supplied. Unfiltered discovery remains complete.
+        run_case(bins, manifest, tmp, "list-all", [], ["--gtest_list_tests"], ALL_CTORS)
+        hint = {"LLVMVM_GTEST_FILTER_HINT": "BarSuite.*"}
         run_case(
-            bins, manifest, tmp, "list-tests", [],
+            bins, manifest, tmp, "list-filtered", [],
             ["--gtest_filter=FooSuite.*", "--gtest_list_tests"],
-            ALL_CTORS,
+            BASE_CTORS | {"foo_ut"}, extra_env=hint,
         )
+        run_case(
+            bins, manifest, tmp, "list-hint", [], ["--gtest_list_tests"],
+            BASE_CTORS | {"bar_ut"}, extra_env=hint,
+        )
+        run_case(
+            bins, manifest, tmp, "list-wildcard", [],
+            ["--gtest_list_tests", "--gtest_filter=*"], ALL_CTORS, extra_env=hint,
+        )
+        run_case(bins, manifest, tmp, "ignore-hint", [], [], ALL_CTORS, extra_env=hint)
 
         # 6a. CLI opt-out --no-gtest-ctor-prune -> runs all ctors
         run_case(

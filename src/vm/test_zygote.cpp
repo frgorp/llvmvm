@@ -12,10 +12,12 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <poll.h>
 #include <string>
 #include <string_view>
+#include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -27,6 +29,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "llvmvm/jit/descendant_tracker.h"
 #include "llvmvm/vm/vm.h"
 #include "llvmvm/vm/zygote_fd_util.h"
 
@@ -63,6 +66,67 @@ int moveFdAboveStdio(int fd) {
   close(fd);
   return moved;
 }
+
+// A directory watch catches rename-based rebuilds as well as in-place writes.
+// Never use a timeout alone as proof of freshness: an unrelated worker may
+// still be active when the next edit arrives.
+class StaleWatch {
+ public:
+  StaleWatch() = default;
+  StaleWatch(const StaleWatch&) = delete;
+  StaleWatch& operator=(const StaleWatch&) = delete;
+  ~StaleWatch() { reset(); }
+
+  void reset() {
+    if (fd_ >= 0) close(fd_);
+    fd_ = -1;
+    clean_ = false;
+  }
+
+  // Arm before scanning so an edit during the scan remains observable. Any
+  // event (including overflow or a removed watch) requires a new full sweep.
+  bool canReuse(jit::JITEngine& jit, bool active) {
+    if (disabled_) return false;
+    if (fd_ >= 0) {
+      alignas(inotify_event) char events[4096];
+      if (read(fd_, events, sizeof(events)) < 0 && errno == EAGAIN) {
+        return active && clean_;
+      }
+      reset();
+    }
+    fd_ = moveFdAboveStdio(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+    if (fd_ < 0 || !watchDirectories(jit.preloadedFilePaths())) {
+      reset();
+      disabled_ = true;  // Unsupported or exhausted watch quota: exact scans only.
+    }
+    return false;
+  }
+
+  void setClean(bool clean) { clean_ = clean; }
+
+ private:
+  bool watchDirectories(const std::vector<std::string>& paths) {
+    constexpr uint32_t mask = IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVED_FROM |
+                              IN_MOVED_TO | IN_MOVE_SELF | IN_DELETE_SELF | IN_MODIFY |
+                              IN_CLOSE_WRITE | IN_ATTRIB;
+    std::unordered_set<std::string> watched;
+    for (const auto& path : paths) {
+      auto dir = std::filesystem::path(path).parent_path();
+      while (watched.insert(dir.string()).second) {
+        if (inotify_add_watch(fd_, dir.c_str(), mask) >= 0) break;
+        // A missing overlay subtree is covered by its nearest existing ancestor.
+        // Creation invalidates the watch set before the next scan.
+        if (errno != ENOENT || dir.empty() || dir == dir.root_path()) return false;
+        dir = dir.parent_path();
+      }
+    }
+    return true;
+  }
+
+  int fd_ = -1;
+  bool clean_ = false;
+  bool disabled_ = false;
+};
 
 int countProcessThreads() {
   DIR* dir = opendir("/proc/self/task");
@@ -326,7 +390,8 @@ bool isParentLauncherArgv(const std::vector<std::string>& argv) {
 void applyChildEnvironment(const std::vector<std::string>& envp,
                            const std::vector<std::string>& child_argv,
                            bool allow_subproc_roles,
-                           const std::string& self_socket_path) {
+                           const std::string& self_socket_path,
+                           const std::string& control_socket_path) {
   clearenv();
   bool subproc_disabled = false;
   int launcher_depth = 0;
@@ -359,8 +424,20 @@ void applyChildEnvironment(const std::vector<std::string>& envp,
   if (isParentLauncherArgv(child_argv) && launcher_depth < 1 && !incoming_test_sock.empty()) {
     setenv("LLVMVM_TEST_ZYGOTE_SOCK", incoming_test_sock.c_str(), 1);
     setenv("LLVMVM_ZYGOTE_LAUNCHER_DEPTH", std::to_string(launcher_depth + 1).c_str(), 1);
+    unsetenv("LLVMVM_GTEST_FILTER_HINT");
+    for (size_t i = 1; i < child_argv.size(); ++i) {
+      const std::string& arg = child_argv[i];
+      if (arg.starts_with("--gtest_filter=")) {
+        setenv("LLVMVM_GTEST_FILTER_HINT", arg.c_str() + 15, 1);
+      } else if (arg == "--gtest_filter" && i + 1 < child_argv.size()) {
+        setenv("LLVMVM_GTEST_FILTER_HINT", child_argv[++i].c_str(), 1);
+      }
+    }
   }
 
+  if (!control_socket_path.empty()) {
+    setenv("LLVMVM_CONTROL_SOCK", control_socket_path.c_str(), 0);
+  }
   if (allow_subproc_roles && !subproc_disabled && !self_socket_path.empty()) {
     setenv("LLVMVM_SUBPROC_ZYGOTE_SOCK", self_socket_path.c_str(), 0);
   }
@@ -371,6 +448,7 @@ struct ActiveWorker {
   int client_fd = -1;
   std::optional<Clock::time_point> kill_deadline;
   std::string delta_warmset_path;
+  std::unique_ptr<jit::DescendantModuleTracker> tracker;
 };
 
 }  // namespace
@@ -546,10 +624,16 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
     return 2;
   }
 
+  // The atfork child hook clears the server's socket path before the worker runs.
+  const std::string control_socket = vm.controlServer() ? vm.controlServer()->socketPath() : "";
   std::vector<ActiveWorker> workers;
   std::vector<std::string> pending_growth_files;
+  std::unordered_set<ModuleId> pending_descendants;
   std::unordered_set<ModuleId> baseline_loaded_mods;
-  if (opts.auto_grow_warmset) {
+  StaleWatch stale_watch;
+  const char* profile_env = std::getenv("LLVMVM_PROFILE");
+  const bool profile = profile_env && std::string_view(profile_env) == "1";
+  if (opts.auto_grow_warmset || opts.learn_descendants) {
     baseline_loaded_mods = vm.jit().snapshotLoadedModuleIds();
   }
   uint64_t delta_seq = 0;
@@ -660,24 +744,35 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
   };
 
   auto absorbPendingWarmsetGrowth = [&]() {
-    if (pending_growth_files.empty()) return;
+    if (pending_growth_files.empty() && pending_descendants.empty()) return;
     std::vector<std::string> batch = std::move(pending_growth_files);
     pending_growth_files.clear();
-    auto grow_res = vm.preloadWarmsetFiles(batch);
+    auto learned = vm.descendantWarmset(pending_descendants);
+    pending_descendants.clear();
+    if (batch.empty() && learned.module_canonical_ids.empty()) return;
+    stale_watch.reset();  // Newly preloaded paths may be in unwatched directories.
+    auto grow_res = [&]() -> Result<jit::WarmsetPreloadStats> {
+      if (batch.empty()) return vm.preloadWarmsetData(learned);
+      jit::WarmsetData combined;
+      if (auto err = mergeWarmsetFiles(batch, combined); err) return err;
+      combined.module_canonical_ids.insert(combined.module_canonical_ids.end(),
+                                          learned.module_canonical_ids.begin(),
+                                          learned.module_canonical_ids.end());
+      return vm.preloadWarmsetData(combined);
+    }();
     for (const auto& p : batch) {
       unlink(p.c_str());
     }
     if (grow_res.ok()) {
-      if (opts.auto_grow_warmset) {
-        baseline_loaded_mods = vm.jit().snapshotLoadedModuleIds();
-      }
+      baseline_loaded_mods = vm.jit().snapshotLoadedModuleIds();
       if (auto* ctrl = vm.controlServer()) {
         ctrl->updateProcessDescriptor();
       }
       if (opts.vm_cfg.verbose) {
         const auto& s = grow_res.value();
         std::cerr << "[llvmvm:zygote] auto-grew warmset (" << batch.size()
-                  << " delta file(s)): materialized=" << s.materialized_modules
+                  << " delta file(s)): learned=" << learned.module_canonical_ids.size()
+                  << " materialized=" << s.materialized_modules
                   << " linked=" << s.linked_modules
                   << " upgraded_slots=" << s.upgraded_slots
                   << " elapsed=" << s.elapsed_ms << "ms\n";
@@ -697,6 +792,11 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
       if (pid <= 0) break;
       for (auto it = workers.begin(); it != workers.end(); ++it) {
         if (it->pid == pid) {
+          if (it->tracker && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) {
+            it->tracker->forEachLoaded([&](ModuleId id) {
+              if (!baseline_loaded_mods.contains(id)) pending_descendants.insert(id);
+            });
+          }
           if (!it->delta_warmset_path.empty()) {
             std::error_code dec;
             if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0 &&
@@ -830,7 +930,7 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
       }
     }
     reapChildren();
-    if (workers.empty() && !pending_growth_files.empty()) {
+    if (workers.empty()) {
       absorbPendingWarmsetGrowth();
     }
 
@@ -838,10 +938,11 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
     if (ctrl_poll_idx >= 0 && (pfds[static_cast<size_t>(ctrl_poll_idx)].revents & POLLIN)) {
       const uint64_t swaps_before = vm.hotswap().totalSwapCount();
       vm.handlePassiveControlClient(1000);
+      stale_watch.reset();
       if (vm.hotswap().totalSwapCount() != swaps_before) {
         rejected_stamps.clear();
       }
-      if (opts.auto_grow_warmset) {
+      if (opts.auto_grow_warmset || opts.learn_descendants) {
         baseline_loaded_mods = vm.jit().snapshotLoadedModuleIds();
       }
       int tc = 0;
@@ -862,6 +963,7 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
         cfd = moveFdAboveStdio(cfd);
         if (cfd < 0) continue;
 
+        const auto accepted = Clock::now();
         ClientRequest req;
         RecvReqStatus rstat = recvClientRequest(cfd, req);
         if (rstat != RecvReqStatus::Ok) {
@@ -869,8 +971,13 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
           continue;
         }
 
+        const auto received = Clock::now();
+        vm.refreshDemandCompiler();
+        bool reused_scan = false;
         if (opts.hotswap_on_stale) {
-          const uint8_t prep = prepareHotswapOnStale();
+          reused_scan = stale_watch.canReuse(vm.jit(), !workers.empty()) && !vm.isManifestStale();
+          const uint8_t prep = reused_scan ? kStatusOk : prepareHotswapOnStale();
+          stale_watch.setClean(prep == kStatusOk);
           if (prep != kStatusOk) {
             req.closeFds();
             (void)sendResponse(cfd, prep, 0);
@@ -884,9 +991,8 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
           continue;
         }
 
-        if (!pending_growth_files.empty()) {
-          absorbPendingWarmsetGrowth();
-        }
+        const auto checked = Clock::now();
+        absorbPendingWarmsetGrowth();
 
         // Re-verify single-threaded state right before fork() (transient parallelFor / swap
         // threads may still be finishing kernel exit from /proc/self/task).
@@ -901,7 +1007,14 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
         }
 
         std::string worker_delta_path;
-        if (opts.auto_grow_warmset) {
+        std::unique_ptr<jit::DescendantModuleTracker> tracker;
+        if (opts.learn_descendants) {
+          tracker = std::make_unique<jit::DescendantModuleTracker>(vm.manifest().moduleCount());
+          if (!tracker->valid()) {
+            std::cerr << "[llvmvm:zygote] warning: descendant tracking unavailable for worker\n";
+            tracker.reset();
+          }
+        } else if (opts.auto_grow_warmset) {
           worker_delta_path = "/tmp/llvmvm-delta-" +
                               std::to_string(static_cast<long>(getpid())) + "-" +
                               std::to_string(++delta_seq) + ".warmset";
@@ -911,6 +1024,7 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
         std::cerr.flush();
         std::fflush(nullptr);
 
+        const auto forking = Clock::now();
         pid_t child = fork();
         if (child < 0) {
           req.closeFds();
@@ -921,6 +1035,7 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
 
         if (child == 0) {
           // Forked test worker process.
+          const auto forked = Clock::now();
           (void)setpgid(0, 0);
           std::signal(SIGPIPE, SIG_DFL);
           std::signal(SIGCHLD, SIG_DFL);
@@ -933,11 +1048,13 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
           // Close ALL server-internal FDs BEFORE installFdsInChild() so they never collide
           // with target descriptor numbers (3, 7, ...). Passive ControlServer's listen_fd_
           // was already closed inside pthread_atfork's afterForkChild().
+          stale_watch.reset();
           if (listen_fd >= 0) close(listen_fd);
           close(sig_fd);
           close(cfd);
-          for (const auto& w : workers) {
+          for (auto& w : workers) {
             if (w.client_fd >= 0) close(w.client_fd);
+            w.tracker.reset();  // Do not retain sibling trees' writable bitsets.
           }
 
           if (!installFdsInChild(req.fds)) {
@@ -946,7 +1063,8 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
           if (!req.cwd.empty()) {
             (void)chdir(req.cwd.c_str());
           }
-          applyChildEnvironment(req.envp, req.argv, opts.allow_subproc_roles, opts.socket_path);
+          applyChildEnvironment(req.envp, req.argv, opts.allow_subproc_roles, opts.socket_path,
+                                control_socket);
 
           std::vector<char*> argv_ptrs;
           argv_ptrs.reserve(req.argv.size() + 1);
@@ -957,7 +1075,11 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
               detectProcessRole(req.argv, /*is_chrome_launcher=*/true);
           vm.resetForForkedChild(req.argv, child_role);
 
-          auto res = vm.runMain(static_cast<int>(req.argv.size()), argv_ptrs.data());
+          vm.jit().setDescendantTracker(tracker.get());
+          LLVMVM::MainTimings times;
+          const auto before = profile ? vm.jit().stats() : jit::JITStats{};
+          auto res = vm.runMain(static_cast<int>(req.argv.size()), argv_ptrs.data(),
+                                profile ? &times : nullptr);
           if (!res.ok()) {
             std::cerr << "[llvmvm:zygote-child] fatal: " << res.error().message << "\n";
             std::cerr.flush();
@@ -979,6 +1101,39 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
             }
           }
           vm.shutdown();
+          if (profile) {
+            const auto after = vm.jit().stats();
+            auto ms = [](Clock::duration d) {
+              return std::chrono::duration<double, std::milli>(d).count();
+            };
+            auto delta = [](uint64_t a, uint64_t b) {
+              return static_cast<unsigned long long>(a - b);
+            };
+            const auto& hits = after.cache_hits_by_tier;
+            const auto& base_hits = before.cache_hits_by_tier;
+            const auto& compiled = after.compiled_by_tier;
+            const auto& base_compiled = before.compiled_by_tier;
+            std::fprintf(stderr,
+                         "[llvmvm:worker pid=%d ppid=%d role=%s] accept=%.3fms stale=%.3fms "
+                         "reused_scan=%d fork=%.3fms ctor_load=%.3fms ctor_run=%.3fms "
+                         "guest=%.3fms bc=%llu nat=%llu hit=%llu miss=%llu "
+                         "hit(post/o1/o0/other)=%llu/%llu/%llu/%llu "
+                         "compiled(post/o1/o0/other)=%llu/%llu/%llu/%llu\n",
+                         static_cast<int>(getpid()), static_cast<int>(getppid()),
+                         processRoleToString(child_role).data(), ms(received - accepted),
+                         ms(checked - received), reused_scan, ms(forked - forking),
+                         times.ctor_load_ms, times.ctor_run_ms, times.guest_ms,
+                         delta(after.bitcode_modules_loaded, before.bitcode_modules_loaded),
+                         delta(after.native_elf_modules_loaded, before.native_elf_modules_loaded),
+                         delta(after.cache_hits, before.cache_hits),
+                         delta(after.cache_misses, before.cache_misses),
+                         delta(hits.post_link, base_hits.post_link), delta(hits.o1, base_hits.o1),
+                         delta(hits.o0, base_hits.o0), delta(hits.other, base_hits.other),
+                         delta(compiled.post_link, base_compiled.post_link),
+                         delta(compiled.o1, base_compiled.o1), delta(compiled.o0, base_compiled.o0),
+                         delta(compiled.other, base_compiled.other));
+            vm.jit().dumpProfile("worker");
+          }
           std::cout.flush();
           std::cerr.flush();
           std::fflush(nullptr);
@@ -995,9 +1150,10 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
           close(cfd);
           (void)kill(-child, SIGTERM);
           workers.push_back(ActiveWorker{child, -1, Clock::now() + std::chrono::milliseconds(500),
-                                         std::move(worker_delta_path)});
+                                         std::move(worker_delta_path), std::move(tracker)});
         } else {
-          workers.push_back(ActiveWorker{child, cfd, std::nullopt, std::move(worker_delta_path)});
+          workers.push_back(ActiveWorker{child, cfd, std::nullopt, std::move(worker_delta_path),
+                                         std::move(tracker)});
         }
       }
     }

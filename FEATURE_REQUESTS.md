@@ -287,7 +287,7 @@ Workflows spanning multiple test suites (e.g., `components_unittests` + `browser
 
 ## FR-016: Post-Link `-O2` Tiered `ObjectCache`, `prewarm-cache`, & Trampoline Spare Stubs
 
-- **Status:** In Progress
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -308,7 +308,7 @@ Workflows spanning multiple test suites (e.g., `components_unittests` + `browser
 
 ## FR-017: Demand-Compiled Stale Objects (`build-objs --lazy-dirty`) & Fast Shadow/GTest Pruning
 
-- **Status:** In Progress
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -335,7 +335,7 @@ Workflows spanning multiple test suites (e.g., `components_unittests` + `browser
 
 ## FR-018: `MAP_SHARED` Descendant Warmset Learning, Compact Warmsets, Worker Profiling & Fast Stale Sweep
 
-- **Status:** In Progress
+- **Status:** Done
 - **Priority:** High
 
 ### Problem

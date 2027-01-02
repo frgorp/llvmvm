@@ -22,6 +22,7 @@
 #include "llvmvm/ir/loader.h"
 #include "llvmvm/ir/passes.h"
 #include "llvmvm/jit/crash_handler.h"
+#include "llvmvm/jit/demand_compiler.h"
 #include "llvmvm/jit/symbol_registry.h"
 #include "llvmvm/vm/zygote_fd_util.h"
 
@@ -234,17 +235,21 @@ std::optional<std::unordered_set<ModuleId>> computeAllowedCtorModules(
 
   // Case B: Selective --gtest_filter pruning in test runner processes.
   std::optional<std::string_view> filter_expr;
+  bool listing = false;
   for (size_t i = 0; i < argv_view.size(); ++i) {
     std::string_view a = argv_view[i];
-    if (a == "--gtest_list_tests") {
-      return std::nullopt;
-    }
+    if (a == "--gtest_list_tests") listing = true;
     if (a.starts_with("--gtest_filter=")) {
       filter_expr = a.substr(15);
     } else if (a == "--gtest_filter" && i + 1 < argv_view.size()) {
       filter_expr = argv_view[i + 1];
       ++i;
     }
+  }
+  // Some launchers drop the filter from their discovery subprocess. Never let an
+  // inherited hint narrow an explicit filter (including a wildcard) or a normal run.
+  if (listing && !filter_expr) {
+    if (const char* hint = std::getenv("LLVMVM_GTEST_FILTER_HINT")) filter_expr = hint;
   }
   if (!filter_expr.has_value()) return std::nullopt;
 
@@ -410,6 +415,10 @@ Error LLVMVM::initialize() {
       cfg_, arena_.get(), manifest_.get(), trampolines_.get(),
       metadata_.get(), cache_.get(), shims_.get());
 
+  demand_compiler_ = std::make_unique<jit::DemandCompiler>(
+      manifest_.get(), std::string(manifest_->baseDir()), cfg_.obj_overlay_dir);
+  jit_->setDemandCompiler(demand_compiler_.get());
+
   // Enable lazy `.meta` hydration so warm Chrome startup skips eager MetadataStore
   // deserialization/registration (hydrating only requested modules on swap/inspect).
   jit_->setLazyMetadataHydration(true);
@@ -456,6 +465,7 @@ Error LLVMVM::initialize() {
   if (cfg_.enable_control_server) {
     control_ = makeControlServer();
     if (auto err = control_->start(); err) return err;
+    demand_compiler_->setSelfControlSocket(control_->socketPath());
   }
 
   g_active_vm = this;
@@ -467,6 +477,9 @@ Error LLVMVM::initialize() {
 
 std::unique_ptr<hotswap::ControlServer> LLVMVM::makeControlServer() {
   auto server = std::make_unique<hotswap::ControlServer>(cfg_, metadata_.get(), hotswap_.get());
+  server->setDemandCompileCallback([this](const hotswap::DemandCompileRequest& req) {
+    return demand_compiler_->handleRpcRequest(req);
+  });
   server->setSymbolizer(
       [this](uint64_t address) -> std::optional<hotswap::SymbolizedAddress> {
         auto info = jit_->symbols().lookup(static_cast<uintptr_t>(address));
@@ -541,6 +554,7 @@ Error LLVMVM::startPassiveControlServer() {
         };
       });
   if (auto err = server->startPassive(); err) return err;
+  demand_compiler_->setSelfControlSocket(server->socketPath());
   control_ = std::move(server);
   passive_control_ = true;
   return Error::success();
@@ -687,6 +701,9 @@ Error LLVMVM::materializeModuleTier0(ModuleId id) {
   if (desc.kind == index::ManifestModuleKind::NativeElf) {
     return jit_->materializeModule(id);
   }
+
+  // Tier 0 reads the object directly rather than through the JIT's freshness guard.
+  if (auto fresh = demand_compiler_->ensureFresh(desc); !fresh.ok()) return fresh.error();
 
   // Load raw bitcode bytes (direct file, overlay override, or archive member).
   bool using_overlay = false;
@@ -904,7 +921,7 @@ void LLVMVM::handleTierUpRequest(std::string_view canonical_name,
   }
 }
 
-Result<int> LLVMVM::runMain(int argc, char** argv) {
+Result<int> LLVMVM::runMain(int argc, char** argv, MainTimings* timings) {
   if (!initialized_) {
     if (auto err = initialize(); err) return err;
   }
@@ -914,6 +931,8 @@ Result<int> LLVMVM::runMain(int argc, char** argv) {
   //    for --gtest_filter runs and for child subprocesses (--type=zygote/renderer/gpu/utility).
   //    If the parent zygote already executed runtime constructors via --checkpoint-after-ctors,
   //    subtract `checkpointed_ctor_modules_` so only remaining (e.g. test-registration) ctors run.
+  using Clock = std::chrono::steady_clock;
+  const auto start = timings ? Clock::now() : Clock::time_point{};
   auto allowed_ctors = computeAllowedCtorModules(*manifest_, cfg_, argc, argv);
   if (!checkpointed_ctor_modules_.empty()) {
     if (!allowed_ctors.has_value()) {
@@ -947,6 +966,7 @@ Result<int> LLVMVM::runMain(int argc, char** argv) {
     }
   }
 
+  const auto loaded = timings ? Clock::now() : Clock::time_point{};
   if (auto err = init_runner_->runPendingConstructors(
           [this](const std::string& sym) -> void* {
             return resolveGuestOrExternalSymbol(sym);
@@ -959,6 +979,10 @@ Result<int> LLVMVM::runMain(int argc, char** argv) {
   // Their trampoline addresses persist in the server, but run once per forked child.
   for (auto ctor : deferred_swap_ctors_) ctor();
   deferred_swap_ctors_.clear();
+  if (timings) {
+    timings->ctor_load_ms = std::chrono::duration<double, std::milli>(loaded - start).count();
+    timings->ctor_run_ms = std::chrono::duration<double, std::milli>(Clock::now() - loaded).count();
+  }
 
   // 2. Locate and materialize the entry symbol (`main` by default).
   std::string entry_sym = cfg_.entry_symbol;
@@ -996,7 +1020,11 @@ Result<int> LLVMVM::runMain(int argc, char** argv) {
   // and 0/2/3-arg `main` under x86_64 SysV ABI).
   using MainFn = int (*)(int, char**, char**);
   auto entry_fn = reinterpret_cast<MainFn>(entry_addr);
+  const auto entered = timings ? Clock::now() : Clock::time_point{};
   int exit_code = entry_fn(guest_argc, guest_argv, environ);
+  if (timings) {
+    timings->guest_ms = std::chrono::duration<double, std::milli>(Clock::now() - entered).count();
+  }
   return exit_code;
 }
 
@@ -1036,6 +1064,19 @@ Result<jit::WarmsetPreloadStats> LLVMVM::preloadWarmsetFiles(
 Result<jit::WarmsetPreloadStats> LLVMVM::preloadWarmsetData(const jit::WarmsetData& ws) {
   if (auto err = initialize(); err) return err;
   return jit_->preloadWarmset(ws);
+}
+
+jit::WarmsetData LLVMVM::descendantWarmset(const std::unordered_set<ModuleId>& modules) const {
+  jit::WarmsetData ws;
+  if (!manifest_) return ws;
+  for (ModuleId id : modules) {
+    auto desc = manifest_->getModule(id);
+    if (desc && !isTestRegistrationFile(desc->file_path)) {
+      ws.module_canonical_ids.push_back(std::move(desc->canonical_id));
+    }
+  }
+  std::sort(ws.module_canonical_ids.begin(), ws.module_canonical_ids.end());
+  return ws;
 }
 
 Error LLVMVM::runRuntimeConstructorsCheckpoint() {
@@ -1209,6 +1250,10 @@ Error LLVMVM::saveWarmsetDeltaFile(const std::string& path,
     return Error::success();
   }
   return writeWarmsetDataAtomic(path, ws, cfg_.verbose);
+}
+
+void LLVMVM::refreshDemandCompiler() const {
+  demand_compiler_->refreshDirtyList();
 }
 
 bool LLVMVM::isWarmsetStale() const {

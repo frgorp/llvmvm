@@ -22,6 +22,7 @@ struct TestZygoteServerOptions {
   bool hotswap_on_stale = false;   // Auto-hotswap modified preloaded .o files in-place before fork()
   bool allow_subproc_roles = false; // Forward LLVMVM_SUBPROC_ZYGOTE_SOCK to forked children
   bool checkpoint_after_ctors = false;  // Run runtime-only ctors once before listen()/fork()
+  bool learn_descendants = false;       // Track materializations across nested fork()s
   bool auto_grow_warmset = false;       // Absorb newly loaded modules from clean workers into zygote
   size_t auto_grow_min_modules = 25;    // Min new lazy modules in a worker to trigger auto-grow
 };

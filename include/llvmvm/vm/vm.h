@@ -25,6 +25,10 @@
 
 namespace llvmvm {
 
+namespace jit {
+class DemandCompiler;
+}
+
 // Top-level VM facade (`src/vm/`).
 // Owns and coordinates VMArena, ManifestReader, TrampolineTable, MetadataStore,
 // EpochReclaimer, RuntimeShims, ObjectCache, JITEngine (Tier 1), IRInterpreter (Tier 0),
@@ -43,7 +47,12 @@ class LLVMVM : public hotswap::ISwapBackend {
 
   // Runs static constructors (.init_array / llvm.global_ctors) in priority order,
   // then invokes the guest entry point (`main(argc, argv)`) and returns its exit code.
-  Result<int> runMain(int argc, char** argv);
+  struct MainTimings {
+    double ctor_load_ms = 0;
+    double ctor_run_ms = 0;
+    double guest_ms = 0;
+  };
+  Result<int> runMain(int argc, char** argv, MainTimings* timings = nullptr);
 
   // Cleanly runs guest __cxa_atexit handlers, stops control server, and releases resources.
   void shutdown();
@@ -52,6 +61,8 @@ class LLVMVM : public hotswap::ISwapBackend {
   Result<jit::WarmsetPreloadStats> preloadWarmsetFile(const std::string& path);
   Result<jit::WarmsetPreloadStats> preloadWarmsetFiles(const std::vector<std::string>& paths);
   Result<jit::WarmsetPreloadStats> preloadWarmsetData(const jit::WarmsetData& ws);
+  // Convert a child's manifest IDs back to stable names, excluding test registrations.
+  jit::WarmsetData descendantWarmset(const std::unordered_set<ModuleId>& modules) const;
   // Runs runtime-only static constructors once in a pre-main() zygote (excluding test
   // registration files), stamping their modules for --hotswap-on-stale and skipping them
   // in subsequent forked children's runMain().
@@ -64,6 +75,7 @@ class LLVMVM : public hotswap::ISwapBackend {
                              size_t min_new_modules) const;
   Error recordWarmsetToDir(const std::string& dir,
                            ProcessRole role_hint = ProcessRole::Standalone) const;
+  void refreshDemandCompiler() const;
   bool isWarmsetStale() const;
   bool isManifestStale() const;
   std::vector<jit::StalePreloadedFile> collectStalePreloadedFiles() const;
@@ -144,6 +156,7 @@ class LLVMVM : public hotswap::ISwapBackend {
   std::unique_ptr<jit::RuntimeShims> shims_;
   std::unique_ptr<jit::ObjectCache> cache_;
   std::unique_ptr<jit::InitRunner> init_runner_;
+  std::unique_ptr<jit::DemandCompiler> demand_compiler_;
   std::unique_ptr<jit::JITEngine> jit_;
   std::unique_ptr<interp::IRInterpreter> interp_;
   std::unique_ptr<hotswap::HotswapManager> hotswap_;

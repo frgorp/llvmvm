@@ -8,11 +8,13 @@
 #include <limits.h>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
+#include "llvmvm/jit/jit_engine.h"
 #include "llvmvm/vm/test_zygote.h"
 #include "llvmvm/vm/vm.h"
 #include "llvmvm/vm/zygote_fd_util.h"
@@ -42,7 +44,13 @@ void printUsage(const char* prog) {
       << "             [--idle-timeout <sec>] [--exit-on-stale] [--hotswap-on-stale]\n"
       << "             [--checkpoint-after-ctors] [--auto-grow-warmset]\n"
       << "             [--auto-grow-min-modules=<N>] [--control] [--share-subproc-zygote]\n"
+      << "             [--learn-descendants]\n"
       << "             [--session <id>] [--control-dir <dir>] [vm_options...]\n"
+      << "  " << prog << " prewarm-cache [--opt=<1|2>] <manifest> [--warmset <ws> ...]\n"
+      << "             [--warmset-dir <dir> ...] [--overlay-dir <dir>] [--cache-dir <dir>]\n"
+      << "             [-j <N>] [--limit <N>]\n"
+      << "             Compile modules into the object cache ahead of time. --opt=2 (default)\n"
+      << "             adds the link-time optimizations missing from ThinLTO bitcode.\n"
       << "  " << prog << " version | --help\n"
       << "\nAuto-discovering Launcher Mode:\n"
       << "  If <self_exe>.llvmvm.manifest exists next to this binary (e.g. out/LlvmVm/chrome-vm),\n"
@@ -323,6 +331,8 @@ int runZygoteSubcommand(int argc, char** argv, llvmvm::VMConfig base_cfg) {
       opts.checkpoint_after_ctors = true;
     } else if (arg == "--auto-grow-warmset") {
       opts.auto_grow_warmset = true;
+    } else if (arg == "--learn-descendants") {
+      opts.learn_descendants = true;
     } else if (arg == "--auto-grow-min-modules") {
       std::string_view v;
       if (!requireVal(arg, v)) return 2;
@@ -401,6 +411,113 @@ int runZygoteSubcommand(int argc, char** argv, llvmvm::VMConfig base_cfg) {
   _exit(rc);
 }
 
+int runPrewarmCacheSubcommand(int argc, char** argv, llvmvm::VMConfig cfg) {
+  constexpr const char* kTag = "[llvmvm:prewarm] ";
+  llvmvm::jit::PrewarmCacheOptions opts;
+  opts.threads = cfg.compile_threads;
+  std::vector<std::string> warmsets;
+  bool use_warmsets = false;
+
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    // Accepts "--flag value" and "--flag=value".
+    bool missing_value = false;
+    auto takeValue = [&](std::string_view flag, std::string& out) {
+      if (arg == flag) {
+        if (i + 1 >= argc) {
+          missing_value = true;
+        } else {
+          out = argv[++i];
+        }
+        return true;
+      }
+      if (arg.size() > flag.size() && arg.starts_with(flag) && arg[flag.size()] == '=') {
+        out = arg.substr(flag.size() + 1);
+        return true;
+      }
+      return false;
+    };
+    auto parseNumber = [&](const std::string& text, auto& out) {
+      char* end = nullptr;
+      const unsigned long long n = std::strtoull(text.c_str(), &end, 10);
+      if (text.empty() || text[0] == '-' || *end) {
+        std::cerr << kTag << "invalid number for " << arg << ": '" << text << "'\n";
+        return false;
+      }
+      out = static_cast<std::remove_reference_t<decltype(out)>>(n);
+      return true;
+    };
+
+    std::string value;
+    if (arg == "-h" || arg == "--help") {
+      printUsage(argv[0]);
+      return 0;
+    } else if (takeValue("--opt", value)) {
+      if (!missing_value && value != "1" && value != "2") {
+        std::cerr << kTag << "--opt must be 1 or 2\n";
+        return 2;
+      }
+      opts.opt_level = value == "1" ? 1 : 2;
+    } else if (takeValue("--manifest", value)) {
+      cfg.manifest_path = value;
+    } else if (takeValue("--warmset", value)) {
+      use_warmsets = true;
+      warmsets.push_back(value);
+    } else if (takeValue("--warmset-dir", value)) {
+      use_warmsets = true;
+      const auto files = llvmvm::listWarmsetFilesInDir(value);
+      warmsets.insert(warmsets.end(), files.begin(), files.end());
+    } else if (takeValue("--overlay-dir", value)) {
+      cfg.obj_overlay_dir = value;
+    } else if (takeValue("--cache-dir", value)) {
+      cfg.object_cache_dir = value;
+    } else if (takeValue("-j", value) || takeValue("--threads", value)) {
+      if (!missing_value && !parseNumber(value, opts.threads)) return 2;
+    } else if (takeValue("--limit", value)) {
+      if (!missing_value && !parseNumber(value, opts.limit)) return 2;
+    } else if (arg == "-v" || arg == "--verbose") {
+      cfg.verbose = true;
+    } else if (!arg.starts_with("-") && cfg.manifest_path.empty()) {
+      cfg.manifest_path = arg;
+    } else {
+      std::cerr << kTag << "unexpected argument: " << arg << "\n";
+      return 2;
+    }
+    if (missing_value) {
+      std::cerr << kTag << "missing value for " << arg << "\n";
+      return 2;
+    }
+  }
+  if (cfg.manifest_path.empty()) {
+    std::cerr << kTag << "no manifest given\n";
+    return 2;
+  }
+
+  llvmvm::jit::WarmsetData ws;
+  if (use_warmsets) {
+    // Falling back to the whole manifest could compile many times more than intended.
+    if (warmsets.empty()) {
+      std::cerr << kTag << "no *.warmset files found\n";
+      return 2;
+    }
+    if (auto err = llvmvm::mergeWarmsetFiles(warmsets, ws); err) {
+      std::cerr << kTag << err.message << "\n";
+      return 1;
+    }
+  }
+  auto res = llvmvm::jit::JITEngine::prewarmObjectCache(cfg, use_warmsets ? &ws : nullptr, opts);
+  if (!res.ok()) {
+    std::cerr << kTag << res.error().message << "\n";
+    return 1;
+  }
+  const auto& st = res.value();
+  std::cout << "prewarm-cache: selected=" << st.selected << " cached=" << st.cached
+            << " compiled=" << st.compiled << " failed=" << st.failed
+            << " remaining=" << st.remaining << " unknown=" << st.unknown
+            << " elapsed_ms=" << static_cast<long long>(st.elapsed_ms) << "\n";
+  return st.failed ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -410,6 +527,7 @@ int main(int argc, char** argv) {
   const bool first_is_cli_cmd =
       argc >= 2 && (std::string_view(argv[1]) == "run" ||
                     std::string_view(argv[1]) == "zygote" ||
+                    std::string_view(argv[1]) == "prewarm-cache" ||
                     std::string_view(argv[1]) == "version" ||
                     std::string_view(argv[1]) == "--help" ||
                     std::string_view(argv[1]) == "-h");
@@ -683,6 +801,9 @@ int main(int argc, char** argv) {
   }
   if (std::string_view(argv[1]) == "zygote") {
     return runZygoteSubcommand(argc, argv, std::move(cfg));
+  }
+  if (std::string_view(argv[1]) == "prewarm-cache") {
+    return runPrewarmCacheSubcommand(argc, argv, std::move(cfg));
   }
 
   int arg_start = 1;
