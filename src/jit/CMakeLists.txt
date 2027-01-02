@@ -3,6 +3,7 @@ add_library(llvmvm_jit STATIC
   object_cache.cpp
   runtime_shims.cpp
   init_runner.cpp
+  demand_compiler.cpp
   jit_engine.cpp
   symbol_registry.cpp
   crash_handler.cpp

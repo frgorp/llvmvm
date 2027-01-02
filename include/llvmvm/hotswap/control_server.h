@@ -51,6 +51,23 @@ struct WarmsetPreloadSummary {
   double elapsed_ms = 0.0;
 };
 
+// Request payload for the `demand_compile` JSON-RPC (FR-017b).
+struct DemandCompileRequest {
+  std::string rel_obj_path;
+  std::string source_file;
+  std::string out_dir;
+  std::string overlay_dir;
+  int64_t dirty_since_ns = 0;
+};
+
+// Summary returned by the `demand_compile` JSON-RPC.
+struct DemandCompileSummary {
+  std::string rel_obj_path;
+  std::string output_path;
+  bool compiled = false;
+  double elapsed_ms = 0.0;
+};
+
 // Unix domain socket JSON-RPC 2.0 server + process registry for live hotswap control.
 // Safe across Chromium's Zygote fork() via explicit beforeFork/afterForkParent/afterForkChild.
 class ControlServer {
@@ -80,6 +97,13 @@ class ControlServer {
       const std::vector<std::string>& symbols)>;
   void setPreloadWarmsetCallback(PreloadWarmsetCallback cb) {
     preload_warmset_cb_ = std::move(cb);
+  }
+
+  // Optional hook for on-demand compilation of deferred dirty objects (`demand_compile` RPC).
+  using DemandCompileCallback =
+      std::function<Result<DemandCompileSummary>(const DemandCompileRequest& req)>;
+  void setDemandCompileCallback(DemandCompileCallback cb) {
+    demand_compile_cb_ = std::move(cb);
   }
 
   Error start();
@@ -118,6 +142,7 @@ class ControlServer {
   Symbolizer symbolizer_;
   PostSwapCallback post_swap_cb_;
   PreloadWarmsetCallback preload_warmset_cb_;
+  DemandCompileCallback demand_compile_cb_;
 
   std::string session_id_;
   std::string session_dir_;

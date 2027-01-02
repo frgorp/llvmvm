@@ -357,6 +357,7 @@ Error ControlServer::start() {
   }
 
   listen_fd_ = fd;
+  setenv("LLVMVM_CONTROL_SOCK", socket_path_.c_str(), 0);
   writeDescriptorFile();
 
   running_.store(true, std::memory_order_release);
@@ -508,6 +509,7 @@ Error ControlServer::startPassive() {
   passive_ = true;
   deferred_for_zygote_ = false;
   running_.store(false, std::memory_order_release);
+  setenv("LLVMVM_CONTROL_SOCK", socket_path_.c_str(), 0);
   writeDescriptorFile();
   return Error::success();
 }
@@ -1028,6 +1030,49 @@ std::string ControlServer::handleJsonRpcRequest(std::string_view line) {
     out["linked_modules"] = static_cast<uint64_t>(s.linked_modules);
     out["upgraded_slots"] = static_cast<uint64_t>(s.upgraded_slots);
     out["skipped_errors"] = static_cast<uint64_t>(s.skipped_errors);
+    out["elapsed_ms"] = std::round(s.elapsed_ms * 100.0) / 100.0;
+    return makeJsonRpcResult(id, std::move(out));
+  }
+
+  // --- demand_compile ---
+  if (method == "demand_compile") {
+    if (!demand_compile_cb_) {
+      return makeJsonRpcError(id, -32000, "demand_compile is unavailable");
+    }
+    const auto* rel_v = params.get("rel_obj_path");
+    if (!rel_v || !rel_v->isString() || rel_v->asString().empty()) {
+      return makeJsonRpcError(id, -32602, "demand_compile requires params.rel_obj_path");
+    }
+    const std::string& rel_str = rel_v->asString();
+    if (rel_str.find('\0') != std::string::npos || rel_str[0] == '/') {
+      return makeJsonRpcError(id, -32602, "demand_compile requires a safe relative rel_obj_path");
+    }
+    for (const auto& comp : std::filesystem::path(rel_str)) {
+      if (comp == "..") {
+        return makeJsonRpcError(id, -32602, "demand_compile rejects path traversal in rel_obj_path");
+      }
+    }
+    // Reject client-supplied path/command overrides: server uses only its own TSV & manifest.
+    if (params.get("command") || params.get("source_file") ||
+        params.get("out_dir") || params.get("overlay_dir")) {
+      return makeJsonRpcError(
+          id, -32602,
+          "demand_compile does not accept client-specified command, source_file, out_dir, or overlay_dir");
+    }
+
+    DemandCompileRequest req;
+    req.rel_obj_path = rel_str;
+
+    auto res = demand_compile_cb_(req);
+    if (!res.ok()) {
+      return makeJsonRpcError(id, -32001, res.error().message);
+    }
+    const auto& s = res.value();
+    json::Value out = json::Value::object();
+    out["ok"] = true;
+    out["rel_obj_path"] = s.rel_obj_path;
+    out["output_path"] = s.output_path;
+    out["compiled"] = s.compiled;
     out["elapsed_ms"] = std::round(s.elapsed_ms * 100.0) / 100.0;
     return makeJsonRpcResult(id, std::move(out));
   }
