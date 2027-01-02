@@ -476,9 +476,11 @@ build app_alias: phony phony/app/my_app
         test_shadow_cache_and_solink_and_overlay_prune(bins, ninja_bin, base_env)
         test_multi_target_build_objs(bins, ninja_bin, base_env)
         test_lazy_dirty_build_objs(bins, ninja_bin, base_env)
+        test_explain_cmd_phase1_restat_and_split(bins, ninja_bin, base_env)
+        test_pch_mode_lazy(bins, ninja_bin, base_env)
         test_symbolize_cli_errors(bins, base_env)
 
-        print("PASS: m1_build_objs (8 builder + 3 auto-regen + 4 skip-host-gen + shadow-cache/solink/overlay + multi-target + lazy-dirty + CLI checks)")
+        print("PASS: m1_build_objs (8 builder + 3 auto-regen + 4 skip-host-gen + shadow-cache/solink/overlay + multi-target + lazy-dirty + explain-cmd/restat + pch-lazy + CLI checks)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1740,6 +1742,333 @@ log_p.write_text(hdr + "\\n" + "\\n".join(kept) + ("\\n" if kept else ""))
         assert j7["ok"] is True and j7["dirty_objs_total"] == 0, j7
         assert not list(out.glob(".ninja_log.tmp.*")), "stray .ninja_log temp file left behind"
         print("14. Custom --build-cmd .ninja_log truncation auto-merge OK")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_explain_cmd_phase1_restat_and_split(
+    bins: tc.BuildBins, ninja_bin: str, base_env: dict[str, str]
+) -> None:
+    """Tests FR-023a: --explain-cmd (1-hop fixed-point Phase 1), restat guard, --phase1-only, and --input-dirty-list."""
+    gcc_flag = f"--gcc-install-dir={tc.GCC_INSTALL_DIR}" if tc.GCC_INSTALL_DIR else ""
+    py = sys.executable
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m1_explain_cmd_"))
+    try:
+        src = tmp / "src"
+        out = tmp / "out"
+        ov = tmp / "overlay"
+        src.mkdir()
+        (out / "obj").mkdir(parents=True)
+        (out / "gen/valid").mkdir(parents=True)
+        ov.mkdir()
+
+        schema = src / "schema.txt"
+        noop_in = src / "noop_in.txt"
+        tc.write_text(schema, "1\n")
+        tc.write_text(noop_in, "v1\n")
+        tc.write_text(
+            src / "hot.cc",
+            '#include "stage2.h"\nextern "C" int hot_fn() { return kStage2; }\n',
+        )
+        tc.write_text(
+            src / "cold.cc",
+            '#include "stage2.h"\nextern "C" int cold_fn() { return kStage2 + 1; }\n',
+        )
+        tc.write_text(
+            src / "noop_user.cc",
+            '#include "noop.h"\nextern "C" int noop_fn() { return kNoop; }\n',
+        )
+        tc.write_text(
+            src / "arch_mem.cc",
+            '#include "stage2.h"\nextern "C" int arch_fn() { return kStage2 + 2; }\n',
+        )
+        gen_s1 = tmp / "gen_s1.py"
+        tc.write_text(
+            gen_s1,
+            "import pathlib, sys\npathlib.Path(sys.argv[2]).write_text(pathlib.Path(sys.argv[1]).read_text())\n",
+        )
+        gen_s2 = tmp / "gen_s2.py"
+        tc.write_text(
+            gen_s2,
+            "import pathlib, sys\nv = int(pathlib.Path(sys.argv[1]).read_text().strip())\n"
+            "pathlib.Path(sys.argv[2]).write_text(f'#pragma once\\ninline constexpr int kStage2 = {v};\\n')\n",
+        )
+        gen_noop = tmp / "gen_noop.py"
+        tc.write_text(
+            gen_noop,
+            "import pathlib, sys\npathlib.Path(sys.argv[2]).write_text('#pragma once\\ninline constexpr int kNoop = 7;\\n')\n",
+        )
+        gen_sp = tmp / "gen_sp.py"
+        tc.write_text(
+            gen_sp,
+            "import pathlib, sys\np = pathlib.Path(sys.argv[2]); p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "p.write_text(pathlib.Path(sys.argv[1]).read_text())\n",
+        )
+        mock_explain = tmp / "mock_explain.py"
+        tc.write_text(
+            mock_explain,
+            """import pathlib, sys
+out_dir = pathlib.Path(sys.argv[1])
+explain_file = pathlib.Path(sys.argv[2])
+def mt(rel):
+    p = out_dir / rel
+    return p.stat().st_mtime_ns if p.exists() else -1
+lines = []
+edges = [
+    ("gen/stage1.txt", "../src/schema.txt", "deps for {o} dirty: {i}"),
+    ("gen/valid/Data Space.txt", "../src/schema.txt", "deps for {o} missing-inputs: {i}"),
+    ("gen/noop.h", "../src/noop_in.txt", "output {o} older than most recent input {i}"),
+    ("gen/stage2.h", "gen/stage1.txt", "deps for {o} dirty: {i}"),
+    ("obj/hot.o", "gen/stage2.h", "deps for {o} dirty: {i}"),
+    ("obj/cold.o", "gen/stage2.h", "deps for {o} dirty: {i}"),
+    ("obj/arch_mem.o", "gen/stage2.h", "deps for {o} dirty: {i}"),
+    ("obj/noop_user.o", "gen/noop.h", "deps for {o} dirty: {i}"),
+    ("obj/libextra.rlib", "gen/stage2.h", "deps for {o} dirty: {i}"),
+]
+for o, i, fmt in edges:
+    mo, mi = mt(o), mt(i)
+    if mo < 0:
+        lines.append(f"output {o} doesn't exist")
+    elif mi > mo:
+        lines.append(fmt.format(o=o, i=i))
+explain_file.write_text("\\n".join(lines) + ("\\n" if lines else ""))
+""",
+        )
+        tc.write_text(
+            out / "build.ninja",
+            f"rule cxx\n"
+            f"  command = {tc.CLANGXX} {gcc_flag} -std=c++23 -O0 -MD -MF $out.d -I../src -Igen -c $in -o $out\n"
+            f"  depfile = $out.d\n"
+            f"  deps = gcc\n"
+            f"rule gs1\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(gen_s1))} $in $out\n"
+            f"rule gs2\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(gen_s2))} $in $out\n"
+            f"rule gnoop\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(gen_noop))} $in $out\n"
+            f"rule gsp\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(gen_sp))} $in $out\n"
+            f"rule ar_static\n"
+            f"  command = ar rcs $out $in\n"
+            f"rule mk_rlib\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(gen_s1))} $in $out\n"
+            f"rule link\n"
+            f"  command = touch LINK_WAS_RUN && exit 99\n"
+            f"build gen/stage1.txt: gs1 ../src/schema.txt\n"
+            f"build gen/valid/Data$ Space.txt: gsp ../src/schema.txt\n"
+            f"build gen/noop.h: gnoop ../src/noop_in.txt\n"
+            f"build gen/stage2.h: gs2 gen/stage1.txt\n"
+            f"build obj/hot.o: cxx ../src/hot.cc | gen/stage2.h gen/valid/Data$ Space.txt\n"
+            f"build obj/cold.o: cxx ../src/cold.cc | gen/stage2.h\n"
+            f"build obj/noop_user.o: cxx ../src/noop_user.cc | gen/noop.h\n"
+            f"build obj/arch_mem.o: cxx ../src/arch_mem.cc | gen/stage2.h\n"
+            f"build obj/libnonthin.a: ar_static obj/arch_mem.o\n"
+            f"build obj/libextra.rlib: mk_rlib gen/stage2.h\n"
+            f"build ./my_app: link obj/hot.o obj/cold.o obj/noop_user.o obj/libnonthin.a obj/libextra.rlib\n",
+        )
+
+        # Initial full build, then delete .ninja_log to emulate a runner without Ninja logs.
+        j0 = json.loads(
+            run_ctl(
+                bins,
+                ["--out-dir", str(out), "--target", "my_app", "--no-regen", "--json"],
+                env=base_env,
+            ).stdout
+        )
+        assert j0["ok"] is True, j0
+        ninja_log = out / ".ninja_log"
+        if ninja_log.exists():
+            ninja_log.unlink()
+
+        ws = tmp / "app.warmset"
+        ws.write_text("LLVMWS01\nM obj/hot.o#0\n")
+        dirty_list = tmp / "dirty.lst"
+
+        mt_hot = (out / "obj/hot.o").stat().st_mtime_ns
+        mt_cold = (out / "obj/cold.o").stat().st_mtime_ns
+        mt_noop_h = (out / "gen/noop.h").stat().st_mtime_ns
+        mt_noop_o = (out / "obj/noop_user.o").stat().st_mtime_ns
+        mt_arch = (out / "obj/libnonthin.a").stat().st_mtime_ns
+        mt_rlib = (out / "obj/libextra.rlib").stat().st_mtime_ns
+        mt_data = (out / "gen/valid/Data Space.txt").stat().st_mtime_ns
+        ref = max(mt_hot, mt_cold, mt_noop_h, mt_noop_o, mt_arch, mt_rlib, mt_data)
+
+        tc.write_text(schema, "2\n")
+        tc.write_text(noop_in, "v2-same-output\n")
+        ensure_newer_present(schema, ref)
+        ensure_newer_present(noop_in, ref)
+
+        explain_cmd = (
+            f"{shlex.quote(py)} {shlex.quote(str(mock_explain))} {{out_dir}} {{explain_file}}"
+        )
+        # Step 1: --lazy-dirty --phase1-only --write-dirty-list with 1-hop --explain-cmd.
+        j1 = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "my_app",
+                    "--lazy-dirty",
+                    "--phase1-only",
+                    "--explain-cmd", explain_cmd,
+                    "--write-dirty-list", str(dirty_list),
+                    "--no-regen",
+                    "--json",
+                ],
+                env=base_env,
+            ).stdout
+        )
+        assert j1["ok"] is True and j1["phase1_only"] is True, j1
+        assert j1["phase1_iters"] == 2, j1
+        assert j1["restat_unchanged_targets"] == 1, j1
+        assert (out / "gen/noop.h").stat().st_mtime_ns == mt_noop_h, "restat guard must restore mtime"
+        assert (out / "gen/valid/Data Space.txt").stat().st_mtime_ns > mt_data
+        assert (out / "obj/hot.o").stat().st_mtime_ns == mt_hot, "phase1-only must not build .o"
+        assert (out / "obj/libextra.rlib").stat().st_mtime_ns == mt_rlib, "phase1-only must not build .rlib"
+        assert dirty_list.read_text().splitlines() == [
+            "obj/arch_mem.o",
+            "obj/cold.o",
+            "obj/hot.o",
+            "# extra-hot: obj/libextra.rlib",
+        ], dirty_list.read_text()
+
+        # Step 2: --lazy-dirty --input-dirty-list skips explain completely and detects non-thin .a + .rlib.
+        env_no_exp = dict(base_env)
+        env_no_exp["LLVMVM_EXPLAIN_CMD"] = "false"
+        j2 = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "my_app",
+                    "--lazy-dirty",
+                    "--input-dirty-list", str(dirty_list),
+                    "--warmset", str(ws),
+                    "--overlay-dir", str(ov),
+                    "--no-regen",
+                    "--json",
+                ],
+                env=env_no_exp,
+            ).stdout
+        )
+        assert j2["ok"] is True and j2["hot_objs"] == 2 and j2["lazy_objs"] == 1, j2
+        assert (out / "obj/hot.o").stat().st_mtime_ns > mt_hot
+        assert (out / "obj/libnonthin.a").stat().st_mtime_ns > mt_arch, "non-thin .a must rebuild via wrapper scan"
+        assert (out / "obj/libextra.rlib").stat().st_mtime_ns > mt_rlib, "# extra-hot .rlib must rebuild in Phase 2"
+        assert (out / "obj/cold.o").stat().st_mtime_ns == mt_cold
+        assert (out / "obj/noop_user.o").stat().st_mtime_ns == mt_noop_o
+        assert_no_link_or_stray_wrappers(out, "explain-cmd")
+
+        # Step 3: Clean tree with empty 0-byte explain file succeeds cleanly.
+        ensure_newer_present(out / "gen/noop.h", noop_in.stat().st_mtime_ns)
+        j_full = json.loads(
+            run_ctl(
+                bins,
+                ["--out-dir", str(out), "--target", "my_app", "--no-regen", "--json"],
+                env=base_env,
+            ).stdout
+        )
+        assert j_full["ok"] is True, j_full
+        j3 = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "my_app",
+                    "--lazy-dirty",
+                    "--explain-cmd", explain_cmd,
+                    "--no-regen",
+                    "--dry-run",
+                    "--json",
+                ],
+                env=base_env,
+            ).stdout
+        )
+        assert j3["ok"] is True and j3["dirty_objs_total"] == 0, j3
+        print("15. FR-023a --explain-cmd fixed-point Phase 1 + restat guard + --phase1-only + --input-dirty-list OK")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_pch_mode_lazy(
+    bins: tc.BuildBins, ninja_bin: str, base_env: dict[str, str]
+) -> None:
+    """Tests FR-023b `llvmvm-ctl compile --pch-mode=lazy` and LLVMVM_PCH_MODE."""
+    gcc_flag = f"--gcc-install-dir={tc.GCC_INSTALL_DIR}" if tc.GCC_INSTALL_DIR else ""
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m1_pch_lazy_"))
+    try:
+        src = tmp / "src"
+        out = tmp / "out"
+        ov = tmp / "overlay"
+        pch_dir = tmp / "pch"
+        src.mkdir()
+        (out / "obj").mkdir(parents=True)
+        ov.mkdir()
+        pch_dir.mkdir()
+
+        tc.write_text(src / "hdr.h", "#pragma once\ninline int base_val() { return 11; }\n")
+        tu1 = src / "tu1.cc"
+        tu2 = src / "tu2.cc"
+        tc.write_text(tu1, '#include "hdr.h"\n#include <cstddef>\nextern "C" int f1() { return base_val() + static_cast<int>(sizeof(std::size_t) > 0); }\n')
+        tc.write_text(tu2, '#include "hdr.h"\n#include <cstdint>\nextern "C" int f2() { return base_val() + static_cast<int>(sizeof(uint32_t)); }\n')
+        tc.write_text(
+            out / "build.ninja",
+            f"rule cxx\n"
+            f"  command = {tc.CLANGXX} {gcc_flag} -std=c++23 -O0 -I../src -c $in -o $out\n"
+            f"build obj/tu1.o: cxx ../src/tu1.cc\n"
+            f"build obj/tu2.o: cxx ../src/tu2.cc\n",
+        )
+        tc.run_cmd([ninja_bin, "-C", str(out), "obj/tu1.o", "obj/tu2.o"])
+
+        def run_compile(tu: Path, extra_args: list[str], env: dict[str, str], expect_ok: bool = True):
+            r = subprocess.run(
+                [
+                    str(bins.llvmvm_ctl),
+                    "compile",
+                    "--out-dir", str(out),
+                    "--local",
+                    "--overlay-dir", str(ov),
+                    "--pch-dir", str(pch_dir),
+                    "--json",
+                    *extra_args,
+                    str(tu),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if expect_ok:
+                assert r.returncode == 0, f"compile failed: stdout={r.stdout}\nstderr={r.stderr}"
+                return json.loads(r.stdout)
+            assert r.returncode != 0, f"expected failure: stdout={r.stdout}"
+            return None
+
+        # Touch 1: lazy-skip, zero .pch files created, .seen marker created.
+        c1 = run_compile(tu1, ["--pch-mode=lazy"], base_env)
+        assert c1["files"][0]["pch"] == "lazy-skip", c1
+        assert not list(pch_dir.glob("*.pch")), "touch 1 must not emit .pch"
+        assert len(list(pch_dir.glob("*.seen"))) == 1
+
+        # Touch 2: emits and populates .pch.
+        c2 = run_compile(tu1, ["--pch-mode=lazy"], base_env)
+        assert c2["files"][0]["pch"] == "miss", c2
+        assert len(list(pch_dir.glob("*.pch"))) == 1
+
+        # Touch 3: reuses .pch.
+        c3 = run_compile(tu1, ["--pch-mode=lazy"], base_env)
+        assert c3["files"][0]["pch"] == "hit", c3
+
+        # LLVMVM_PCH_MODE=lazy applies to a distinct preamble without explicit flag.
+        env_lazy = dict(base_env)
+        env_lazy["LLVMVM_PCH_MODE"] = "lazy"
+        c4 = run_compile(tu2, [], env_lazy)
+        assert c4["files"][0]["pch"] == "lazy-skip", c4
+        assert len(list(pch_dir.glob("*.pch"))) == 1
+
+        # Invalid mode rejected cleanly.
+        run_compile(tu1, ["--pch-mode=bogus"], base_env, expect_ok=False)
+        print("16. FR-023b --pch-mode=lazy + LLVMVM_PCH_MODE + invalid mode OK")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
