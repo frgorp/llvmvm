@@ -16,6 +16,7 @@ ALL_CTORS = {
     "runtime", "helper_suite", "hyphen_test", "prio200",
     "foo_ut", "bar_ut", "baz_bt", "renamed_api",
     "split_param_test", "split_param_inst", "data_test", "abstract_tests",
+    "anon_prefix_ut",
 }
 BASE_CTORS = {"runtime", "helper_suite", "hyphen_test", "prio200"}
 
@@ -184,6 +185,17 @@ extern "C" void AbstractSuite_Test() {}
 """,
         )
 
+        # Anonymous-namespace fixture with extra suffix word (mirrors
+        # template_url_service_util_unittest.cc defining TemplateURLServiceUtilLoadTest).
+        tc.write_text(
+            tmp / "sample_widget_util_unittest.cc",
+            r"""extern "C" void log_ctor(const char* tag);
+namespace {
+__attribute__((constructor)) void ctor_anon_prefix_ut() { log_ctor("anon_prefix_ut"); }
+}
+""",
+        )
+
         tc.write_text(
             tmp / "main.cc",
             r"""#include <cstdio>
@@ -221,6 +233,7 @@ int main(int argc, char** argv) {
             "split_param_inst_unittest",
             "sample_datatest",
             "abstract_tests",
+            "sample_widget_util_unittest",
         ]
         objs = [tc.compile_cxx_bitcode(tmp / f"{n}.cc", tmp / f"{n}.o") for n in names]
 
@@ -333,6 +346,20 @@ int main(int argc, char** argv) {
             ALL_CTORS,
             extra_env=hint,
         )
+        # 5d. Anonymous-namespace suite whose stem starts with the test file stem
+        #     (e.g. SampleWidgetUtilLoadTest inside sample_widget_util_unittest.o).
+        flagfile_anon = tmp / "gtest_anon.flags"
+        tc.write_text(flagfile_anon, "--gtest_filter=SampleWidgetUtilLoadTest.Case")
+        run_case(
+            bins, manifest, tmp, "anon-fixture-prefix-flagfile", [],
+            [f"--gtest_flagfile={flagfile_anon}"],
+            BASE_CTORS | {"anon_prefix_ut"},
+        )
+        run_case(
+            bins, manifest, tmp, "anon-fixture-midword-pruned", [],
+            ["--gtest_filter=SampleWidgetUtilityTest.*"],
+            BASE_CTORS,
+        )
 
         # 6a. CLI opt-out --no-gtest-ctor-prune -> runs all ctors
         run_case(
@@ -355,7 +382,7 @@ int main(int argc, char** argv) {
         run_case(bins, manifest, tmp, "role-gpu", [], ["--type=gpu-process"], BASE_CTORS)
         run_case(bins, manifest, tmp, "role-utility", [], ["--type=utility"], BASE_CTORS)
 
-        print("PASS: m3_gtest_ctor_prune (all 25 gtest_filter, gtest_flagfile, split TEST_P & subprocess-role pruning cases verified)")
+        print("PASS: m3_gtest_ctor_prune (all 27 gtest_filter, gtest_flagfile, split TEST_P, anon prefix & subprocess-role pruning cases verified)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

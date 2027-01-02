@@ -59,6 +59,16 @@ std::string toLowerStripUnderscores(std::string_view s) {
   return out;
 }
 
+std::string stripUnderscores(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    if (c == '_') continue;
+    out.push_back(static_cast<char>(c));
+  }
+  return out;
+}
+
 // Strips trailing gtest suite suffixes (e.g. "PrefetchServiceTest" -> "prefetchservice")
 // so anonymous-namespace TEST_P suites still match "*_unittest.o" / "*_browsertest.o"
 // filenames (where "unittest" inserts "uni" before "test").
@@ -70,6 +80,7 @@ std::string deriveSuiteStem(std::string_view lower_no_underscore) {
       "pixeltest", "pixeltests",
       "perftest", "perftests",
       "apitest", "apitests",
+      "datatest", "datatests",
       "tests", "test",
   };
   for (std::string_view suf : kSuiteSuffixes) {
@@ -81,6 +92,20 @@ std::string deriveSuiteStem(std::string_view lower_no_underscore) {
     }
   }
   return {};
+}
+
+// Extracts the normalized basename stem of a test-registration object file
+// (e.g. "obj/.../template_url_service_util_unittest.o" -> "templateurlserviceutil")
+// so anonymous-namespace fixtures with an extra suffix word (e.g. "...LoadTest")
+// still match their owning translation unit.
+std::string deriveTestFileStem(std::string_view file_path) {
+  std::string_view base = util::baseName(file_path);
+  const size_t dot = base.rfind('.');
+  if (dot != std::string_view::npos) base = base.substr(0, dot);
+  std::string norm = toLowerStripUnderscores(base);
+  std::string stem = deriveSuiteStem(norm);
+  // Require >= 8 chars to avoid broad single-word stems (e.g. "sample", "util").
+  return stem.size() >= 8 ? stem : std::string{};
 }
 
 bool isTestRegistrationFile(std::string_view file_path) {
@@ -260,11 +285,17 @@ std::optional<std::unordered_set<ModuleId>> computeAllowedCtorModules(
   const auto& needles = *needles_opt;
 
   std::vector<std::string> needles_norm;
+  std::vector<std::pair<std::string, std::string>> needles_boundary;
   needles_norm.reserve(needles.size() * 2);
+  needles_boundary.reserve(needles.size());
   for (const auto& n : needles) {
+    std::string orig_no_us = stripUnderscores(n);
     std::string norm = toLowerStripUnderscores(n);
     std::string stem = deriveSuiteStem(norm);
-    if (!norm.empty()) needles_norm.push_back(std::move(norm));
+    if (!norm.empty()) {
+      needles_boundary.emplace_back(norm, std::move(orig_no_us));
+      needles_norm.push_back(std::move(norm));
+    }
     if (!stem.empty()) needles_norm.push_back(std::move(stem));
   }
 
@@ -277,6 +308,20 @@ std::optional<std::unordered_set<ModuleId>> computeAllowedCtorModules(
       if (!n.empty() && path_norm.find(n) != std::string::npos) {
         matched = true;
         break;
+      }
+    }
+    if (!matched) {
+      const std::string file_stem = deriveTestFileStem(path);
+      if (!file_stem.empty()) {
+        for (const auto& [lower_n, orig_no_us] : needles_boundary) {
+          if (!lower_n.starts_with(file_stem)) continue;
+          if (orig_no_us.size() == file_stem.size() ||
+              std::isupper(static_cast<unsigned char>(orig_no_us[file_stem.size()])) ||
+              std::isdigit(static_cast<unsigned char>(orig_no_us[file_stem.size()]))) {
+            matched = true;
+            break;
+          }
+        }
       }
     }
     if (matched) {
