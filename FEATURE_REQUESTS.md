@@ -393,3 +393,22 @@ Compiling a single `.cc` edit at `--opt=0` for fast iterative hotswapping curren
 ### Acceptance Criteria
 - Hotswapping an `-O0`-compiled candidate over an `-O2`-compiled baseline module containing multiple distinct template instantiations of the same base class name succeeds without false `struct_layout` ABI rejection (while real struct field/size edits are still caught!).
 - Hotswapping an `-O0`-compiled candidate with an abstract base class constructor whose `-O2` baseline elided the abstract `_ZTV` symbol succeeds cleanly in an integration test.
+
+---
+
+## FR-021: Eager Build-Overlapped Warmset Preload (`--exclude-dirty`)
+
+- **Status:** Open
+- **Priority:** High
+
+### Problem
+After an ABI-breaking header or IDL edit, distributed builds fan out compilation across remote workers for 40–200s while local CPU cores sit mostly idle, and then the developer/agent pays another 20–53s serially waiting for test zygotes or direct launchers to boot and preload ~22k modules — even though ~99% of those warmset modules are completely untouched by the edit.
+
+### Proposed Design
+1. **Exclude-dirty preloading (`--exclude-dirty <tsv_path>`):** Allow `llvmvm zygote` and direct launcher warmset preload (`--warmset`) to skip any module listed in a dirty-objects file (generated in `<0.5s` from a dry-run before the distributed build starts), preloading the untouched `warmset \ D_dirty` (~99% of modules) on idle local cores (optionally with bounded concurrency / low priority via `--preload-threads <N>`) **in parallel** with the remote build.
+2. **Post-build incremental top-up:** As soon as the build finishes and reindexes, invoke `llvmvm-ctl warmset-preload` (FR-007a) on just the freshly built `D_dirty ∩ warmset` subset (~1% of modules, `<1s`) and begin running tests or entering `main()` with zero stale ABI/vtable state.
+3. **Optional pre-`main()` wait barrier for direct launchers (`--wait-ready-rpc`):** Let direct interactive apps preload `warmset \ D_dirty` eagerly during the build and pause right before static constructors/`main()` until signaled by `build-objs`, hiding ~15–20s of cold boot behind the build.
+
+### Acceptance Criteria
+- Starting a zygote with `--exclude-dirty <file>` skips loading listed dirty modules during initial preload, then cleanly loads their freshly rebuilt versions via `warmset-preload` / lazy resolution after the build completes with zero stale ABI usage.
+- Integration test verifying overlapping preload + header ABI change produces updated struct/behavior results with zero restart.
