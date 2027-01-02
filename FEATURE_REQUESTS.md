@@ -354,3 +354,42 @@ Workflows spanning multiple test suites (e.g., `components_unittests` + `browser
 - Multi-process warmset recording produces compact files and merges cleanly in `<1s`.
 - `LLVMVM_PROFILE=1` prints per-worker timing and JIT delta breakdowns for forked test workers.
 - Integration tests covering descendant bitset learning, compact warmset export, and fast stale sweep correctness (never missing an edit between runs).
+
+---
+
+## FR-019: Persistent Learned Warmset Save (`--save-warmset`) & Ninja Escaping / Log-Truncation Guards
+
+- **Status:** In Progress
+- **Priority:** High
+
+### Problem
+1. `--learn-descendants` / `--auto-grow-warmset` currently updates only the resident zygote in memory, so restarting a zygote requires repeating the learning runs (~45s on large multi-process binaries) instead of booting directly into the learned multi-role warmset.
+2. Large real-world build graphs can contain file paths with spaces or Ninja metacharacters (`$`, `:`) and truncated `.ninja_log` files; `build-objs --lazy-dirty` must escape paths in generated phony wrappers and fail closed when `.ninja_log` is truncated (`>100` `command line not found in log` lines) rather than cascading across tens of thousands of clean targets.
+
+### Proposed Design
+1. Add `--save-warmset <path>` to `llvmvm zygote`: whenever descendant or auto-grow absorption adds new modules, atomically write (`tmp.<pid>` + `rename`) the merged compact `LLVMWS01` warmset (excluding test-registration files) to `<path>` (safely supporting `--save-warmset` pointing to the same path as `--warmset`).
+2. Escape `$`, spaces, and `:` via `escapeNinjaPath()` in all generated `subninja` and phony wrapper lines in `build-objs`, and add a fail-closed `.ninja_log` truncation guard (`>100` missing-log explain lines) in `--lazy-dirty`.
+
+### Acceptance Criteria
+- Fresh zygote booted with a warmset saved by `--save-warmset` executes the first request with `bc=0` lazy loads.
+- `m1_build_objs.py` verifies space-in-path Phase 1 and Phase 2 targets under `--lazy-dirty`.
+
+---
+
+## FR-020: Template-Safe `MetadataStore` ABI Validation & Fast `--opt=0`/`-O1` Hotswap Compatibility
+
+- **Status:** Open
+- **Priority:** High
+
+### Problem
+Compiling a single `.cc` edit at `--opt=0` for fast iterative hotswapping currently hits two false rejections on large C++ template-heavy codebases (forcing expensive cold fallbacks):
+1. **LLVM IR struct-name suffix collisions (`metadata_store.cpp`):** Clang emits distinct instantiations of a C++ class template under numbered LLVM IR struct names (`%class.Foo`, `%class.Foo.1`, `%class.Foo.2`). When `-O0` vs `-O2` emits instantiations in a different order and suffix stripping collapses them onto one base name (`Foo`), `MetadataStore::diff()` compares two unrelated template instantiations (e.g. `24 bytes` vs `8 bytes`) and falsely rejects an identical-ABI edit as a breaking `struct_layout` change.
+2. **Unreferenced abstract-base `_ZTV` vtable symbols under `--opt=0`:** At `-O2`, Clang devirtualizes/elides constructor vtable stores to abstract base classes, so those `_ZTV` symbols never appear in the baseline bitcode manifest. Compiling a swap candidate at `--opt=0` can re-emit external references to those abstract-base `_ZTV` symbols, causing ORC `Symbols not found` during live hotswap.
+
+### Proposed Design
+1. **Disambiguate LLVM template-instantiation struct suffixes in `MetadataStore`:** Track full candidate struct layout sets (or preserve per-instantiation identity / skip cross-instantiation collisions when a base type name maps to multiple distinct struct layouts within the same module, while still catching genuine layout changes on unique non-colliding types and globals/vtables).
+2. **Handle abstract-base `_ZTV` refs on `--opt=0` swaps (and evaluate `--opt=1` fast compile):** Audit why `--opt=0` references missing `_ZTV` symbols from uninlined base constructors; either provide a safe swap-time resolution/stub path (or dead-store DCE / lightweight IR pass before codegen in `compileModuleForSwap` when `swap_opt == 0`) or default fast compiles cleanly so live hotswap succeeds 100% reliably across template-heavy modules.
+
+### Acceptance Criteria
+- Hotswapping an `-O0`-compiled candidate over an `-O2`-compiled baseline module containing multiple distinct template instantiations of the same base class name succeeds without false `struct_layout` ABI rejection (while real struct field/size edits are still caught!).
+- Hotswapping an `-O0`-compiled candidate with an abstract base class constructor whose `-O2` baseline elided the abstract `_ZTV` symbol succeeds cleanly in an integration test.
