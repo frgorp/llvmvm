@@ -89,6 +89,7 @@ struct WarmsetPreloadStats {
   size_t materialized_modules = 0;  // Matched modules whose LinkGraph was added
   size_t linked_modules = 0;        // Loaded modules emitted to SymbolState::Ready
   size_t upgraded_slots = 0;        // Trampoline slots now bypassing their lazy stub
+  size_t excluded_modules = 0;      // Modules fenced off by --exclude-dirty
   size_t skipped_errors = 0;        // Modules/symbols skipped because they failed or vanished
   double elapsed_ms = 0.0;
 };
@@ -233,6 +234,18 @@ class JITEngine {
   void setDescendantTracker(DescendantModuleTracker* tracker);
   // Recompiles out-of-date object files right before they are loaded. Not owned.
   void setDemandCompiler(DemandCompiler* compiler);
+
+  // FR-021 build-overlapped warmset preload fence & safe in-place manifest reload:
+  // Fences off manifest modules matching `dirty_rel_objs` (plus clean modules with direct
+  // non-function dependencies on them) without polluting ORC with Failed symbols.
+  size_t setExcludedDirtyObjects(const std::unordered_set<std::string>& dirty_rel_objs);
+  void clearExcludedDirtyObjects();
+  bool hasExcludedDirtyObjects() const;
+  size_t excludedDirtyModuleCount() const;
+  // Verifies all loaded/referenced ModuleIds preserve their canonical_id in `new_manifest`,
+  // swaps manifest state in-place, and clears any active exclusion fence. Pre-fork only.
+  Error reloadManifest(const index::ManifestReader* new_manifest,
+                       const std::string& manifest_path);
 
   // Resolves a preloaded base or overlay object path back to its canonical module ID
   // (e.g. for `-g0` hotswaps of overlay or thin-archive `.o` files).

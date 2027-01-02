@@ -514,8 +514,20 @@ Error LLVMVM::startPassiveControlServer() {
   server->setPreloadWarmsetCallback(
       [this](const std::vector<std::string>& paths,
              const std::vector<std::string>& modules,
-             const std::vector<std::string>& symbols)
+             const std::vector<std::string>& symbols,
+             bool reload_manifest)
           -> Result<hotswap::WarmsetPreloadSummary> {
+        bool manifest_reloaded = false;
+        const bool should_reload = reload_manifest || dirty_fence_active_;
+        if (should_reload) {
+          if (!cfg_.manifest_path.empty()) {
+            if (auto rerr = reloadManifest(); rerr) return rerr;
+            manifest_reloaded = true;
+          } else {
+            clearExcludedDirtyObjects();
+          }
+        }
+
         std::vector<std::string> expanded_files;
         std::error_code ec;
         for (const auto& p : paths) {
@@ -530,19 +542,32 @@ Error LLVMVM::startPassiveControlServer() {
         if (!expanded_files.empty()) {
           if (auto err = mergeWarmsetFiles(expanded_files, ws); err) return err;
         }
-        if (!modules.empty()) {
-          std::unordered_set<std::string> seen(ws.module_canonical_ids.begin(),
-                                               ws.module_canonical_ids.end());
-          for (const auto& m : modules) {
-            if (seen.insert(m).second) ws.module_canonical_ids.push_back(m);
-          }
+        std::unordered_set<std::string> seen_mods(ws.module_canonical_ids.begin(),
+                                                  ws.module_canonical_ids.end());
+        std::unordered_set<std::string> seen_syms(ws.resolved_symbols.begin(),
+                                                  ws.resolved_symbols.end());
+        for (const auto& m : modules) {
+          if (seen_mods.insert(m).second) ws.module_canonical_ids.push_back(m);
         }
-        if (!symbols.empty()) {
-          std::unordered_set<std::string> seen(ws.resolved_symbols.begin(),
-                                               ws.resolved_symbols.end());
-          for (const auto& s : symbols) {
-            if (seen.insert(s).second) ws.resolved_symbols.push_back(s);
+        for (const auto& s : symbols) {
+          if (seen_syms.insert(s).second) ws.resolved_symbols.push_back(s);
+        }
+        // Automatically top up any modules deferred during --exclude-dirty preload even
+        // when the caller invokes `warmset-preload --reload-manifest` without repeating paths.
+        if (!dirty_fence_active_ &&
+            (!deferred_overlapped_warmset_.module_canonical_ids.empty() ||
+             !deferred_overlapped_warmset_.resolved_symbols.empty())) {
+          for (const auto& m : deferred_overlapped_warmset_.module_canonical_ids) {
+            if (seen_mods.insert(m).second) ws.module_canonical_ids.push_back(m);
           }
+          for (const auto& s : deferred_overlapped_warmset_.resolved_symbols) {
+            if (seen_syms.insert(s).second) ws.resolved_symbols.push_back(s);
+          }
+          deferred_overlapped_warmset_ = {};
+        }
+
+        if (ws.module_canonical_ids.empty() && ws.resolved_symbols.empty()) {
+          return hotswap::WarmsetPreloadSummary{0, 0, 0, 0, 0, 0, 0.0, manifest_reloaded};
         }
         auto st_res = preloadWarmsetData(ws);
         if (!st_res.ok()) return st_res.error();
@@ -550,7 +575,7 @@ Error LLVMVM::startPassiveControlServer() {
         return hotswap::WarmsetPreloadSummary{
             s.requested_modules,    s.matched_modules, s.materialized_modules,
             s.linked_modules,       s.upgraded_slots,  s.skipped_errors,
-            s.elapsed_ms,
+            s.elapsed_ms,           manifest_reloaded,
         };
       });
   if (auto err = server->startPassive(); err) return err;
@@ -1058,12 +1083,93 @@ Result<jit::WarmsetPreloadStats> LLVMVM::preloadWarmsetFiles(
   if (auto err = initialize(); err) return err;
   jit::WarmsetData ws;
   if (auto err = mergeWarmsetFiles(paths, ws); err) return err;
-  return jit_->preloadWarmset(ws);
+  return preloadWarmsetData(ws);
 }
 
 Result<jit::WarmsetPreloadStats> LLVMVM::preloadWarmsetData(const jit::WarmsetData& ws) {
   if (auto err = initialize(); err) return err;
+  if (dirty_fence_active_) {
+    std::unordered_set<std::string> seen_mods(
+        deferred_overlapped_warmset_.module_canonical_ids.begin(),
+        deferred_overlapped_warmset_.module_canonical_ids.end());
+    for (const auto& m : ws.module_canonical_ids) {
+      if (seen_mods.insert(m).second) {
+        deferred_overlapped_warmset_.module_canonical_ids.push_back(m);
+      }
+    }
+    std::unordered_set<std::string> seen_syms(
+        deferred_overlapped_warmset_.resolved_symbols.begin(),
+        deferred_overlapped_warmset_.resolved_symbols.end());
+    for (const auto& s : ws.resolved_symbols) {
+      if (seen_syms.insert(s).second) {
+        deferred_overlapped_warmset_.resolved_symbols.push_back(s);
+      }
+    }
+  }
   return jit_->preloadWarmset(ws);
+}
+
+Result<size_t> LLVMVM::setExcludedDirtyObjectsFromFile(const std::string& path) {
+  if (auto err = initialize(); err) return err;
+  std::ifstream in(path);
+  if (!in) {
+    return Error::make(ErrorCode::IOError,
+                       "failed to open --exclude-dirty file '" + path + "'");
+  }
+  std::unordered_set<std::string> dirty_rel_objs;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::string_view sv = util::trim(line);
+    if (sv.empty() || sv.front() == '#') continue;
+    if (size_t tab = sv.find('\t'); tab != std::string_view::npos) {
+      sv = util::trim(sv.substr(0, tab));
+    }
+    if (sv.empty()) continue;
+    std::string norm = util::normalizePath(sv);
+    while (norm.starts_with("./")) norm.erase(0, 2);
+    if (!norm.empty()) dirty_rel_objs.insert(std::move(norm));
+  }
+  size_t fenced = jit_->setExcludedDirtyObjects(dirty_rel_objs);
+  dirty_fence_active_ = !dirty_rel_objs.empty();
+  return fenced;
+}
+
+void LLVMVM::clearExcludedDirtyObjects() {
+  dirty_fence_active_ = false;
+  if (jit_) jit_->clearExcludedDirtyObjects();
+}
+
+Error LLVMVM::reloadManifest() {
+  if (!initialized_) {
+    return Error::make(ErrorCode::InternalError, "reloadManifest: VM not initialized");
+  }
+  if (cfg_.manifest_path.empty()) {
+    return Error::make(ErrorCode::InvalidArgument, "reloadManifest: no manifest path configured");
+  }
+  struct stat st {};
+  const bool has_st = (stat(cfg_.manifest_path.c_str(), &st) == 0);
+
+  auto new_manifest = std::make_unique<index::ManifestReader>();
+  if (auto err = new_manifest->open(cfg_.manifest_path); err) return err;
+
+  if (auto err = jit_->reloadManifest(new_manifest.get(), cfg_.manifest_path); err) {
+    return err;
+  }
+
+  if (demand_compiler_) {
+    demand_compiler_->setManifest(new_manifest.get());
+  }
+  manifest_ = std::move(new_manifest);
+  if (has_st) {
+    manifest_stat_valid_ = true;
+    manifest_mtime_sec_ = static_cast<int64_t>(st.st_mtim.tv_sec);
+    manifest_mtime_nsec_ = static_cast<int64_t>(st.st_mtim.tv_nsec);
+    manifest_file_size_ = static_cast<int64_t>(st.st_size);
+  }
+  dirty_fence_active_ = false;
+  ++manifest_reload_count_;
+  return Error::success();
 }
 
 jit::WarmsetData LLVMVM::descendantWarmset(const std::unordered_set<ModuleId>& modules) const {

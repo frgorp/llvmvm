@@ -398,7 +398,7 @@ Compiling a single `.cc` edit at `--opt=0` for fast iterative hotswapping curren
 
 ## FR-021: Eager Build-Overlapped Warmset Preload (`--exclude-dirty`)
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** High
 
 ### Problem

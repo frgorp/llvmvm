@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -52,6 +53,7 @@
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/MC/TargetRegistry.h>
+#include <llvm/Object/ObjectFile.h>
 #include <llvm/Passes/OptimizationLevel.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/Alignment.h>
@@ -2231,6 +2233,11 @@ struct JITEngine::Impl {
           if (owner_->manifest_ && owner_->manifest_->isOpen()) {
             if (auto res = owner_->manifest_->lookupSymbol(orig)) {
               if (!owner_->isModuleAlreadyLoaded(res->module_id)) {
+                if (owner_->isModuleExcluded(res->module_id)) {
+                  return llvm::make_error<llvm::StringError>(
+                      "ManifestDefGenerator: module excluded by dirty fence",
+                      llvm::inconvertibleErrorCode());
+                }
                 if (queued_mods.insert(res->module_id).second) {
                   mods_to_materialize.push_back(res->module_id);
                 }
@@ -2274,6 +2281,11 @@ struct JITEngine::Impl {
                 }
               }
 
+              if (owner_->isModuleExcluded(res->module_id)) {
+                return llvm::make_error<llvm::StringError>(
+                    "ManifestDefGenerator: module excluded by dirty fence",
+                    llvm::inconvertibleErrorCode());
+              }
               if (queued_mods.insert(res->module_id).second) {
                 mods_to_materialize.push_back(res->module_id);
               }
@@ -2308,9 +2320,15 @@ struct JITEngine::Impl {
             if (!sec_mods.empty()) {
               has_sec = true;
               for (ModuleId mid : sec_mods) {
-                if (!owner_->isModuleAlreadyLoaded(mid) &&
-                    queued_mods.insert(mid).second) {
-                  mods_to_materialize.push_back(mid);
+                if (!owner_->isModuleAlreadyLoaded(mid)) {
+                  if (owner_->isModuleExcluded(mid)) {
+                    return llvm::make_error<llvm::StringError>(
+                        "ManifestDefGenerator: custom section module excluded by dirty fence",
+                        llvm::inconvertibleErrorCode());
+                  }
+                  if (queued_mods.insert(mid).second) {
+                    mods_to_materialize.push_back(mid);
+                  }
                 }
               }
             }
@@ -3282,6 +3300,14 @@ struct JITEngine::Impl {
       }
     }
 
+    // FR-021 Layer 1 exclusion fence: BEFORE touching metadata, custom sections, symbol
+    // claims, or obj_layer_->add, run memoized BFS over the transitive non-function dep
+    // closure (vtable/RTTI/global/TLS/custom section/native ELF). Skipping here prevents
+    // ORC from ever marking clean symbols as Failed, even across 2+ hops!
+    if (auto err = checkTransitiveDirtyExclusion(module_id, canonical_mod_id, ext_by_name); err) {
+      return err;
+    }
+
     // Register (or defer) module metadata before acquiring sym_claim_mu_.
     if (metadata_ && deferred_opt) {
       bool counts_changed = false;
@@ -3820,11 +3846,27 @@ struct JITEngine::Impl {
 
     {
       std::lock_guard<std::mutex> lock(mod_mu_);
+      auto abortClaimed = [&]() {
+        for (ModuleId c : claimed_bitcode) {
+          auto& cst = mod_states_[c];
+          cst.state = ModLoadState::NotLoaded;
+          cst.last_error = Error::success();
+        }
+        mod_cv_.notify_all();
+      };
       for (ModuleId mid : mods) {
         if (!seen.insert(mid).second) continue;
+        if (isModuleExcluded(mid)) {
+          abortClaimed();
+          return Error::make(ErrorCode::Unsupported, "module excluded by dirty fence");
+        }
         auto& st = mod_states_[mid];
         if (st.state == ModLoadState::Loaded) continue;
-        if (st.state == ModLoadState::Failed) return st.last_error;
+        if (st.state == ModLoadState::Failed) {
+          Error err = st.last_error;
+          abortClaimed();
+          return err;
+        }
         if (st.state == ModLoadState::Loading) {
           if (st.loading_tid != std::this_thread::get_id()) {
             native_or_wait.push_back(mid);
@@ -3833,6 +3875,7 @@ struct JITEngine::Impl {
         }
         auto desc_opt = manifest_->getModule(mid);
         if (!desc_opt) {
+          abortClaimed();
           return Error::make(ErrorCode::NotFound,
                              "ModuleId " + std::to_string(mid) +
                                  " not found in manifest");
@@ -3946,8 +3989,14 @@ struct JITEngine::Impl {
           std::lock_guard<std::mutex> lock(mod_mu_);
           auto& st = mod_states_[mid];
           if (mod_err) {
-            st.state = ModLoadState::Failed;
-            st.last_error = mod_err;
+            if (mod_err.code == ErrorCode::Unsupported &&
+                has_excluded_dirty_.load(std::memory_order_acquire)) {
+              st.state = ModLoadState::NotLoaded;
+              st.last_error = Error::success();
+            } else {
+              st.state = ModLoadState::Failed;
+              st.last_error = mod_err;
+            }
             if (!first_err) first_err = mod_err;
           } else {
             st.state = ModLoadState::Loaded;
@@ -3972,6 +4021,9 @@ struct JITEngine::Impl {
       return Error::make(ErrorCode::InvalidArgument,
                          "materializeModule: no open manifest");
     }
+    if (isModuleExcluded(module_id)) {
+      return Error::make(ErrorCode::Unsupported, "module excluded by dirty fence");
+    }
 
     // Per-module once-guard preventing duplicate concurrent loads without global deadlock.
     {
@@ -3994,8 +4046,14 @@ struct JITEngine::Impl {
       std::lock_guard<std::mutex> lock(mod_mu_);
       auto& st = mod_states_[module_id];
       if (err) {
-        st.state = ModLoadState::Failed;
-        st.last_error = err;
+        if (err.code == ErrorCode::Unsupported &&
+            has_excluded_dirty_.load(std::memory_order_acquire)) {
+          st.state = ModLoadState::NotLoaded;
+          st.last_error = Error::success();
+        } else {
+          st.state = ModLoadState::Failed;
+          st.last_error = err;
+        }
       } else {
         st.state = ModLoadState::Loaded;
         st.bitcode_ctors = std::move(ctors);
@@ -4760,21 +4818,26 @@ struct JITEngine::Impl {
     return upgraded;
   }
 
-  bool preloadModule(ModuleId mid) {
+  enum class PreloadModOutcome { Loaded, Excluded, Failed };
+
+  PreloadModOutcome preloadModule(ModuleId mid) {
     auto err = materializeModule(mid);
-    if (!err) return true;
-    if (cfg_.verbose) {
+    if (!err) return PreloadModOutcome::Loaded;
+    const bool excluded = (err.code == ErrorCode::Unsupported &&
+                           has_excluded_dirty_.load(std::memory_order_acquire));
+    if (cfg_.verbose && !excluded) {
       std::fprintf(stderr, "[llvmvm:warmset] skipping module %u: %s\n", mid,
                    err.message.c_str());
     }
     if (err.code != ErrorCode::LinkError) {
-      // Possibly transient (e.g. mid-rebuild): let forked children retry on demand.
+      // Possibly transient (e.g. mid-rebuild) or deferred by --exclude-dirty: let post-build
+      // top-up or forked children load it cleanly on demand.
       std::lock_guard<std::mutex> lock(mod_mu_);
       auto& ms = mod_states_[mid];
       ms.state = ModLoadState::NotLoaded;
       ms.last_error = Error::success();
     }
-    return false;
+    return excluded ? PreloadModOutcome::Excluded : PreloadModOutcome::Failed;
   }
 
   // True if `desc` needs no codegen: a native object, or bitcode already in the ObjectCache.
@@ -4912,6 +4975,10 @@ struct JITEngine::Impl {
         if (!desc || !wanted.erase(desc->canonical_id)) continue;
         ++matched_total;
         if (already_loaded.count(mid)) continue;  // Already materialized in a prior preload.
+        if (isModuleExcluded(mid)) {
+          ++st.excluded_modules;
+          continue;
+        }
         mods.push_back(mid);
         std::string base_path = baseModuleSourceFile(*desc);
         if (already_stamped_bases.count(base_path)) continue;
@@ -4937,6 +5004,7 @@ struct JITEngine::Impl {
     constexpr size_t kBlock = 64;
     constexpr uint32_t kMaxLinkWorkers = 4;
     std::atomic<size_t> materialized{0};
+    std::atomic<size_t> excluded_runtime{0};
     if (!mods.empty()) {
       parallelFor(
           (mods.size() + kBlock - 1) / kBlock,
@@ -4944,7 +5012,12 @@ struct JITEngine::Impl {
             const size_t end = std::min(mods.size(), (b + 1) * kBlock);
             std::vector<llvm::orc::SymbolStringPtr> probes;
             for (size_t i = b * kBlock; i < end; ++i) {
-              if (!preloadModule(mods[i])) continue;
+              PreloadModOutcome outcome = preloadModule(mods[i]);
+              if (outcome == PreloadModOutcome::Excluded) {
+                excluded_runtime.fetch_add(1, std::memory_order_relaxed);
+                continue;
+              }
+              if (outcome != PreloadModOutcome::Loaded) continue;
               materialized.fetch_add(1, std::memory_order_relaxed);
               std::lock_guard<std::mutex> lock(mod_mu_);
               if (const auto& p = mod_states_[mods[i]].probe_sym) probes.push_back(p);
@@ -4953,7 +5026,9 @@ struct JITEngine::Impl {
           });
     }
     st.materialized_modules = materialized.load(std::memory_order_relaxed);
-    st.skipped_errors += mods.size() - st.materialized_modules;
+    const size_t runtime_excl = excluded_runtime.load(std::memory_order_relaxed);
+    st.excluded_modules += runtime_excl;
+    st.skipped_errors += mods.size() - st.materialized_modules - runtime_excl;
     drainPendingCustomSectionTriggers();
     const double link_ms = elapsedMs(t0) - compile_ms;
 
@@ -4978,11 +5053,17 @@ struct JITEngine::Impl {
     // 5. Create canonical stubs for recorded functions, then bypass all linked lazy stubs.
     const SlotId implied_end = trampolines_->slotCount();
     if (!ws.resolved_symbols.empty()) {
+      const bool fence_on = has_excluded_dirty_.load(std::memory_order_acquire);
       std::vector<llvm::orc::SymbolStringPtr> canon;
       llvm::DenseSet<llvm::orc::SymbolStringPtr> seen;
       canon.reserve(ws.resolved_symbols.size());
       for (const auto& name : ws.resolved_symbols) {
         if (name.empty()) continue;
+        if (fence_on) {
+          if (auto sres = manifest_->lookupSymbol(name)) {
+            if (isModuleExcluded(sres->module_id)) continue;
+          }
+        }
         auto sym = es_->intern(name);
         if (seen.insert(sym).second) canon.push_back(std::move(sym));
       }
@@ -4995,7 +5076,9 @@ struct JITEngine::Impl {
 
     // 6. Linking may have pulled in newly loaded modules outside the warmset. Their files
     //    were stamped only now, so treat any modified since we started as already stale.
+    //    Also filter out any pre-stamped entries whose modules were deferred/unloaded.
     bool stale = false;
+    std::unordered_set<std::string> newly_loaded_bases;
     {
       std::vector<ModuleId> newly_loaded;
       {
@@ -5010,6 +5093,7 @@ struct JITEngine::Impl {
         auto desc = manifest_->getModule(mid);
         if (!desc) continue;
         std::string base_path = baseModuleSourceFile(*desc);
+        newly_loaded_bases.insert(base_path);
         if (already_stamped_bases.count(base_path)) continue;
         auto [it, inserted] = stamps.try_emplace(base_path);
         if (!inserted) continue;
@@ -5023,8 +5107,9 @@ struct JITEngine::Impl {
     {
       std::lock_guard<std::mutex> lock(preload_mu_);
       preload_raced_with_writer_ |= stale;
-      preloaded_files_.reserve(preloaded_files_.size() + stamps.size());
+      preloaded_files_.reserve(preloaded_files_.size() + newly_loaded_bases.size());
       for (auto& kv : stamps) {
+        if (!newly_loaded_bases.count(kv.second.base_path)) continue;
         if (already_stamped_bases.insert(kv.second.base_path).second) {
           preloaded_files_.push_back(std::move(kv.second));
         }
@@ -5456,11 +5541,383 @@ struct JITEngine::Impl {
     }
   }
 
+  // FR-021 build-overlapped warmset preload fence & safe manifest reload helpers.
+  bool isModuleExcluded(ModuleId mid) const {
+    if (!has_excluded_dirty_.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lock(exclude_mu_);
+    return excluded_dirty_modules_.contains(mid);
+  }
+
+  bool isModuleCleanVerified(ModuleId mid) const {
+    std::lock_guard<std::mutex> lock(exclude_mu_);
+    return clean_verified_modules_.contains(mid);
+  }
+
+  void addExcludedModule(ModuleId mid) {
+    std::lock_guard<std::mutex> lock(exclude_mu_);
+    clean_verified_modules_.erase(mid);
+    excluded_dirty_modules_.insert(mid);
+    has_excluded_dirty_.store(true, std::memory_order_release);
+  }
+
+  // Memoized BFS over transitive non-function dependencies (vtable/RTTI/global/TLS/custom
+  // sections/native ELF) starting from `root_mid`. Never holds exclude_mu_ or mod_mu_ across
+  // I/O or codegen. Backtracks witness paths into excluded_dirty_modules_ on any dirty hit,
+  // or memoizes the entire closed clean component into clean_verified_modules_.
+  Error checkTransitiveDirtyExclusion(
+      ModuleId root_mid,
+      const std::string& root_canonical_id,
+      const llvm::DenseMap<llvm::StringRef, llvm::jitlink::Symbol*>& root_exts) {
+    if (!has_excluded_dirty_.load(std::memory_order_acquire) ||
+        root_mid == kInvalidModuleId || !manifest_ || !manifest_->isOpen()) {
+      return Error::success();
+    }
+    if (isModuleExcluded(root_mid)) {
+      return Error::make(ErrorCode::Unsupported, "module excluded by dirty fence");
+    }
+    if (isModuleCleanVerified(root_mid)) {
+      return Error::success();
+    }
+
+    const bool allow_lazy_stubs =
+        cfg_.tier_policy == TierPolicy::Tier1Only &&
+        cfg_.interpret_filter_regex.empty();
+
+    std::unordered_map<ModuleId, ModuleId> parent;
+    parent[root_mid] = kInvalidModuleId;
+    std::deque<ModuleId> queue;
+    std::vector<ModuleId> visited_order;
+    visited_order.push_back(root_mid);
+
+    auto markWitnessPathExcluded = [&](ModuleId tail) {
+      ModuleId cur = tail;
+      while (cur != kInvalidModuleId) {
+        addExcludedModule(cur);
+        auto pit = parent.find(cur);
+        cur = (pit == parent.end()) ? kInvalidModuleId : pit->second;
+      }
+    };
+
+    auto considerDep = [&](ModuleId cur_mid, ModuleId dep_mid, std::string_view reason) -> Error {
+      if (dep_mid == cur_mid || dep_mid == kInvalidModuleId) return Error::success();
+      if (isModuleExcluded(dep_mid)) {
+        markWitnessPathExcluded(cur_mid);
+        return Error::make(ErrorCode::Unsupported,
+                           "deferred module '" + root_canonical_id +
+                               "' (transitive non-function dep '" + std::string(reason) +
+                               "' on excluded dirty module)");
+      }
+      if (isModuleAlreadyLoaded(dep_mid) || isModuleCleanVerified(dep_mid) ||
+          parent.contains(dep_mid)) {
+        return Error::success();
+      }
+      parent[dep_mid] = cur_mid;
+      queue.push_back(dep_mid);
+      visited_order.push_back(dep_mid);
+      return Error::success();
+    };
+
+    auto inspectExtSym = [&](ModuleId cur_mid, std::string_view sv) -> Error {
+      if (sv.empty()) return Error::success();
+      if (shims_ && shims_->lookupRuntimeShim(sv)) return Error::success();
+
+      if (sv.starts_with("__emutls_v.") || sv.starts_with("__emutls_t.")) {
+        std::string_view orig = sv.substr(11);
+        if (auto mres = manifest_->lookupSymbol(orig)) {
+          return considerDep(cur_mid, mres->module_id, sv);
+        }
+        return Error::success();
+      }
+
+      if (sv.starts_with("__start_") || sv.starts_with("__stop_")) {
+        std::string_view sec = sv.starts_with("__start_") ? sv.substr(8) : sv.substr(7);
+        for (ModuleId smid : manifest_->getCustomSectionModules(sec)) {
+          if (auto err = considerDep(cur_mid, smid, sv); err) return err;
+        }
+        return Error::success();
+      }
+
+      std::string_view query = sv;
+      size_t ver_pos = query.find("$llvmvm_v");
+      const bool is_versioned = (ver_pos != std::string_view::npos);
+      if (is_versioned) query = query.substr(0, ver_pos);
+
+      if (auto mres = manifest_->lookupSymbol(query)) {
+        if (mres->module_id == cur_mid) return Error::success();
+        const bool is_lazy_eligible_fn =
+            !is_versioned && allow_lazy_stubs &&
+            (mres->kind == SymbolKind::Function ||
+             (mres->kind == SymbolKind::Alias &&
+              (mres->flags & index::kSymFlagFunction) != 0)) &&
+            !isModuleNativeElf(mres->module_id);
+        if (!is_lazy_eligible_fn) {
+          return considerDep(cur_mid, mres->module_id, query);
+        }
+      }
+      return Error::success();
+    };
+
+    for (const auto& [ext_name, ext_sym] : root_exts) {
+      (void)ext_sym;
+      if (auto err = inspectExtSym(root_mid, std::string_view(ext_name.data(), ext_name.size()));
+          err) {
+        return err;
+      }
+    }
+
+    while (!queue.empty()) {
+      const ModuleId cur = queue.front();
+      queue.pop_front();
+      if (isModuleExcluded(cur)) {
+        markWitnessPathExcluded(cur);
+        return Error::make(ErrorCode::Unsupported,
+                           "deferred module '" + root_canonical_id +
+                               "' (transitive dep marked excluded)");
+      }
+      if (isModuleAlreadyLoaded(cur) || isModuleCleanVerified(cur)) continue;
+
+      auto desc_opt = manifest_->getModule(cur);
+      if (!desc_opt) {
+        markWitnessPathExcluded(cur);
+        return Error::make(ErrorCode::Unsupported,
+                           "deferred module '" + root_canonical_id +
+                               "' (missing manifest descriptor during dirty fence BFS)");
+      }
+
+      std::unique_ptr<llvm::MemoryBuffer> owned_buf;
+      if (desc_opt->kind == index::ManifestModuleKind::NativeElf) {
+        auto raw_res = readModuleRawBytes(*desc_opt);
+        if (!raw_res.ok()) {
+          markWitnessPathExcluded(cur);
+          return Error::make(ErrorCode::Unsupported,
+                             "deferred module '" + root_canonical_id +
+                                 "' (failed reading transitive dep '" + desc_opt->canonical_id +
+                                 "')");
+        }
+        owned_buf = std::move(raw_res.value());
+      } else {
+        if (auto hit = tryLoadCachedBitcodeFast(*desc_opt)) {
+          owned_buf = std::move(hit->object_buffer);
+        } else {
+          auto comp_res = compileOrLoadCachedBitcode(*desc_opt);
+          if (!comp_res.ok()) {
+            markWitnessPathExcluded(cur);
+            return Error::make(ErrorCode::Unsupported,
+                               "deferred module '" + root_canonical_id +
+                                   "' (failed compiling transitive dep '" +
+                                   desc_opt->canonical_id + "')");
+          }
+          owned_buf = std::move(comp_res.value().object_buffer);
+        }
+      }
+
+      auto obj_or_err = llvm::object::ObjectFile::createObjectFile(owned_buf->getMemBufferRef());
+      if (!obj_or_err) {
+        llvm::consumeError(obj_or_err.takeError());
+        markWitnessPathExcluded(cur);
+        return Error::make(ErrorCode::Unsupported,
+                           "deferred module '" + root_canonical_id +
+                               "' (failed inspecting ELF deps of '" + desc_opt->canonical_id +
+                               "')");
+      }
+
+      for (const auto& sym : (*obj_or_err)->symbols()) {
+        auto flags_or_err = sym.getFlags();
+        if (!flags_or_err) {
+          llvm::consumeError(flags_or_err.takeError());
+          continue;
+        }
+        if ((*flags_or_err & llvm::object::BasicSymbolRef::SF_Undefined) == 0) continue;
+        auto name_or_err = sym.getName();
+        if (!name_or_err) {
+          llvm::consumeError(name_or_err.takeError());
+          continue;
+        }
+        if (name_or_err->empty()) continue;
+        if (auto err = inspectExtSym(cur, std::string_view(name_or_err->data(),
+                                                           name_or_err->size()));
+            err) {
+          return err;
+        }
+      }
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(exclude_mu_);
+      for (ModuleId m : visited_order) {
+        if (!excluded_dirty_modules_.contains(m)) {
+          clean_verified_modules_.insert(m);
+        }
+      }
+    }
+    return Error::success();
+  }
+
+  size_t setExcludedDirtyObjects(const std::unordered_set<std::string>& dirty_rel_objs) {
+    std::unordered_set<std::string> norm_dirty;
+    norm_dirty.reserve(dirty_rel_objs.size());
+    for (const auto& p : dirty_rel_objs) {
+      std::string n = util::normalizePath(p);
+      while (n.starts_with("./")) n.erase(0, 2);
+      if (!n.empty()) norm_dirty.insert(std::move(n));
+    }
+
+    std::unordered_set<ModuleId> matched;
+    if (manifest_ && manifest_->isOpen() && !norm_dirty.empty()) {
+      const uint32_t mc = manifest_->moduleCount();
+      for (uint32_t mid = 0; mid < mc; ++mid) {
+        auto desc = manifest_->getModule(static_cast<ModuleId>(mid));
+        if (!desc) continue;
+        std::string abs_src = baseModuleSourceFile(*desc);
+        std::string rel = abs_base_dir_.empty()
+                              ? util::normalizePath(desc->file_path)
+                              : util::makeRelativeIfUnder(abs_base_dir_, abs_src);
+        while (rel.starts_with("./")) rel.erase(0, 2);
+        if (norm_dirty.contains(rel)) {
+          matched.insert(static_cast<ModuleId>(mid));
+        }
+      }
+    }
+    const size_t count = matched.size();
+    {
+      std::lock_guard<std::mutex> lock(exclude_mu_);
+      excluded_dirty_modules_ = std::move(matched);
+      clean_verified_modules_.clear();
+      has_excluded_dirty_.store(!excluded_dirty_modules_.empty(), std::memory_order_release);
+    }
+    return count;
+  }
+
+  void clearExcludedDirtyObjects() {
+    std::lock_guard<std::mutex> lock(exclude_mu_);
+    excluded_dirty_modules_.clear();
+    clean_verified_modules_.clear();
+    has_excluded_dirty_.store(false, std::memory_order_release);
+  }
+
+  bool hasExcludedDirtyObjects() const {
+    return has_excluded_dirty_.load(std::memory_order_acquire);
+  }
+
+  size_t excludedDirtyModuleCount() const {
+    std::lock_guard<std::mutex> lock(exclude_mu_);
+    return excluded_dirty_modules_.size();
+  }
+
+  Error reloadManifest(const index::ManifestReader* new_manifest,
+                       const std::string& manifest_path) {
+    if (!new_manifest || !new_manifest->isOpen()) {
+      return Error::make(ErrorCode::InvalidArgument, "reloadManifest: new manifest is not open");
+    }
+    if (!manifest_ || !manifest_->isOpen()) {
+      return Error::make(ErrorCode::InvalidArgument, "reloadManifest: no current manifest open");
+    }
+
+    // Collect every ModuleId already loaded or referenced by trampoline/symbol tables.
+    std::unordered_set<ModuleId> referenced_mids;
+    {
+      std::lock_guard<std::mutex> lock(mod_mu_);
+      for (const auto& [mid, ms] : mod_states_) {
+        if (ms.state != ModLoadState::NotLoaded) referenced_mids.insert(mid);
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(sym_claim_mu_);
+      for (const auto& kv : sym_table_) {
+        const auto& e = kv.second;
+        if ((e.flags & kSymHasCanonTarget) != 0 && e.module_id != kInvalidModuleId) {
+          referenced_mids.insert(e.module_id);
+        }
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(lazy_mu_);
+      for (const auto& ls : lazy_slots_) {
+        if (ls.module_id != kInvalidModuleId) referenced_mids.insert(ls.module_id);
+      }
+    }
+
+    const uint32_t new_mc = new_manifest->moduleCount();
+    for (ModuleId mid : referenced_mids) {
+      if (mid >= new_mc) {
+        return Error::make(ErrorCode::IndexError,
+                           "manifest_layout_changed: module count shrank below referenced ModuleId " +
+                               std::to_string(mid));
+      }
+      auto old_desc = manifest_->getModule(mid);
+      auto new_desc = new_manifest->getModule(mid);
+      if (!old_desc || !new_desc || old_desc->canonical_id != new_desc->canonical_id) {
+        return Error::make(
+            ErrorCode::IndexError,
+            "manifest_layout_changed: ModuleId " + std::to_string(mid) + " changed from '" +
+                (old_desc ? old_desc->canonical_id : std::string()) + "' to '" +
+                (new_desc ? new_desc->canonical_id : std::string()) + "'");
+      }
+    }
+
+    // Compatible layout! Swap manifest pointer and refresh cached manifest tables.
+    {
+      std::lock_guard<std::mutex> lock(mod_mu_);
+      for (auto it = mod_states_.begin(); it != mod_states_.end();) {
+        if (it->second.state == ModLoadState::NotLoaded) {
+          it = mod_states_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+
+    manifest_ = new_manifest;
+    if (!manifest_path.empty()) {
+      int64_t mt = getFileMtimeNs(manifest_path);
+      if (mt > 0) manifest_mtime_ns_ = mt;
+    }
+    std::string_view base = manifest_->baseDir();
+    if (!base.empty()) {
+      std::error_code ec;
+      auto bp = std::filesystem::absolute(std::filesystem::path(base), ec);
+      abs_base_dir_ = ec ? std::string(base) : bp.lexically_normal().string();
+    }
+    native_elf_tls_symbols_ = manifest_->getNativeTlsSymbols();
+    if (new_mc > 0) {
+      mod_kind_cache_ = std::make_unique<std::atomic<uint8_t>[]>(new_mc);
+      mod_kind_cache_size_ = new_mc;
+      for (uint32_t i = 0; i < new_mc; ++i) {
+        mod_kind_cache_[i].store(0, std::memory_order_relaxed);
+      }
+    } else {
+      mod_kind_cache_.reset();
+      mod_kind_cache_size_ = 0;
+    }
+    // Refresh still-lazy trampoline slots in case a rebuilt dirty function moved between
+    // split-LTO sub-modules (#0/#1) or translation units.
+    {
+      std::lock_guard<std::mutex> lock(lazy_mu_);
+      for (size_t i = 0; i < lazy_slots_.size(); ++i) {
+        auto& ls = lazy_slots_[i];
+        if (ls.canonical_name.empty()) continue;
+        if (!trampolines_->isLazyStub(trampolines_->getTarget(static_cast<SlotId>(i)))) {
+          continue;
+        }
+        if (auto sres = manifest_->lookupSymbol(
+                std::string_view(ls.canonical_name.data(), ls.canonical_name.size()))) {
+          ls.module_id = sres->module_id;
+        }
+      }
+    }
+    clearExcludedDirtyObjects();
+    return Error::success();
+  }
+
   // Spare trampoline stubs kept ready for forked children once a warmset was preloaded.
   static constexpr uint32_t kSpareStubs = 64 * 1024;
   bool spare_stubs_enabled_ = false;
   DescendantModuleTracker* descendant_tracker_ = nullptr;
   DemandCompiler* demand_compiler_ = nullptr;
+  mutable std::mutex exclude_mu_;
+  std::unordered_set<ModuleId> excluded_dirty_modules_;
+  std::unordered_set<ModuleId> clean_verified_modules_;
+  std::atomic<bool> has_excluded_dirty_{false};
 
   // Manifest freshness, code generation tiers & profiling
   uint8_t cold_opt_level_ = 0;
@@ -6132,6 +6589,27 @@ void JITEngine::dumpProfile(const char* tag) const { impl_->dumpProfile(tag); }
 
 void JITEngine::setDemandCompiler(DemandCompiler* compiler) {
   impl_->demand_compiler_ = compiler;
+}
+
+size_t JITEngine::setExcludedDirtyObjects(const std::unordered_set<std::string>& dirty_rel_objs) {
+  return impl_->setExcludedDirtyObjects(dirty_rel_objs);
+}
+
+void JITEngine::clearExcludedDirtyObjects() {
+  impl_->clearExcludedDirtyObjects();
+}
+
+bool JITEngine::hasExcludedDirtyObjects() const {
+  return impl_->hasExcludedDirtyObjects();
+}
+
+size_t JITEngine::excludedDirtyModuleCount() const {
+  return impl_->excludedDirtyModuleCount();
+}
+
+Error JITEngine::reloadManifest(const index::ManifestReader* new_manifest,
+                                const std::string& manifest_path) {
+  return impl_->reloadManifest(new_manifest, manifest_path);
 }
 
 void JITEngine::setDescendantTracker(DescendantModuleTracker* tracker) {

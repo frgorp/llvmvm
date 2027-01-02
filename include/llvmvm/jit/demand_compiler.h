@@ -52,6 +52,9 @@ class DemandCompiler {
   // Automatically ignored in forked children (checked against getpid()).
   void setSelfControlSocket(std::string socket_path);
 
+  // Updates the non-owning manifest pointer after an in-place manifest reload (FR-021).
+  void setManifest(const index::ManifestReader* manifest);
+
   // Unthrottled refresh: re-stats `.llvmvm_dirty_objs.tsv` in overlay_dir / base_dir and
   // reloads whenever (path, mtime, size) changes or the file appears/disappears.
   void refreshDirtyList() const;

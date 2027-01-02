@@ -1010,13 +1010,18 @@ std::string ControlServer::handleJsonRpcRequest(std::string_view line) {
         }
       }
     }
-    if (paths.empty() && modules.empty() && symbols.empty()) {
+    bool reload_manifest = false;
+    if (const auto* rm = params.get("reload_manifest"); rm && rm->isBool()) {
+      reload_manifest = rm->asBool();
+    }
+    if (paths.empty() && modules.empty() && symbols.empty() && !reload_manifest) {
       return makeJsonRpcError(
           id, -32602,
-          "preload_warmset requires params.path, params.paths, params.dir, params.modules, or params.symbols");
+          "preload_warmset requires params.path, params.paths, params.dir, params.modules, "
+          "params.symbols, or params.reload_manifest");
     }
 
-    auto res = preload_warmset_cb_(paths, modules, symbols);
+    auto res = preload_warmset_cb_(paths, modules, symbols, reload_manifest);
     if (!res.ok()) {
       return makeJsonRpcError(id, -32001, res.error().message);
     }
@@ -1031,6 +1036,7 @@ std::string ControlServer::handleJsonRpcRequest(std::string_view line) {
     out["upgraded_slots"] = static_cast<uint64_t>(s.upgraded_slots);
     out["skipped_errors"] = static_cast<uint64_t>(s.skipped_errors);
     out["elapsed_ms"] = std::round(s.elapsed_ms * 100.0) / 100.0;
+    out["manifest_reloaded"] = s.manifest_reloaded;
     return makeJsonRpcResult(id, std::move(out));
   }
 

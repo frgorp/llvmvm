@@ -49,6 +49,7 @@ struct WarmsetPreloadSummary {
   size_t upgraded_slots = 0;
   size_t skipped_errors = 0;
   double elapsed_ms = 0.0;
+  bool manifest_reloaded = false;
 };
 
 // Request payload for the `demand_compile` JSON-RPC (FR-017b).
@@ -94,7 +95,8 @@ class ControlServer {
   using PreloadWarmsetCallback = std::function<Result<WarmsetPreloadSummary>(
       const std::vector<std::string>& paths,
       const std::vector<std::string>& modules,
-      const std::vector<std::string>& symbols)>;
+      const std::vector<std::string>& symbols,
+      bool reload_manifest)>;
   void setPreloadWarmsetCallback(PreloadWarmsetCallback cb) {
     preload_warmset_cb_ = std::move(cb);
   }

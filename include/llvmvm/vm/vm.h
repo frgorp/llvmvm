@@ -61,6 +61,12 @@ class LLVMVM : public hotswap::ISwapBackend {
   Result<jit::WarmsetPreloadStats> preloadWarmsetFile(const std::string& path);
   Result<jit::WarmsetPreloadStats> preloadWarmsetFiles(const std::vector<std::string>& paths);
   Result<jit::WarmsetPreloadStats> preloadWarmsetData(const jit::WarmsetData& ws);
+  // FR-021 build-overlapped warmset preload fence & safe manifest reload:
+  Result<size_t> setExcludedDirtyObjectsFromFile(const std::string& path);
+  void clearExcludedDirtyObjects();
+  bool isDirtyFenceActive() const { return dirty_fence_active_; }
+  Error reloadManifest();
+  uint64_t manifestReloadCount() const { return manifest_reload_count_; }
   // Convert a child's manifest IDs back to stable names, excluding test registrations.
   jit::WarmsetData descendantWarmset(const std::unordered_set<ModuleId>& modules) const;
   // Runs runtime-only static constructors once in a pre-main() zygote (excluding test
@@ -166,6 +172,9 @@ class LLVMVM : public hotswap::ISwapBackend {
   std::unique_ptr<hotswap::HotswapManager> hotswap_;
   std::unique_ptr<hotswap::ControlServer> control_;
   bool passive_control_ = false;
+  bool dirty_fence_active_ = false;
+  uint64_t manifest_reload_count_ = 0;
+  jit::WarmsetData deferred_overlapped_warmset_;
   std::vector<void (*)()> deferred_swap_ctors_;
   std::unordered_set<ModuleId> checkpointed_ctor_modules_;
 

@@ -458,6 +458,11 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
     std::cerr << "[llvmvm:zygote] error: --socket is required\n";
     return 2;
   }
+  if (!opts.exclude_dirty_path.empty() && !opts.enable_control) {
+    std::cerr << "[llvmvm:zygote] error: --exclude-dirty requires --control so "
+                 "warmset-preload can clear the fence\n";
+    return 2;
+  }
 
   // Tie zygote lifetime strictly to parent process if --parent-pid was given.
   if (opts.parent_pid > 0) {
@@ -490,6 +495,23 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
     return 2;
   }
 
+  // Optional FR-021 build-overlapped preload fence: exclude dirty objects before warmset
+  // preload so untouched modules (~99%) load in parallel with a build and zero dirty bytes
+  // are read until `warmset-preload --reload-manifest` clears the fence.
+  if (!opts.exclude_dirty_path.empty()) {
+    auto fence_res = vm.setExcludedDirtyObjectsFromFile(opts.exclude_dirty_path);
+    if (!fence_res.ok()) {
+      std::cerr << "[llvmvm:zygote] error: " << fence_res.error().message << "\n";
+      return 2;
+    }
+    if (opts.vm_cfg.verbose) {
+      std::cerr << "[llvmvm:zygote] armed --exclude-dirty fence from '"
+                << opts.exclude_dirty_path << "' (" << fence_res.value()
+                << " manifest module(s), active=" << (vm.isDirtyFenceActive() ? "yes" : "no")
+                << ")\n";
+    }
+  }
+
   std::error_code ec;
   std::vector<std::string> warmset_paths;
   if (!opts.warmset_path.empty() && std::filesystem::exists(opts.warmset_path, ec)) {
@@ -517,6 +539,7 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
                 << " materialized=" << s.materialized_modules
                 << " linked=" << s.linked_modules
                 << " upgraded_slots=" << s.upgraded_slots
+                << " excluded=" << s.excluded_modules
                 << " skipped_errors=" << s.skipped_errors
                 << " elapsed=" << s.elapsed_ms << "ms\n";
     }
@@ -524,19 +547,20 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
 
   // Optional FR-007b checkpoint: execute runtime-only static constructors once in the zygote
   // before listen()/fork(), verifying single-threaded & open-FD safety immediately after.
-  if (opts.checkpoint_after_ctors) {
+  // When --exclude-dirty is active, defer checkpointing until post-build top-up clears it.
+  auto runCheckpoint = [&]() -> bool {
     const auto fds_before = listOpenNonStdioFds();
     if (auto ck_err = vm.runRuntimeConstructorsCheckpoint(); ck_err) {
       std::cerr << "[llvmvm:zygote] error: --checkpoint-after-ctors failed: "
                 << ck_err.message << "\n";
-      return 2;
+      return false;
     }
     int ck_threads = 0;
     if (!waitForSingleThreaded(1000, ck_threads)) {
       std::cerr << "[llvmvm:zygote] error: refusing --checkpoint-after-ctors: runtime "
                    "constructors left "
                 << ck_threads << " active threads (must be 1)\n";
-      return 2;
+      return false;
     }
     const auto fds_after = listOpenNonStdioFds();
     std::vector<int> new_fds;
@@ -548,6 +572,13 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
                    "left "
                 << new_fds.size() << " non-stdio FD(s) open\n";
     }
+    return true;
+  };
+
+  bool pending_checkpoint_after_ctors = opts.checkpoint_after_ctors;
+  if (pending_checkpoint_after_ctors && !vm.isDirtyFenceActive()) {
+    if (!runCheckpoint()) return 2;
+    pending_checkpoint_after_ctors = false;
   }
 
   // Guarantee single-threaded state before listen()/fork() so child processes never deadlock.
@@ -944,10 +975,22 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
     // 3.5. Handle passive ControlServer JSON-RPC requests in-thread (zero background threads).
     if (ctrl_poll_idx >= 0 && (pfds[static_cast<size_t>(ctrl_poll_idx)].revents & POLLIN)) {
       const uint64_t swaps_before = vm.hotswap().totalSwapCount();
+      const uint64_t reloads_before = vm.manifestReloadCount();
+      const bool fence_before = vm.isDirtyFenceActive();
       vm.handlePassiveControlClient(1000);
       stale_watch.reset();
-      if (vm.hotswap().totalSwapCount() != swaps_before) {
+      if (vm.hotswap().totalSwapCount() != swaps_before ||
+          vm.manifestReloadCount() != reloads_before) {
+        cached_stale = false;
         rejected_stamps.clear();
+      }
+      if (fence_before && !vm.isDirtyFenceActive() && pending_checkpoint_after_ctors) {
+        if (!runCheckpoint()) {
+          shutdown_requested = true;
+          break;
+        }
+        pending_checkpoint_after_ctors = false;
+        stale_watch.reset();
       }
       if (opts.auto_grow_warmset || opts.learn_descendants) {
         baseline_loaded_mods = vm.jit().snapshotLoadedModuleIds();
@@ -974,6 +1017,17 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
         ClientRequest req;
         RecvReqStatus rstat = recvClientRequest(cfd, req);
         if (rstat != RecvReqStatus::Ok) {
+          close(cfd);
+          continue;
+        }
+
+        // Fail closed while an --exclude-dirty build-overlap fence is still armed.
+        if (vm.isDirtyFenceActive()) {
+          if (opts.vm_cfg.verbose) {
+            std::cerr << "[llvmvm:zygote] rejecting fork request while --exclude-dirty fence is active\n";
+          }
+          req.closeFds();
+          (void)sendResponse(cfd, kStatusStale, 0);
           close(cfd);
           continue;
         }

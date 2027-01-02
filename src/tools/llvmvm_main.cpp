@@ -1,5 +1,9 @@
 // `llvmvm` CLI, pre-main() test zygote server, & auto-discovering launcher.
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -45,6 +49,7 @@ void printUsage(const char* prog) {
       << "             [--checkpoint-after-ctors] [--auto-grow-warmset]\n"
       << "             [--auto-grow-min-modules=<N>] [--control] [--share-subproc-zygote]\n"
       << "             [--learn-descendants] [--save-warmset <ws>]\n"
+      << "             [--exclude-dirty <path>] [--preload-threads <N>]\n"
       << "             [--session <id>] [--control-dir <dir>] [vm_options...]\n"
       << "             --save-warmset persists the full warmset whenever learning adds modules.\n"
       << "  " << prog << " prewarm-cache [--opt=<1|2>] <manifest> [--warmset <ws> ...]\n"
@@ -346,6 +351,33 @@ int runZygoteSubcommand(int argc, char** argv, llvmvm::VMConfig base_cfg) {
       opts.auto_grow_warmset = true;
     } else if (arg == "--learn-descendants") {
       opts.learn_descendants = true;
+    } else if (arg == "--exclude-dirty") {
+      std::string_view v;
+      if (!requireVal(arg, v)) return 2;
+      opts.exclude_dirty_path = std::string(v);
+    } else if (arg.starts_with("--exclude-dirty=")) {
+      opts.exclude_dirty_path = std::string(arg.substr(16));
+    } else if (arg == "--preload-threads" || arg.starts_with("--preload-threads=")) {
+      std::string_view v;
+      if (arg == "--preload-threads") {
+        if (!requireVal(arg, v)) return 2;
+      } else {
+        v = arg.substr(18);
+      }
+      if (v.empty() || !std::all_of(v.begin(), v.end(), [](unsigned char c) {
+            return std::isdigit(c) != 0;
+          })) {
+        std::cerr << "[llvmvm] --preload-threads requires a positive integer\n";
+        return 2;
+      }
+      errno = 0;
+      char* end = nullptr;
+      unsigned long n = std::strtoul(std::string(v).c_str(), &end, 10);
+      if (errno != 0 || !end || *end != '\0' || n == 0 || n > UINT32_MAX) {
+        std::cerr << "[llvmvm] --preload-threads requires a positive integer\n";
+        return 2;
+      }
+      opts.vm_cfg.compile_threads = static_cast<uint32_t>(n);
     } else if (arg == "--auto-grow-min-modules") {
       std::string_view v;
       if (!requireVal(arg, v)) return 2;

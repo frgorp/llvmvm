@@ -579,6 +579,18 @@ void DemandCompiler::setSelfControlSocket(std::string socket_path) {
   self_control_owner_pid_ = static_cast<int32_t>(::getpid());
 }
 
+void DemandCompiler::setManifest(const index::ManifestReader* manifest) {
+  {
+    std::lock_guard<std::mutex> rlock(resolve_mu_);
+    manifest_ = manifest;
+    rel_index_built_ = false;
+    rel_obj_to_modules_.clear();
+    extra_sym_to_rel_obj_.clear();
+    scanned_obj_mtime_ns_.clear();
+  }
+  refreshDirtyList();
+}
+
 bool DemandCompiler::isSelfControlSocket(std::string_view sock) const {
   if (sock.empty()) return false;
   std::lock_guard<std::mutex> lock(self_sock_mu_);

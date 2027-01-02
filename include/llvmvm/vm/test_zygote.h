@@ -14,6 +14,7 @@ struct TestZygoteServerOptions {
   std::string socket_path;
   std::string warmset_path;
   std::string save_warmset_path;  // Atomically persist the full warmset after growth.
+  std::string exclude_dirty_path; // FR-021: TSV or newline list of dirty .o rel paths to fence
   std::vector<std::string> extra_warmset_paths;
   std::vector<std::string> warmset_dirs;  // Directories of `*.warmset` files to auto-merge
   pid_t parent_pid = 0;            // If > 0, arm PR_SET_PDEATHSIG(SIGTERM) & verify getppid()

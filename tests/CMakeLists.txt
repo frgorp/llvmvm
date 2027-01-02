@@ -106,6 +106,7 @@ llvmvm_add_py_test(m3_subproc_zygote             integration/m3_subproc_zygote.p
 llvmvm_add_py_test(m3_zygote_hotswap             integration/m3_zygote_hotswap.py             "integration;m3" 120)
 llvmvm_add_py_test(m3_descendant_learning        integration/m3_descendant_learning.py        "integration;m3" 120)
 llvmvm_add_py_test(m3_demand_compile             integration/m3_demand_compile.py             "integration;m3" 120)
+llvmvm_add_py_test(m3_overlapped_preload         integration/m3_overlapped_preload.py         "integration;m3" 120)
 llvmvm_add_py_test(m3_overlay_and_warmset        integration/m3_overlay_and_warmset.py        "integration;m3" 120)
 llvmvm_add_py_test(m3_checkpoint_and_launcher    integration/m3_checkpoint_and_launcher.py    "integration;m3" 120)
 llvmvm_add_py_test(m3_jit_symbols                integration/m3_jit_symbols.py                "integration;m3" 120)
