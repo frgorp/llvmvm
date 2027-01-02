@@ -69,6 +69,8 @@ void printUsage() {
       << "      With --reload-manifest, asks the process to clear any --exclude-dirty fence and\n"
       << "      safely reload its manifest before preloading (may be run with no warmset paths\n"
       << "      to reload and top up deferred modules).\n\n"
+      << "  save-warmset <pid> <path> [--min-modules <N>] [--timeout <ms>] [--json]\n"
+      << "      Atomically export the live process's/zygote's current warmset to <path>.\n\n"
       << "  merge-warmsets <out.warmset> <in1.warmset | dir> [...] [--json]\n"
       << "      Deterministically merge and deduplicate LLVMWS01 warmset files (or directories\n"
       << "      containing *.warmset files) into a single canonical warmset file.\n\n"
@@ -3303,6 +3305,85 @@ bool isSafeRelativeSubpath(const fs::path& p) {
   return true;
 }
 
+struct NinjaLogSnapshot {
+  fs::path log_path;
+  std::string header = "# ninja log v5";
+  std::unordered_map<std::string, std::string> entries;
+  bool valid = false;
+};
+
+bool parseNinjaLogFile(const fs::path& log_path,
+                       std::string& header_out,
+                       std::unordered_map<std::string, std::string>& entries_out) {
+  std::ifstream in(log_path, std::ios::binary);
+  if (!in) return false;
+  entries_out.clear();
+  header_out.clear();
+  std::string line;
+  bool first = true;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (first) {
+      first = false;
+      if (line.starts_with("# ninja log ")) {
+        header_out = line;
+        continue;
+      }
+    }
+    if (line.empty() || line[0] == '#') continue;
+    // Format: start_ms \t end_ms \t restat_mtime \t output_path \t cmd_hash
+    size_t t1 = line.find('\t');
+    size_t t2 = (t1 == std::string::npos) ? std::string::npos : line.find('\t', t1 + 1);
+    size_t t3 = (t2 == std::string::npos) ? std::string::npos : line.find('\t', t2 + 1);
+    size_t t4 = (t3 == std::string::npos) ? std::string::npos : line.find('\t', t3 + 1);
+    if (t4 == std::string::npos || t4 <= t3 + 1) continue;
+    entries_out[line.substr(t3 + 1, t4 - t3 - 1)] = line;
+  }
+  return true;
+}
+
+NinjaLogSnapshot snapshotNinjaLog(const fs::path& abs_out) {
+  NinjaLogSnapshot snap;
+  snap.log_path = abs_out / ".ninja_log";
+  std::error_code ec;
+  if (!fs::is_regular_file(snap.log_path, ec)) return snap;
+  std::string hdr;
+  if (!parseNinjaLogFile(snap.log_path, hdr, snap.entries) || snap.entries.empty()) return snap;
+  if (!hdr.empty()) snap.header = std::move(hdr);
+  snap.valid = true;
+  return snap;
+}
+
+bool mergeNinjaLogAfterBuild(NinjaLogSnapshot& snap) {
+  if (!snap.valid) return true;
+  std::string cur_header;
+  std::unordered_map<std::string, std::string> cur_entries;
+  const bool cur_ok = parseNinjaLogFile(snap.log_path, cur_header, cur_entries);
+  bool lost_entries = !cur_ok;
+  if (!lost_entries) {
+    for (const auto& [out_path, _] : snap.entries) {
+      if (!cur_entries.contains(out_path)) {
+        lost_entries = true;
+        break;
+      }
+    }
+  }
+  if (!lost_entries) {
+    for (auto& [k, v] : cur_entries) snap.entries[k] = std::move(v);
+    if (!cur_header.empty()) snap.header = std::move(cur_header);
+    return true;
+  }
+  for (auto& [k, v] : cur_entries) snap.entries[k] = std::move(v);
+  if (!cur_header.empty()) snap.header = std::move(cur_header);
+  std::string merged;
+  merged.reserve(snap.header.size() + 1 + snap.entries.size() * 128);
+  merged.append(snap.header).push_back('\n');
+  for (const auto& [_, line] : snap.entries) {
+    merged.append(line).push_back('\n');
+  }
+  return writeDirtyObjsTsvAtomic(snap.log_path, merged);
+}
+
 int cmdBuildObjs(const std::vector<std::string>& args) {
   std::string out_dir_opt = "out/LlvmVm";
   std::vector<std::string> targets;
@@ -3804,6 +3885,13 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   std::string dirty_list_path;
   uint64_t dirty_list_count = 0;
 
+  // Preserve cumulative `.ninja_log` entries across custom `--build-cmd` drivers that rewrite
+  // or truncate `.ninja_log` to only the current build graph.
+  NinjaLogSnapshot ninja_log_snap;
+  if (!build_cmd.empty() && !dry_run) {
+    ninja_log_snap = snapshotNinjaLog(abs_out);
+  }
+
   struct TempFileGuard {
     std::vector<fs::path> paths;
     ~TempFileGuard() {
@@ -3971,6 +4059,9 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       build_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_build)
               .count();
+      if (!mergeNinjaLogAfterBuild(ninja_log_snap)) {
+        return emitError("failed to merge '.ninja_log' after custom --build-cmd");
+      }
       if (rc != 0) {
         std::string msg = "build-objs failed (exit " + std::to_string(rc) + ")";
         if (!build_out.empty()) msg += ":\n" + build_out;
@@ -4019,6 +4110,9 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       std::string p1_out;
       int p1_rc = json_output ? runShellCommandInDir(run_cwd, p1_cmd, p1_out)
                               : runShellCommandStreaming(run_cwd, p1_cmd);
+      if (!mergeNinjaLogAfterBuild(ninja_log_snap)) {
+        return emitError("failed to merge '.ninja_log' after lazy-dirty Phase 1");
+      }
       if (p1_rc != 0) {
         std::string msg = "lazy-dirty Phase 1 codegen failed (exit " + std::to_string(p1_rc) + ")";
         if (!p1_out.empty()) msg += ":\n" + p1_out;
@@ -4164,6 +4258,9 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       build_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_build)
               .count();
+      if (!mergeNinjaLogAfterBuild(ninja_log_snap)) {
+        return emitError("failed to merge '.ninja_log' after lazy-dirty Phase 2");
+      }
       if (hrc != 0) {
         std::string msg = "lazy-dirty D_hot build failed (exit " + std::to_string(hrc) + ")";
         if (!hot_out.empty()) msg += ":\n" + hot_out;
@@ -5231,6 +5328,119 @@ int cmdWarmsetPreload(const std::vector<std::string>& args) {
   std::cout << "[pid " << target.pid << "] preload_warmset " << (ok ? "OK" : "FAILED")
             << ": matched=" << matched << " materialized=" << mat << " linked=" << linked
             << " upgraded=" << upgraded << (reloaded ? " [manifest reloaded]" : "")
+            << " (" << std::fixed << std::setprecision(1) << ms << " ms)\n";
+  return ok ? 0 : 1;
+}
+
+int cmdSaveWarmset(const std::vector<std::string>& args) {
+  TargetFilter filter;
+  std::string out_path;
+  bool has_min_modules = false;
+  uint64_t min_modules = 0;
+
+  for (size_t i = 0; i < args.size(); ++i) {
+    const std::string& a = args[i];
+    int tmp_int = 0;
+    if (a == "--pid" && i + 1 < args.size()) {
+      if (!parseIntOpt(args[++i], tmp_int) || tmp_int <= 0) {
+        std::cerr << "Error: invalid --pid value '" << args[i] << "'.\n";
+        return 1;
+      }
+      filter.pid = tmp_int;
+    } else if (a == "--session" && i + 1 < args.size()) {
+      filter.session = args[++i];
+    } else if (a == "--control-dir" && i + 1 < args.size()) {
+      filter.control_dir = args[++i];
+    } else if (a == "--min-modules" && i + 1 < args.size()) {
+      if (!parseIntOpt(args[++i], tmp_int) || tmp_int < 0) {
+        std::cerr << "Error: invalid --min-modules value '" << args[i] << "'.\n";
+        return 1;
+      }
+      min_modules = static_cast<uint64_t>(tmp_int);
+      has_min_modules = true;
+    } else if (a.starts_with("--min-modules=")) {
+      if (!parseIntOpt(a.substr(14), tmp_int) || tmp_int < 0) {
+        std::cerr << "Error: invalid --min-modules value '" << a.substr(14) << "'.\n";
+        return 1;
+      }
+      min_modules = static_cast<uint64_t>(tmp_int);
+      has_min_modules = true;
+    } else if (parseKeyValIntFlag(args, i, "--timeout", filter.timeout_ms)) {
+    } else if (a == "--json") {
+      filter.json_output = true;
+    } else if (a == "-h" || a == "--help") {
+      printUsage();
+      return 0;
+    } else if (a.starts_with("-")) {
+      std::cerr << "Error: unknown option '" << a << "' for save-warmset.\n";
+      return 1;
+    } else if (!filter.pid.has_value()) {
+      if (!parseIntOpt(a, tmp_int) || tmp_int <= 0) {
+        std::cerr << "Error: invalid pid '" << a << "'.\n";
+        return 1;
+      }
+      filter.pid = tmp_int;
+    } else if (out_path.empty()) {
+      std::error_code ec;
+      fs::path abs_p = fs::absolute(a, ec).lexically_normal();
+      out_path = ec ? a : abs_p.string();
+    } else {
+      std::cerr << "Error: unexpected extra argument '" << a << "' for save-warmset.\n";
+      return 1;
+    }
+  }
+
+  if (!filter.pid.has_value() || out_path.empty()) {
+    std::cerr << "Error: save-warmset requires <pid> <path>.\n";
+    return 1;
+  }
+
+  auto targets = resolveTargets(filter);
+  if (targets.empty()) {
+    std::cerr << "Error: no matching live llvmvm process found.\n";
+    return 1;
+  }
+  const auto& target = targets.front();
+
+  json::Value params = json::Value::object();
+  params["path"] = out_path;
+  if (has_min_modules) params["min_modules"] = min_modules;
+
+  auto resp = ControlClient::sendRequest(
+      target.socket_path, buildRpcRequest(1, "save_warmset", params), filter.timeout_ms);
+  if (!resp.ok()) {
+    std::cerr << "Error: " << resp.error().message << "\n";
+    return 1;
+  }
+  auto parsed = json::parse(resp.value());
+  if (!parsed.ok()) {
+    std::cerr << "Error parsing RPC response: " << parsed.error().message << "\n";
+    return 1;
+  }
+  if (const auto* err = parsed.value().get("error")) {
+    std::cerr << "RPC error: " << json::dump(*err, 2) << "\n";
+    return 1;
+  }
+  const auto* res = parsed.value().get("result");
+  if (!res) {
+    std::cout << resp.value() << "\n";
+    return 0;
+  }
+  const bool ok = !res->get("ok") || res->get("ok")->asBool();
+  if (filter.json_output) {
+    std::cout << json::dump(*res, 2) << "\n";
+    return ok ? 0 : 1;
+  }
+  uint64_t mods = res->get("modules") ? res->get("modules")->asUint() : 0;
+  uint64_t syms = res->get("symbols") ? res->get("symbols")->asUint() : 0;
+  bool saved_flag = !res->get("saved") || res->get("saved")->asBool();
+  double ms = res->get("elapsed_ms") ? res->get("elapsed_ms")->asDouble() : 0.0;
+  std::string saved = (res->get("path") && res->get("path")->isString())
+                          ? res->get("path")->asString()
+                          : out_path;
+  std::cout << "[pid " << target.pid << "] save_warmset " << (ok ? "OK" : "FAILED")
+            << ": modules=" << mods << " symbols=" << syms << " -> " << saved
+            << (saved_flag ? "" : " [skipped: below min-modules]")
             << " (" << std::fixed << std::setprecision(1) << ms << " ms)\n";
   return ok ? 0 : 1;
 }
@@ -6874,6 +7084,7 @@ int main(int argc, char** argv) {
   if (cmd == "inspect") return cmdInspect(args);
   if (cmd == "symbolize") return cmdSymbolize(args);
   if (cmd == "warmset-preload") return cmdWarmsetPreload(args);
+  if (cmd == "save-warmset") return cmdSaveWarmset(args);
   if (cmd == "merge-warmsets") return cmdMergeWarmsets(args);
   if (cmd == "swap") return cmdSwap(args);
   if (cmd == "build-objs") return cmdBuildObjs(args);

@@ -1040,6 +1040,39 @@ std::string ControlServer::handleJsonRpcRequest(std::string_view line) {
     return makeJsonRpcResult(id, std::move(out));
   }
 
+  // --- save_warmset ---
+  if (method == "save_warmset") {
+    if (!save_warmset_cb_) {
+      return makeJsonRpcError(id, -32000, "save_warmset is unavailable");
+    }
+    const auto* p = params.get("path");
+    if (!p || !p->isString() || p->asString().empty() ||
+        p->asString().find('\0') != std::string::npos) {
+      return makeJsonRpcError(id, -32602, "save_warmset requires a valid non-empty params.path");
+    }
+    size_t min_modules = 1;
+    if (const auto* mm = params.get("min_modules"); mm) {
+      if (!mm->isNumber() || mm->asInt() < 0) {
+        return makeJsonRpcError(id, -32602, "save_warmset params.min_modules must be >= 0");
+      }
+      min_modules = static_cast<size_t>(mm->asUint());
+    }
+
+    auto res = save_warmset_cb_(p->asString(), min_modules);
+    if (!res.ok()) {
+      return makeJsonRpcError(id, -32001, res.error().message);
+    }
+    const auto& s = res.value();
+    json::Value out = json::Value::object();
+    out["ok"] = true;
+    out["path"] = s.path;
+    out["modules"] = static_cast<uint64_t>(s.modules);
+    out["symbols"] = static_cast<uint64_t>(s.symbols);
+    out["saved"] = s.saved;
+    out["elapsed_ms"] = std::round(s.elapsed_ms * 100.0) / 100.0;
+    return makeJsonRpcResult(id, std::move(out));
+  }
+
   // --- demand_compile ---
   if (method == "demand_compile") {
     if (!demand_compile_cb_) {

@@ -111,6 +111,10 @@ bool isTestRegistrationFile(std::string_view file_path) {
   return false;
 }
 
+Error writeWarmsetDataAtomic(const std::string& path,
+                             const jit::WarmsetData& ws,
+                             bool verbose);
+
 std::string longestNonWildcardSegment(std::string_view part) {
   std::string best;
   size_t i = 0;
@@ -480,6 +484,36 @@ std::unique_ptr<hotswap::ControlServer> LLVMVM::makeControlServer() {
   server->setDemandCompileCallback([this](const hotswap::DemandCompileRequest& req) {
     return demand_compiler_->handleRpcRequest(req);
   });
+  server->setSaveWarmsetCallback(
+      [this](const std::string& path, size_t min_modules)
+          -> Result<hotswap::SaveWarmsetSummary> {
+        if (!initialized_ || !jit_) {
+          return Error::make(ErrorCode::InternalError,
+                             "cannot save warmset before VM initialize");
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        jit::WarmsetData ws = jit_->exportWarmset(
+            [](std::string_view file_path) { return isTestRegistrationFile(file_path); });
+        hotswap::SaveWarmsetSummary summary;
+        summary.path = path;
+        summary.modules = ws.module_canonical_ids.size();
+        summary.symbols = ws.resolved_symbols.size();
+        if (summary.modules < min_modules) {
+          summary.saved = false;
+          summary.elapsed_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                  .count();
+          return summary;
+        }
+        if (auto err = writeWarmsetDataAtomic(path, ws, cfg_.verbose); err) {
+          return err;
+        }
+        summary.saved = true;
+        summary.elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
+        return summary;
+      });
   server->setSymbolizer(
       [this](uint64_t address) -> std::optional<hotswap::SymbolizedAddress> {
         auto info = jit_->symbols().lookup(static_cast<uintptr_t>(address));

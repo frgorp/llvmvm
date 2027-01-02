@@ -1681,6 +1681,65 @@ out_p.write_text(inp.read_text())
         assert dirty_clean.read_text() == "", dirty_clean.read_text()
 
         print("13. Lazy-dirty two-phase codegen + hot/lazy split + TSV clear + --deps-log + --write-dirty-list OK")
+
+        # 14. FR-022a: Custom --build-cmd that truncates .ninja_log still preserves prior entries.
+        trunc_py = tmp / "trunc_build.py"
+        tc.write_text(
+            trunc_py,
+            f"""import pathlib, subprocess, sys
+out_dir, ninja_file, targets = sys.argv[1], sys.argv[2], sys.argv[3]
+subprocess.check_call([{ninja_bin!r}, "-C", out_dir, "-f", ninja_file, targets])
+log_p = pathlib.Path(out_dir) / ".ninja_log"
+lines = log_p.read_text().splitlines()
+hdr = lines[0] if lines and lines[0].startswith("# ninja log ") else "# ninja log v5"
+kept = [ln for ln in lines[1:] if "obj/direct.o" in ln]
+log_p.write_text(hdr + "\\n" + "\\n".join(kept) + ("\\n" if kept else ""))
+""",
+        )
+        mt_dir = (out / "obj/direct.o").stat().st_mtime_ns
+        tc.write_text(src / "direct.cc", 'extern "C" int direct_fn() { return 42; }\n')
+        ensure_newer_present(src / "direct.cc", mt_dir)
+        trunc_cmd = (
+            f"{shlex.quote(py)} {shlex.quote(str(trunc_py))} "
+            "{out_dir} {ninja_file} {targets}"
+        )
+        j6 = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "my_app",
+                    "--lazy-dirty",
+                    "--warmset", str(ws),
+                    "--build-cmd", trunc_cmd,
+                    "--no-regen",
+                    "--json",
+                ],
+                env=base_env,
+            ).stdout
+        )
+        assert j6["ok"] is True and j6["hot_objs"] == 1 and j6["lazy_objs"] == 0, j6
+        merged_log = (out / ".ninja_log").read_text()
+        for expected in ("obj/hot.o", "obj/cold.o", "obj/direct.o", "obj/space obj.o"):
+            assert expected in merged_log, f"missing {expected} after .ninja_log auto-merge:\n{merged_log}"
+        j7 = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "my_app",
+                    "--lazy-dirty",
+                    "--warmset", str(ws),
+                    "--no-regen",
+                    "--dry-run",
+                    "--json",
+                ],
+                env=base_env,
+            ).stdout
+        )
+        assert j7["ok"] is True and j7["dirty_objs_total"] == 0, j7
+        assert not list(out.glob(".ninja_log.tmp.*")), "stray .ninja_log temp file left behind"
+        print("14. Custom --build-cmd .ninja_log truncation auto-merge OK")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

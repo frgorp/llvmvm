@@ -69,6 +69,15 @@ struct DemandCompileSummary {
   double elapsed_ms = 0.0;
 };
 
+// Summary returned by the `save_warmset` JSON-RPC (FR-022b).
+struct SaveWarmsetSummary {
+  std::string path;
+  size_t modules = 0;
+  size_t symbols = 0;
+  bool saved = false;
+  double elapsed_ms = 0.0;
+};
+
 // Unix domain socket JSON-RPC 2.0 server + process registry for live hotswap control.
 // Safe across Chromium's Zygote fork() via explicit beforeFork/afterForkParent/afterForkChild.
 class ControlServer {
@@ -108,6 +117,13 @@ class ControlServer {
     demand_compile_cb_ = std::move(cb);
   }
 
+  // Optional hook for live warmset snapshotting (`save_warmset` RPC on any running VM).
+  using SaveWarmsetCallback =
+      std::function<Result<SaveWarmsetSummary>(const std::string& path, size_t min_modules)>;
+  void setSaveWarmsetCallback(SaveWarmsetCallback cb) {
+    save_warmset_cb_ = std::move(cb);
+  }
+
   Error start();
   void stop();
 
@@ -145,6 +161,7 @@ class ControlServer {
   PostSwapCallback post_swap_cb_;
   PreloadWarmsetCallback preload_warmset_cb_;
   DemandCompileCallback demand_compile_cb_;
+  SaveWarmsetCallback save_warmset_cb_;
 
   std::string session_id_;
   std::string session_dir_;

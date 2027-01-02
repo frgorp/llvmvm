@@ -64,6 +64,7 @@ def main() -> int:
     bins = tc.locate_build_bins(tc.parse_build_dir_arg(sys.argv[1:]))
     tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m3_ov_ws_"))
     zproc: subprocess.Popen | None = None
+    live_proc: subprocess.Popen | None = None
     try:
         base_dir = tmp / "out"
         sub_dir = base_dir / "sub"
@@ -127,11 +128,13 @@ extern "C" int sample_ut_val();
 int main(int argc, char** argv) {
   std::string type_val;
   bool use_cold = false;
+  bool hold_until_sig = false;
   int x = 5;
   for (int i = 1; i < argc; ++i) {
     std::string a(argv[i]);
     if (a.rfind("--type=", 0) == 0) type_val = a.substr(7);
     else if (a == "--use-cold") use_cold = true;
+    else if (a == "--hold") hold_until_sig = true;
     else if (a.rfind("--x=", 0) == 0) x = std::atoi(a.c_str() + 4);
   }
   int role_v = 0;
@@ -142,6 +145,10 @@ int main(int argc, char** argv) {
       "RES pid=%ld ppid=%ld common=%d thin=%d role=%d ut=%d cold=%d\n",
       static_cast<long>(getpid()), static_cast<long>(getppid()),
       common_val(x), thin_val(x), role_v, sample_ut_val(), cold_v);
+  std::fflush(stdout);
+  if (hold_until_sig) {
+    while (true) pause();
+  }
   return 0;
 }
 """,
@@ -406,19 +413,127 @@ int main(int argc, char** argv) {
         assert ctl_json.get("matched_modules") == 1 and ctl_json.get("skipped_errors") == 0, ctl_json
         print("4. FR-007a incremental preload_warmset RPC + llvmvm-ctl warmset-preload CLI OK")
 
+        # ------------------------------------------------------------------
+        # 4. FR-022b: Live `save_warmset` JSON-RPC + `llvmvm-ctl save-warmset` CLI
+        # ------------------------------------------------------------------
+        # 4a. Save from passive persistent zygote (verifies both RPC + CLI + min-modules gate).
+        z_snap = tmp / "zygote_snap.warmset"
+        sw_z = tc.run_cmd(
+            [
+                str(bins.llvmvm_ctl),
+                "save-warmset",
+                "--control-dir",
+                str(ctrl_dir / "llvmvm"),
+                "--json",
+                str(zproc.pid),
+                str(z_snap),
+            ],
+            env=make_env(),
+        )
+        sw_z_json = tc.parse_json_from_output(sw_z.stdout)
+        assert isinstance(sw_z_json, dict) and sw_z_json.get("ok") is True, sw_z.stdout
+        assert sw_z_json.get("saved") is True and sw_z_json.get("modules", 0) >= 4, sw_z_json
+        assert z_snap.is_file()
+        z_snap_text = z_snap.read_text(encoding="utf-8")
+        assert z_snap_text.startswith("LLVMWS01\n") and "M cold_extra.o#0\n" in z_snap_text, z_snap_text
+        assert "sample_unittest.o" not in z_snap_text, "test registration module must be excluded"
+
+        # min-modules threshold skips write cleanly while returning ok=True, saved=False.
+        z_skip = tmp / "zygote_skip.warmset"
+        sw_skip = tc.run_cmd(
+            [
+                str(bins.llvmvm_ctl),
+                "save-warmset",
+                "--control-dir",
+                str(ctrl_dir / "llvmvm"),
+                "--min-modules",
+                "999999",
+                "--json",
+                str(zproc.pid),
+                str(z_skip),
+            ],
+            env=make_env(),
+        )
+        sw_skip_json = tc.parse_json_from_output(sw_skip.stdout)
+        assert isinstance(sw_skip_json, dict) and sw_skip_json.get("ok") is True, sw_skip.stdout
+        assert sw_skip_json.get("saved") is False and not z_skip.exists(), sw_skip_json
+
+        # 4b. Save from a LIVE direct-launch process (active ControlServer thread) that never
+        #     exits cleanly (terminated via SIGTERM), then verify the saved warmset reloads cleanly.
+        live_env = make_env()
+        live_proc = subprocess.Popen(
+            [
+                str(bins.llvmvm),
+                "run",
+                "--cache-dir",
+                str(cache_dir),
+                "--session",
+                sid,
+                "--control-dir",
+                str(ctrl_dir / "llvmvm"),
+                str(manifest),
+                "--",
+                "--type=renderer",
+                "--use-cold",
+                "--hold",
+            ],
+            env=live_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert live_proc.stdout is not None
+        ready_line = live_proc.stdout.readline()
+        kv_live = parse_kv(ready_line)
+        assert kv_live.get("role") == "88" and kv_live.get("cold") == "505", (ready_line, kv_live)
+        live_ctrl_sock = ctrl_dir / "llvmvm" / sid / f"proc-{live_proc.pid}.sock"
+        wait_for_socket(live_ctrl_sock, live_proc)
+
+        live_snap = tmp / "live_direct_snap.warmset"
+        sw_live = tc.run_cmd(
+            [
+                str(bins.llvmvm_ctl),
+                "save-warmset",
+                "--control-dir",
+                str(ctrl_dir / "llvmvm"),
+                "--json",
+                str(live_proc.pid),
+                str(live_snap),
+            ],
+            env=make_env(),
+        )
+        sw_live_json = tc.parse_json_from_output(sw_live.stdout)
+        assert isinstance(sw_live_json, dict) and sw_live_json.get("ok") is True, sw_live.stdout
+        assert sw_live_json.get("saved") is True and sw_live_json.get("modules", 0) >= 5, sw_live_json
+        assert live_snap.is_file()
+        live_snap_text = live_snap.read_text(encoding="utf-8")
+        assert "M renderer_mod.o#0\n" in live_snap_text and "M cold_extra.o#0\n" in live_snap_text, live_snap_text
+        assert "sample_unittest.o" not in live_snap_text
+
+        # Terminate the live process via SIGTERM (no normal main() return) and reload its snapshot!
+        live_proc.terminate()
+        live_proc.wait(timeout=5)
+        live_proc = None
+
+        reload_res = tc.send_jsonrpc(z_ctrl_sock, "preload_warmset", {"path": str(live_snap)})
+        assert "result" in reload_res and reload_res["result"].get("ok") is True, reload_res
+        assert reload_res["result"]["skipped_errors"] == 0, reload_res
+        print("5. FR-022b live save_warmset RPC + llvmvm-ctl save-warmset CLI (zygote + active process) OK")
+
         # Clean shutdown
         zproc.terminate()
         assert zproc.wait(timeout=5) == 0
         assert not sock.exists()
-        print("PASS: m3_overlay_and_warmset (FR-005 + FR-006b + FR-007a verified)")
+        print("PASS: m3_overlay_and_warmset (FR-005 + FR-006b + FR-007a + FR-022b verified)")
         return 0
     finally:
-        if zproc is not None and zproc.poll() is None:
-            try:
-                zproc.kill()
-                zproc.wait(timeout=2)
-            except Exception:
-                pass
+        for proc in (live_proc, zproc):
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
         shutil.rmtree(tmp, ignore_errors=True)
 
 
