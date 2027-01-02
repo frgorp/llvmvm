@@ -567,7 +567,7 @@ Unswapped callers or existing heap objects holding a gen-1 descriptor pointer th
 
 ## FR-029: Filter-Aware Lazy Test-Object Promotion (`--hot-gtest-filter` / `--hot-pattern`)
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** High
 
 ### Problem

@@ -34,6 +34,7 @@
 
 #include "llvmvm/core/config.h"
 #include "llvmvm/core/types.h"
+#include "llvmvm/core/util.h"
 #include "llvmvm/hotswap/control_server.h"
 #include "llvmvm/hotswap/json_util.h"
 
@@ -85,6 +86,7 @@ void printUsage() {
       << "       [--reindex [--full-reindex]] [--manifest <path> ...] [--build-cmd <cmd>]\n"
       << "       [--jobs <N> | -j <N>] [--no-order-only] [--no-regen] [--skip-host-generators]\n"
       << "       [--lazy-dirty [--phase1-only] [--input-dirty-list <path>] [--lazy-threshold <N>]\n"
+      << "        [--hot-gtest-filter <filter> ...] [--hot-pattern <glob> ...]\n"
       << "        [--warmset <path> ...] [--warmset-dir <dir> ...]]\n"
       << "       [--explain-cmd <cmd>] [--write-dirty-list <path>] [--deps-log <filename>]\n"
       << "       [--overlay-dir <dir>] [--no-shadow-cache] [--dry-run | -n]\n"
@@ -3778,6 +3780,8 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   std::vector<std::string> manifest_paths;
   std::vector<std::string> warmset_files;
   std::vector<std::string> warmset_dirs;
+  std::vector<std::string> hot_gtest_filters;
+  std::vector<std::string> hot_patterns;
   std::string build_cmd;
   std::string explain_cmd;
   std::string deps_log_opt;
@@ -3812,6 +3816,10 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     else if (a.starts_with("--warmset=")) warmset_files.push_back(a.substr(10));
     else if (a == "--warmset-dir" && i + 1 < args.size()) warmset_dirs.push_back(args[++i]);
     else if (a.starts_with("--warmset-dir=")) warmset_dirs.push_back(a.substr(14));
+    else if (a == "--hot-gtest-filter" && i + 1 < args.size()) hot_gtest_filters.push_back(args[++i]);
+    else if (a.starts_with("--hot-gtest-filter=")) hot_gtest_filters.push_back(a.substr(19));
+    else if (a == "--hot-pattern" && i + 1 < args.size()) hot_patterns.push_back(args[++i]);
+    else if (a.starts_with("--hot-pattern=")) hot_patterns.push_back(a.substr(14));
     else if (a == "--build-cmd" && i + 1 < args.size()) build_cmd = args[++i];
     else if (a.starts_with("--build-cmd=")) build_cmd = a.substr(12);
     else if (a == "--explain-cmd" && i + 1 < args.size()) explain_cmd = args[++i];
@@ -4310,6 +4318,43 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       }
     }
   }
+  if (hot_gtest_filters.empty()) {
+    if (const char* env_hgf = std::getenv("LLVMVM_HOT_GTEST_FILTER"); env_hgf && *env_hgf) {
+      std::string_view sv(env_hgf);
+      size_t pos = 0;
+      while (pos <= sv.size()) {
+        size_t end = sv.find_first_of(";\n", pos);
+        std::string_view tok = (end == std::string_view::npos) ? sv.substr(pos)
+                                                               : sv.substr(pos, end - pos);
+        tok = util::trim(tok);
+        if (!tok.empty()) hot_gtest_filters.emplace_back(tok);
+        if (end == std::string_view::npos) break;
+        pos = end + 1;
+      }
+    }
+  }
+  if (hot_patterns.empty()) {
+    if (const char* env_hp = std::getenv("LLVMVM_HOT_PATTERN"); env_hp && *env_hp) {
+      std::string_view sv(env_hp);
+      size_t pos = 0;
+      while (pos <= sv.size()) {
+        size_t end = sv.find_first_of(";:, \t\n", pos);
+        std::string_view tok = (end == std::string_view::npos) ? sv.substr(pos)
+                                                               : sv.substr(pos, end - pos);
+        tok = util::trim(tok);
+        if (!tok.empty()) hot_patterns.emplace_back(tok);
+        if (end == std::string_view::npos) break;
+        pos = end + 1;
+      }
+    }
+  }
+  std::vector<util::GtestFilterPathMatcher> hot_gtest_matchers;
+  hot_gtest_matchers.reserve(hot_gtest_filters.size());
+  for (const auto& f : hot_gtest_filters) {
+    auto m = util::GtestFilterPathMatcher::compile(f);
+    if (!m.empty()) hot_gtest_matchers.push_back(std::move(m));
+  }
+  const bool has_hot_gtest_filter = !hot_gtest_matchers.empty();
   if (phase1_only && !lazy_dirty) {
     return emitError("--phase1-only requires --lazy-dirty");
   }
@@ -4342,6 +4387,8 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   uint64_t dirty_objs_total = 0;
   uint64_t hot_objs_count = 0;
   uint64_t lazy_objs_count = 0;
+  uint64_t hot_filter_promoted = 0;
+  uint64_t deferred_test_objs = 0;
   bool lazy_threshold_promoted = false;
   std::string dirty_tsv_path;
   std::string dirty_list_path;
@@ -4894,9 +4941,19 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     split_archive_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ar).count();
 
+    size_t non_test_dirty_count = 0;
+    if (has_hot_gtest_filter) {
+      for (const auto& obj : dirty_objs) {
+        if (!util::isTestRegistrationPath(obj)) ++non_test_dirty_count;
+      }
+    }
     const bool promote_all_dirty =
-        (lazy_threshold > 0 && !dirty_objs.empty() && dirty_objs.size() <= lazy_threshold);
-    lazy_threshold_promoted = promote_all_dirty;
+        !has_hot_gtest_filter && lazy_threshold > 0 && !dirty_objs.empty() &&
+        dirty_objs.size() <= lazy_threshold;
+    const bool promote_non_test_dirty =
+        has_hot_gtest_filter && lazy_threshold > 0 && non_test_dirty_count > 0 &&
+        non_test_dirty_count <= lazy_threshold;
+    lazy_threshold_promoted = promote_all_dirty || promote_non_test_dirty;
 
     std::vector<std::string> hot_objs;
     struct LazyEntry {
@@ -4907,23 +4964,61 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     if (promote_all_dirty) {
       hot_objs = dirty_objs;
     } else {
+      std::vector<std::string> query_objs;
+      if (promote_non_test_dirty) {
+        query_objs.reserve(dirty_objs.size() - non_test_dirty_count);
+        for (const auto& obj : dirty_objs) {
+          if (util::isTestRegistrationPath(obj)) query_objs.push_back(obj);
+        }
+      } else {
+        query_objs = dirty_objs;
+      }
+
       const auto t_src = std::chrono::steady_clock::now();
-      auto obj_inputs = dirty_objs.empty()
+      auto obj_inputs = query_objs.empty()
                             ? std::unordered_map<std::string, std::vector<std::string>>{}
                             : queryExplicitInputsFast(abs_out, wrapper_name, introspect_ninja,
-                                                      dirty_objs);
+                                                      query_objs);
       split_source_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_src)
               .count();
 
       const auto t_ws = std::chrono::steady_clock::now();
       const std::unordered_set<std::string> warmset_objs =
-          loadWarmsetObjPaths(warmset_files, warmset_dirs);
+          query_objs.empty() ? std::unordered_set<std::string>{}
+                             : loadWarmsetObjPaths(warmset_files, warmset_dirs);
       split_warmset_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ws)
               .count();
 
       for (const auto& obj : dirty_objs) {
+        const bool is_test_reg = util::isTestRegistrationPath(obj);
+        bool pattern_match = false;
+        for (const auto& pat : hot_patterns) {
+          if (util::globMatchPathOrBase(pat, obj)) {
+            pattern_match = true;
+            break;
+          }
+        }
+        bool gtest_match = false;
+        if (is_test_reg && !pattern_match && has_hot_gtest_filter) {
+          for (const auto& m : hot_gtest_matchers) {
+            if (m.matches(obj)) {
+              gtest_match = true;
+              break;
+            }
+          }
+        }
+        const bool filter_promoted = pattern_match || gtest_match;
+        if (filter_promoted) {
+          ++hot_filter_promoted;
+          hot_objs.push_back(obj);
+          continue;
+        }
+        if (promote_non_test_dirty && !is_test_reg) {
+          hot_objs.push_back(obj);
+          continue;
+        }
         std::string src;
         if (auto it = obj_inputs.find(obj); it != obj_inputs.end() && !it->second.empty()) {
           src = it->second.front();
@@ -4945,6 +5040,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
         if (is_hot) {
           hot_objs.push_back(obj);
         } else {
+          if (is_test_reg) ++deferred_test_objs;
           lazy_entries.push_back(LazyEntry{obj, std::move(src)});
         }
       }
@@ -5173,6 +5269,8 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       o["dirty_objs_total"] = dirty_objs_total;
       o["hot_objs"] = hot_objs_count;
       o["lazy_objs"] = lazy_objs_count;
+      o["hot_filter_promoted"] = hot_filter_promoted;
+      o["deferred_test_objs"] = deferred_test_objs;
       o["lazy_threshold_promoted"] = lazy_threshold_promoted;
       o["dirty_objs_tsv"] = dirty_tsv_path;
       o["lazy_phase1_ms"] = std::round(lazy_phase1_ms * 100.0) / 100.0;

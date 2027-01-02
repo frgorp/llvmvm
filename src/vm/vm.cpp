@@ -49,65 +49,6 @@ std::string parentDirOf(const std::string& path) {
   return p.empty() ? std::string(".") : p.string();
 }
 
-std::string toLowerStripUnderscores(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (unsigned char c : s) {
-    if (c == '_') continue;
-    out.push_back(static_cast<char>(std::tolower(c)));
-  }
-  return out;
-}
-
-std::string stripUnderscores(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (unsigned char c : s) {
-    if (c == '_') continue;
-    out.push_back(static_cast<char>(c));
-  }
-  return out;
-}
-
-// Strips trailing gtest suite suffixes (e.g. "PrefetchServiceTest" -> "prefetchservice")
-// so anonymous-namespace TEST_P suites still match "*_unittest.o" / "*_browsertest.o"
-// filenames (where "unittest" inserts "uni" before "test").
-std::string deriveSuiteStem(std::string_view lower_no_underscore) {
-  static constexpr std::string_view kSuiteSuffixes[] = {
-      "interactiveuitest", "interactiveuitests",
-      "browsertest", "browsertests",
-      "unittest", "unittests",
-      "pixeltest", "pixeltests",
-      "perftest", "perftests",
-      "apitest", "apitests",
-      "datatest", "datatests",
-      "tests", "test",
-  };
-  for (std::string_view suf : kSuiteSuffixes) {
-    if (lower_no_underscore.size() > suf.size() &&
-        lower_no_underscore.ends_with(suf)) {
-      std::string_view stem =
-          lower_no_underscore.substr(0, lower_no_underscore.size() - suf.size());
-      if (stem.size() >= 4) return std::string(stem);
-    }
-  }
-  return {};
-}
-
-// Extracts the normalized basename stem of a test-registration object file
-// (e.g. "obj/.../template_url_service_util_unittest.o" -> "templateurlserviceutil")
-// so anonymous-namespace fixtures with an extra suffix word (e.g. "...LoadTest")
-// still match their owning translation unit.
-std::string deriveTestFileStem(std::string_view file_path) {
-  std::string_view base = util::baseName(file_path);
-  const size_t dot = base.rfind('.');
-  if (dot != std::string_view::npos) base = base.substr(0, dot);
-  std::string norm = toLowerStripUnderscores(base);
-  std::string stem = deriveSuiteStem(norm);
-  // Require >= 8 chars to avoid broad single-word stems (e.g. "sample", "util").
-  return stem.size() >= 8 ? stem : std::string{};
-}
-
 bool isTestRegistrationFile(std::string_view file_path) {
   return util::isTestRegistrationPath(file_path);
 }
@@ -115,66 +56,6 @@ bool isTestRegistrationFile(std::string_view file_path) {
 Error writeWarmsetDataAtomic(const std::string& path,
                              const jit::WarmsetData& ws,
                              bool verbose);
-
-std::string longestNonWildcardSegment(std::string_view part) {
-  std::string best;
-  size_t i = 0;
-  while (i < part.size()) {
-    while (i < part.size() && (part[i] == '/' || part[i] == '*' || part[i] == '?')) {
-      ++i;
-    }
-    size_t start = i;
-    while (i < part.size() && part[i] != '/' && part[i] != '*' && part[i] != '?') {
-      ++i;
-    }
-    std::string_view seg = part.substr(start, i - start);
-    if (seg.size() >= 3 && seg.size() > best.size()) {
-      best.assign(seg);
-    }
-  }
-  return best;
-}
-
-std::optional<std::vector<std::string>> parsePositiveGtestNeedles(
-    std::string_view filter_expr) {
-  const size_t minus_pos = filter_expr.find('-');
-  std::string_view positive = (minus_pos == std::string_view::npos)
-                                  ? filter_expr
-                                  : filter_expr.substr(0, minus_pos);
-  if (positive.empty()) return std::nullopt;
-
-  std::vector<std::string> needles;
-  size_t pos = 0;
-  while (pos <= positive.size()) {
-    size_t colon = positive.find(':', pos);
-    std::string_view pat = (colon == std::string_view::npos)
-                               ? positive.substr(pos)
-                               : positive.substr(pos, colon - pos);
-    if (!pat.empty()) {
-      const size_t dot = pat.find('.');
-      std::string needle;
-      if (dot != std::string_view::npos) {
-        needle = longestNonWildcardSegment(pat.substr(0, dot));
-        if (needle.empty()) {
-          needle = longestNonWildcardSegment(pat.substr(dot + 1));
-        }
-      } else {
-        needle = longestNonWildcardSegment(pat);
-      }
-      if (needle.empty()) {
-        // Contains a catch-all or too-short pattern (e.g. "*" or "*.*").
-        return std::nullopt;
-      }
-      if (std::find(needles.begin(), needles.end(), needle) == needles.end()) {
-        needles.push_back(std::move(needle));
-      }
-    }
-    if (colon == std::string_view::npos) break;
-    pos = colon + 1;
-  }
-  if (needles.empty()) return std::nullopt;
-  return needles;
-}
 
 std::optional<std::unordered_set<ModuleId>> computeAllowedCtorModules(
     const index::ManifestReader& manifest,
@@ -280,51 +161,14 @@ std::optional<std::unordered_set<ModuleId>> computeAllowedCtorModules(
   }
   if (!filter_expr.has_value()) return std::nullopt;
 
-  auto needles_opt = parsePositiveGtestNeedles(*filter_expr);
+  auto needles_opt = util::parsePositiveGtestNeedles(*filter_expr);
   if (!needles_opt.has_value()) return std::nullopt;
-  const auto& needles = *needles_opt;
-
-  std::vector<std::string> needles_norm;
-  std::vector<std::pair<std::string, std::string>> needles_boundary;
-  needles_norm.reserve(needles.size() * 2);
-  needles_boundary.reserve(needles.size());
-  for (const auto& n : needles) {
-    std::string orig_no_us = stripUnderscores(n);
-    std::string norm = toLowerStripUnderscores(n);
-    std::string stem = deriveSuiteStem(norm);
-    if (!norm.empty()) {
-      needles_boundary.emplace_back(norm, std::move(orig_no_us));
-      needles_norm.push_back(std::move(norm));
-    }
-    if (!stem.empty()) needles_norm.push_back(std::move(stem));
-  }
+  const util::GtestNeedleMatcher matcher = util::buildGtestNeedleMatcher(*needles_opt);
 
   std::unordered_set<ModuleId> unmatched_candidates;
   size_t kept_tests = 0;
   for (const auto& [mid, path] : test_candidates) {
-    const std::string path_norm = toLowerStripUnderscores(path);
-    bool matched = false;
-    for (const auto& n : needles_norm) {
-      if (!n.empty() && path_norm.find(n) != std::string::npos) {
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) {
-      const std::string file_stem = deriveTestFileStem(path);
-      if (!file_stem.empty()) {
-        for (const auto& [lower_n, orig_no_us] : needles_boundary) {
-          if (!lower_n.starts_with(file_stem)) continue;
-          if (orig_no_us.size() == file_stem.size() ||
-              std::isupper(static_cast<unsigned char>(orig_no_us[file_stem.size()])) ||
-              std::isdigit(static_cast<unsigned char>(orig_no_us[file_stem.size()]))) {
-            matched = true;
-            break;
-          }
-        }
-      }
-    }
-    if (matched) {
+    if (matcher.matchesPath(path)) {
       allowed.insert(mid);
       ++kept_tests;
     } else {
@@ -334,7 +178,7 @@ std::optional<std::unordered_set<ModuleId>> computeAllowedCtorModules(
 
   if (!unmatched_candidates.empty()) {
     auto sym_matches =
-        manifest.collectModulesMatchingPatterns(unmatched_candidates, needles);
+        manifest.collectModulesMatchingPatterns(unmatched_candidates, matcher.raw_needles);
     for (ModuleId mid : sym_matches) {
       allowed.insert(mid);
       ++kept_tests;

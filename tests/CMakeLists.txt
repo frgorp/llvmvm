@@ -21,6 +21,11 @@ llvmvm_add_unit_test(test_bump_arena
   llvmvm_core
 )
 
+llvmvm_add_unit_test(test_gtest_filter_matcher
+  unit/test_gtest_filter_matcher.cpp
+  llvmvm_core
+)
+
 llvmvm_add_unit_test(test_trampoline_metadata
   unit/test_trampoline_metadata.cpp
   llvmvm_hotswap

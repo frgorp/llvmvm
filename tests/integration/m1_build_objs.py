@@ -477,10 +477,11 @@ build app_alias: phony phony/app/my_app
         test_multi_target_build_objs(bins, ninja_bin, base_env)
         test_lazy_dirty_build_objs(bins, ninja_bin, base_env)
         test_explain_cmd_phase1_restat_and_split(bins, ninja_bin, base_env)
+        test_hot_gtest_filter(bins, ninja_bin, base_env)
         test_pch_mode_lazy(bins, ninja_bin, base_env)
         test_symbolize_cli_errors(bins, base_env)
 
-        print("PASS: m1_build_objs (8 builder + 3 auto-regen + 4 skip-host-gen + shadow-cache/solink/overlay + multi-target + lazy-dirty + explain-cmd/restat + pch-lazy + CLI checks)")
+        print("PASS: m1_build_objs (8 builder + 3 auto-regen + 4 skip-host-gen + shadow-cache/solink/overlay + multi-target + lazy-dirty + explain-cmd/restat + hot-gtest-filter + pch-lazy + CLI checks)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -2152,6 +2153,189 @@ def test_pch_mode_lazy(
         # Invalid mode rejected cleanly.
         run_compile(tu1, ["--pch-mode=bogus"], base_env, expect_ok=False)
         print("16. FR-023b --pch-mode=lazy + LLVMVM_PCH_MODE + invalid mode OK")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_hot_gtest_filter(
+    bins: tc.BuildBins, ninja_bin: str, base_env: dict[str, str]
+) -> None:
+    """Tests FR-029 --hot-gtest-filter / --hot-pattern filter-aware lazy test-object promotion."""
+    gcc_flag = f"--gcc-install-dir={tc.GCC_INSTALL_DIR}" if tc.GCC_INSTALL_DIR else ""
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m1_hot_gtest_"))
+    try:
+        src = tmp / "src"
+        out = tmp / "out"
+        src.mkdir()
+        (out / "obj/test_support_ui").mkdir(parents=True)
+
+        tc.write_text(src / "common.h", "#pragma once\nint common_val();\n")
+        tc.write_text(src / "prod.cc", '#include "common.h"\nint common_val() { return 1; }\n')
+        tc.write_text(src / "harness.cc", '#include "common.h"\nint harness_val() { return common_val(); }\n')
+        tc.write_text(src / "alpha_unittest.cc", '#include "common.h"\nint alpha_val() { return common_val(); }\n')
+        tc.write_text(src / "beta_browsertest.cc", '#include "common.h"\nint beta_val() { return common_val(); }\n')
+        tc.write_text(src / "gamma_test.cc", '#include "common.h"\nint gamma_val() { return common_val(); }\n')
+        tc.write_text(src / "in_process_browser_test.cc", '#include "common.h"\nint support_val() { return common_val(); }\n')
+        tc.write_text(src / "main.cc", 'extern int common_val();\nint main() { return common_val() - 1; }\n')
+
+        tc.write_text(
+            out / "build.ninja",
+            f"rule cxx\n"
+            f"  command = {tc.CLANGXX} {gcc_flag} -std=c++23 -O0 -I../src -MD -MF $out.d -c $in -o $out\n"
+            f"  depfile = $out.d\n"
+            f"  deps = gcc\n"
+            f"rule link\n"
+            f"  command = {tc.CLANGXX} {gcc_flag} $in -o $out\n"
+            f"build obj/prod.o: cxx ../src/prod.cc\n"
+            f"build obj/harness.o: cxx ../src/harness.cc\n"
+            f"build obj/alpha_unittest.o: cxx ../src/alpha_unittest.cc\n"
+            f"build obj/beta_browsertest.o: cxx ../src/beta_browsertest.cc\n"
+            f"build obj/gamma_test.o: cxx ../src/gamma_test.cc\n"
+            f"build obj/test_support_ui/in_process_browser_test.o: cxx ../src/in_process_browser_test.cc\n"
+            f"build obj/main.o: cxx ../src/main.cc\n"
+            f"build my_app: link obj/prod.o obj/harness.o obj/alpha_unittest.o obj/beta_browsertest.o obj/gamma_test.o obj/test_support_ui/in_process_browser_test.o obj/main.o\n",
+        )
+
+        # Clean initial build of objects (no link).
+        r0 = run_ctl(
+            bins, ["--out-dir", str(out), "--target", "my_app", "--no-regen", "--json"], env=base_env
+        )
+        assert json.loads(r0.stdout)["ok"] is True
+
+        def dirty_header() -> dict[str, int]:
+            objs = [
+                "obj/prod.o",
+                "obj/harness.o",
+                "obj/alpha_unittest.o",
+                "obj/beta_browsertest.o",
+                "obj/gamma_test.o",
+                "obj/test_support_ui/in_process_browser_test.o",
+            ]
+            mtimes = {o: (out / o).stat().st_mtime_ns for o in objs}
+            tc.write_text(
+                src / "common.h",
+                f"#pragma once\n// bump {time.time_ns()}\nint common_val();\n",
+            )
+            ensure_newer_present(src / "common.h", max(mtimes.values()))
+            return mtimes
+
+        def run_lazy(extra: list[str], env: dict[str, str] | None = None) -> dict:
+            r = run_ctl(
+                bins,
+                ["--out-dir", str(out), "--target", "my_app", "--lazy-dirty", "--no-regen", "--json"]
+                + extra,
+                env=env or base_env,
+            )
+            return json.loads(r.stdout)
+
+        # 1. Acceptance test: --lazy-threshold 100 --hot-gtest-filter 'AlphaTest.*'
+        #    using --phase1-only / --input-dirty-list round-trip.
+        dirty_list = tmp / "dirty_fr029.lst"
+        dirty_header()
+        j_p1 = run_lazy(["--phase1-only", "--write-dirty-list", str(dirty_list)])
+        assert j_p1["ok"] is True and j_p1["phase1_only"] is True, j_p1
+        assert len(dirty_list.read_text().splitlines()) == 6, dirty_list.read_text()
+
+        # Restrict dirty list to the 5 acceptance objects first.
+        five_list = tmp / "five.lst"
+        five_list.write_text(
+            "\n".join([
+                "obj/alpha_unittest.o",
+                "obj/beta_browsertest.o",
+                "obj/gamma_test.o",
+                "obj/harness.o",
+                "obj/prod.o",
+            ]) + "\n"
+        )
+        tsv = out / ".llvmvm_dirty_objs.tsv"
+        mt1 = {
+            o: (out / o).stat().st_mtime_ns
+            for o in (
+                "obj/prod.o",
+                "obj/harness.o",
+                "obj/alpha_unittest.o",
+                "obj/beta_browsertest.o",
+                "obj/gamma_test.o",
+            )
+        }
+        j1 = run_lazy([
+            "--input-dirty-list", str(five_list),
+            "--lazy-threshold", "100",
+            "--hot-gtest-filter", "AlphaTest.*",
+        ])
+        assert j1["ok"] is True, j1
+        assert j1["lazy_threshold_promoted"] is True, j1
+        assert j1["hot_objs"] == 3 and j1["lazy_objs"] == 2, j1
+        assert j1["hot_filter_promoted"] == 1 and j1["deferred_test_objs"] == 2, j1
+        assert (out / "obj/prod.o").stat().st_mtime_ns > mt1["obj/prod.o"]
+        assert (out / "obj/harness.o").stat().st_mtime_ns > mt1["obj/harness.o"]
+        assert (out / "obj/alpha_unittest.o").stat().st_mtime_ns > mt1["obj/alpha_unittest.o"]
+        assert (out / "obj/beta_browsertest.o").stat().st_mtime_ns == mt1["obj/beta_browsertest.o"]
+        assert (out / "obj/gamma_test.o").stat().st_mtime_ns == mt1["obj/gamma_test.o"]
+        deferred_objs = {line.split("\t")[0] for line in tsv.read_text().splitlines() if line}
+        assert deferred_objs == {"obj/beta_browsertest.o", "obj/gamma_test.o"}, deferred_objs
+
+        # 2. --hot-pattern promotes test_support_ui/in_process_browser_test.o even though
+        #    it ends in _test.o (matches isTestRegistrationPath).
+        six_list = tmp / "six.lst"
+        six_list.write_text(
+            "\n".join([
+                "obj/alpha_unittest.o",
+                "obj/beta_browsertest.o",
+                "obj/gamma_test.o",
+                "obj/harness.o",
+                "obj/prod.o",
+                "obj/test_support_ui/in_process_browser_test.o",
+            ]) + "\n"
+        )
+        j2 = run_lazy([
+            "--input-dirty-list", str(six_list),
+            "--lazy-threshold", "100",
+            "--hot-gtest-filter", "AlphaTest.*",
+            "--hot-pattern", "*/test_support*/*",
+            "--dry-run",
+        ])
+        assert j2["ok"] is True, j2
+        assert j2["hot_objs"] == 4 and j2["lazy_objs"] == 2, j2
+        assert j2["hot_filter_promoted"] == 2 and j2["deferred_test_objs"] == 2, j2
+
+        # 3. Repeatable --hot-gtest-filter + negative exclusions (whole-suite vs single-case).
+        j3 = run_lazy([
+            "--input-dirty-list", str(six_list),
+            "--lazy-threshold", "100",
+            "--hot-gtest-filter", "AlphaTest.*-AlphaTest.Disabled",
+            "--hot-gtest-filter", "BetaTest.*:GammaTest.*-GammaTest.*",
+            "--dry-run",
+        ])
+        assert j3["ok"] is True, j3
+        assert j3["hot_objs"] == 4 and j3["lazy_objs"] == 2, j3
+        assert j3["hot_filter_promoted"] == 2 and j3["deferred_test_objs"] == 2, j3
+
+        # 4. Env vars LLVMVM_HOT_GTEST_FILTER and LLVMVM_HOT_PATTERN.
+        env_hgf = dict(base_env)
+        env_hgf["LLVMVM_HOT_GTEST_FILTER"] = "AlphaTest.*"
+        env_hgf["LLVMVM_HOT_PATTERN"] = "*/test_support*/*,gamma_test.o"
+        j4 = run_lazy([
+            "--input-dirty-list", str(six_list),
+            "--lazy-threshold", "100",
+            "--dry-run",
+        ], env=env_hgf)
+        assert j4["ok"] is True, j4
+        assert j4["hot_objs"] == 5 and j4["lazy_objs"] == 1, j4
+        assert j4["hot_filter_promoted"] == 3 and j4["deferred_test_objs"] == 1, j4
+
+        # 5. Without --hot-gtest-filter, FR-026 semantics are unchanged (all 6 promoted).
+        j5 = run_lazy([
+            "--input-dirty-list", str(six_list),
+            "--lazy-threshold", "100",
+            "--dry-run",
+        ])
+        assert j5["ok"] is True, j5
+        assert j5["lazy_threshold_promoted"] is True, j5
+        assert j5["hot_objs"] == 6 and j5["lazy_objs"] == 0, j5
+        assert j5["hot_filter_promoted"] == 0 and j5["deferred_test_objs"] == 0, j5
+
+        print("17. FR-029 --hot-gtest-filter / --hot-pattern + env vars + round-trip OK")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
