@@ -282,3 +282,75 @@ Workflows spanning multiple test suites (e.g., `components_unittests` + `browser
 ### Acceptance Criteria
 - Passing two `--target` flags builds the union of both targets' link inputs in a single Ninja invocation with zero native links of either target, caches cleanly in `.llvmvm_nolink_cache/`, and reindexes both manifests cleanly.
 - Integration test in `m1_build_objs.py` verifying multi-target dedup, shadow caching, `--skip-host-generators`, and multi-manifest `--reindex`.
+
+---
+
+## FR-016: Post-Link `-O2` Tiered `ObjectCache`, `prewarm-cache`, & Trampoline Spare Stubs
+
+- **Status:** In Progress
+- **Priority:** High
+
+### Problem
+1. ThinLTO bitcode `.o` files stop after the pre-link IR pipeline (omitting loop vectorization, SLP, and main unrolling), and `llvmvm` currently runs only `-O1` or `-O0` backend codegen without post-link IR optimization. Additionally, newly edited modules and newly created build directories fall back to `-O0` (`FastISel`) and are never upgraded.
+2. On forked test workers, allocating the first new trampoline slot copies both committed trampoline buffers (~14 MiB of private pages per child) even when only a handful of lazy slots are needed.
+
+### Proposed Design
+1. **Optimized cache tier (`2-postlink-v1`):** Run LLVM's `ThinLTOPostLink` `-O2` module optimization pipeline (after `LowerLTOIntrinsicsPass` and before `HotswapRewritePass`, extracting inlining metadata post-opt) followed by `-O2` backend codegen. Keep `kObjectCacheAbiSalt` unchanged so existing cache entries remain valid.
+2. **Tiered cache lookup:** Resolve `ObjectCache` keys in priority order `2-postlink-v1 → O1 → O0` (both in lookup and `isCompiled()`), while cold cache misses and live hotswaps still compile fast at `-O0` (`FastISel`). Expose per-tier hit/compile telemetry in preload logs and `status`.
+3. **Offline resumable prewarm CLI:** Add `llvmvm prewarm-cache --opt=2 <manifest> [--warmset <ws> ...] [-j N] [--limit N]` to pre-populate optimized cache entries across all cores (resumable, skipping existing entries).
+4. **Pre-emitted spare trampoline stubs:** Have the zygote pre-emit a pool of spare stubs (e.g., 64k primary + 64k lazy stubs) before `fork()` so forked children consume pre-written stubs without triggering a full fork-private dual-map copy until the spare pool is exhausted.
+
+### Acceptance Criteria
+- Tier lookup priority (`opt2 → opt1 → opt0`), resumable `prewarm-cache`, edited-module `-O0` fallback + upgrade, exceptions/TLS/vtables, and hotswap of an optimized module all pass unit/integration tests.
+- Forked children allocating small numbers of new lazy slots do not trigger the full trampoline buffer COW copy.
+
+---
+
+## FR-017: Demand-Compiled Stale Objects (`build-objs --lazy-dirty`) & Fast Shadow/GTest Pruning
+
+- **Status:** In Progress
+- **Priority:** High
+
+### Problem
+1. Editing a widely-included header or IDL file dirties hundreds of `.o` files across a large binary, even when a targeted test run only executes 10–15% of them. Because `llvmvm` performs no static link, compiling unexecuted reverse-dependency `.o` files wastes most of the header/IDL build wall time.
+2. `--gtest_list_tests` currently disables selective test-constructor pruning, executing `.init_array` across all test object files even when paired with a targeted `--gtest_filter`.
+3. Warm `build-objs --skip-host-generators` shadow cache hits still spend ~2.7s re-statting thousands of `subninja` files and scanning directory trees instead of `<50 ms`.
+
+### Proposed Design
+1. **Two-phase `build-objs --lazy-dirty --warmset <ws> [--warmset-dir <dir>]`:**
+   - **Phase 1 (Eager Codegen):** Run a Ninja dry-run to find all dirty non-object codegen/data outputs (generated headers, IDL bindings, `.pcm`, `.pak`, `inputdeps`) and build them eagerly so all generated files are 100% up to date.
+   - **Phase 2 (Hot vs. Lazy Split):** Re-run Ninja dry-run post-`restat` to collect dirty `.o` targets. Compile only `D_hot = D_dirty ∩ (warmset ∪ generated_cc_objs ∪ directly_edited_objs ∪ non_thin_archive_members)` (plus parallel incremental `llvmvm-index`), and atomically record remaining `D_lazy = D_dirty \ D_hot` into `.llvmvm_dirty_objs.tsv` (with `dirty_since_ns`). Full `build-objs` clears `.llvmvm_dirty_objs.tsv`.
+2. **ABI-sound VM demand-compile hook (`DemandCompiler`):**
+   - When `JITEngine` lazily loads a module present in `.llvmvm_dirty_objs.tsv` whose overlay/base `.o` is older than `dirty_since_ns` (or encounters an unresolved symbol matching a `D_lazy` module), compile it on-demand into `LLVMVM_OBJ_OVERLAY_DIR` (proxied via `demand_compile` RPC to the unsandboxed zygote/control server when running inside a sandboxed child) before JITLinking it.
+   - Guarantees zero stale ABI-affected code can ever execute while skipping compilation of unexecuted reverse dependencies.
+3. **`--gtest_list_tests` filter ctor pruning:** Apply positive `--gtest_filter` (or `LLVMVM_GTEST_FILTER_HINT`) ctor pruning during `--gtest_list_tests` runs.
+4. **Sub-50ms FR-006a shadow cache hits:** Validate root build manifests (`build.ninja` / `toolchain.ninja`) cleanly and scope existing-executable scans so cache hits take `<50 ms`.
+
+### Acceptance Criteria
+- Editing a shared header with `--lazy-dirty` compiles only hot/generated `.o`s upfront, defers cold `.o`s, and automatically demand-compiles a deferred `.o` if a test actually executes it (verified with ABI/behavior change assertions, including sandboxed RPC path).
+- `--gtest_list_tests --gtest_filter=...` prunes unrelated test ctors cleanly.
+- Warm `build-objs --skip-host-generators` shadow cache hit drops below `50 ms`.
+
+---
+
+## FR-018: `MAP_SHARED` Descendant Warmset Learning, Compact Warmsets, Worker Profiling & Fast Stale Sweep
+
+- **Status:** In Progress
+- **Priority:** High
+
+### Problem
+1. Exit-based multi-role warmset recording (`LLVMVM_RECORD_WARMSET_DIR`) misses grandchild processes (e.g., GPU/renderer processes forked from an inner zygote that terminate via `_exit()` or signals) and emits every preloaded trampoline binding (`~455k` `S` lines = ~53 MiB per process), causing gigabytes of exit I/O contention under parallel test suites.
+2. `LLVMVM_PROFILE=1` only dumps counters in `~JITEngine()`, which forked test workers skip when calling `_exit()`, leaving child-process JIT/startup latency opaque.
+3. `--hotswap-on-stale` scans all 16k+ preloaded `.o` files on every incoming fork request, causing ~1–2M `stat()` syscalls during parallel multi-process test waves.
+
+### Proposed Design
+1. **Compact warmset export:** Export only on-demand resolved `S` lines (omitting already-preloaded module bindings that `preloadWarmset` automatically upgrades), shrinking per-process warmsets from ~53 MiB to a few hundred KiB and making `merge-warmsets` sub-second.
+2. **Lock-free `MAP_SHARED` descendant module learning (`--learn-descendants`):** Allocate a tiny anonymous `MAP_SHARED` bitset (~12 KiB for 100k manifest module IDs) per delegated root before `fork()`. Every descendant (including inner-forked grandchildren that `_exit`) atomically ORs its manifest module ID on `ModLoadState::Loaded` with zero FDs, zero threads, and zero exit-hook dependence. On worker reap, the zygote absorbs `(bits & ~baseline)` between requests.
+3. **Per-worker `_exit` profile snapshots (`LLVMVM_PROFILE=1`):** Emit compact per-request `pid/ppid/role` timing & JIT delta snapshots (accept, stale sweep, fork, ctor materialize/execute, guest main, lazy BC/cache hits/misses by tier) before worker `_exit()`.
+4. **Fast stale-check sweep:** Avoid redundant full-manifest `stat()` sweeps across back-to-back child requests inside an active test wave (e.g., checking overlay directory `mtime` / explicit debounce window while active workers are in flight, always performing an exact check on fresh idle requests or explicit RPCs).
+
+### Acceptance Criteria
+- Grandchild process loading a unique module and exiting via `_exit()` is learned by the persistent zygote so the next run loads it with zero lazy materialization.
+- Multi-process warmset recording produces compact files and merges cleanly in `<1s`.
+- `LLVMVM_PROFILE=1` prints per-worker timing and JIT delta breakdowns for forked test workers.
+- Integration tests covering descendant bitset learning, compact warmset export, and fast stale sweep correctness (never missing an edit between runs).
