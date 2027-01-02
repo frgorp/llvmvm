@@ -21,6 +21,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -62,6 +63,8 @@ void printUsage() {
       << "      Inspect retained metadata, types, symbols, and dependency/inlining graphs.\n\n"
       << "  symbolize <pid> <addr...> [--timeout <ms>] [--json]\n"
       << "      Symbolize one or more JIT slab addresses against a live process's address table.\n\n"
+      << "  warmset-preload <pid> <warmset_file...> [--timeout <ms>] [--json]\n"
+      << "      Incrementally preload one or more warmset files into a live process/zygote.\n\n"
       << "  swap [--pid <pid> | --role <browser|renderer|gpu|utility|zygote|standalone|all>]\n"
       << "       [--session <id>] [--module <id> ...] [--sub-module <N>] [--tier <0|1>]\n"
       << "       [--codegen-opt=<0|1|2>] [--no-parallel] [--timeout <ms>]\n"
@@ -71,33 +74,46 @@ void printUsage() {
       << "  build-objs [--out-dir <out/LlvmVm>] --target <name>\n"
       << "       [--reindex [--full-reindex]] [--manifest <path>] [--build-cmd <cmd>]\n"
       << "       [--jobs <N> | -j <N>] [--no-order-only] [--no-regen] [--skip-host-generators]\n"
-      << "       [--dry-run | -n] [--keep-ninja-file] [--json]\n"
+      << "       [--overlay-dir <dir>] [--no-shadow-cache] [--dry-run | -n]\n"
+      << "       [--keep-ninja-file] [--json]\n"
       << "      Rebuild ONLY the dirty link-step inputs (.o, .a, .rlib, .so, and order-only data deps)\n"
-      << "      of a Ninja target, skipping the final LINK step (useful after header edits). Before\n"
-      << "      parsing link edges, checks `build.ninja`'s generator rule/depfile (unless --no-regen)\n"
-      << "      and regenerates `build.ninja` automatically when build files change (e.g. BUILD.gn or\n"
+      << "      of an executable (`link`) or shared-library (`solink`) Ninja target, skipping the\n"
+      << "      final LINK step (useful after header edits). Before parsing link edges, checks\n"
+      << "      `build.ninja`'s generator rule/depfile (unless --no-regen) and regenerates\n"
+      << "      `build.ninja` automatically when build files change (e.g. BUILD.gn or\n"
       << "      CMakeLists.txt). With --skip-host-generators, omits executable link edges for any\n"
       << "      other executable that already exists on disk (e.g. snapshot/code-cache generators) via\n"
-      << "      a temporary shadow Ninja graph; safe when editing headers/schemas that do not change\n"
-      << "      the generator binary's behavior (run a full build-objs after VM snapshot, IDL, or\n"
-      << "      generator-code layout changes). Uses $LLVMVM_BUILD_CMD (when --build-cmd is omitted),\n"
-      << "      else $NINJA, else `autoninja` if on PATH, else `ninja`, via a temporary\n"
-      << "      `subninja` wrapper with chunked phony targets (avoids OS argv length limits on large\n"
-      << "      targets). With --build-cmd (or --build-cmd=CMD), {out_dir}, {ninja_file}, and\n"
-      << "      {targets} are substituted (otherwise `-f <wrapper> <phony>` is appended with\n"
-      << "      cwd=<out-dir>). With --reindex, runs `llvmvm-index --incremental --ninja-dir <out-dir>\n"
-      << "      --target <name> -o <manifest>` afterwards (pass --full-reindex to omit --incremental).\n\n"
-      << "  compile [--out-dir <out/LlvmVm>] [--in-place | --out-obj-dir <dir>]\n"
+      << "      a cached shadow Ninja graph under `<out-dir>/.llvmvm_nolink_cache/` (disable caching\n"
+      << "      with --no-shadow-cache); safe when editing headers/schemas that do not change the\n"
+      << "      generator binary's behavior (run a full build-objs after VM snapshot, IDL, or\n"
+      << "      generator-code layout changes). When --overlay-dir (or $LLVMVM_OBJ_OVERLAY_DIR) is\n"
+      << "      set, prunes stale overlay .o files whose base .o was just rebuilt. Uses\n"
+      << "      $LLVMVM_BUILD_CMD (when --build-cmd is omitted), else $NINJA, else `autoninja` if on\n"
+      << "      PATH, else `ninja`, via a `subninja` wrapper with chunked phony targets (avoids OS\n"
+      << "      argv length limits on large targets). With --build-cmd (or --build-cmd=CMD),\n"
+      << "      {out_dir}, {ninja_file}, and {targets} are substituted (otherwise `-f <wrapper>\n"
+      << "      <phony>` is appended with cwd=<out-dir>). With --reindex, runs `llvmvm-index\n"
+      << "      --incremental --ninja-dir <out-dir> --target <name> -o <manifest>` afterwards (pass\n"
+      << "      --full-reindex to omit --incremental).\n\n"
+      << "  compile [--out-dir <out/LlvmVm>] [--in-place | --out-obj-dir <dir> | --overlay-dir <dir>]\n"
       << "       [--local | --ninja | --build-cmd <cmd>] [--jobs <N> | -j <N>]\n"
       << "       [--opt=<0|1|2|3>] [--no-debug | --keep-debug] [--keep-plugins]\n"
       << "       [--keep-split-lto | --no-split-lto] [--keep-sanitizers] [--keep-warnings]\n"
       << "       [--pch | --no-pch] [--pch-dir <dir>] [--extra-flag <flag>] [--json] <file.cc> [...]\n"
       << "      Recompile one or more TUs concurrently without connecting to a live process (for\n"
-      << "      one-shot test binaries or staged swaps). Reuses the Ninja rule cache and auto-preamble\n"
-      << "      PCH cache. Defaults to --in-place (atomic temp+rename over each Ninja target .o inside\n"
-      << "      <out-dir>) and preserves -fsplit-lto-unit so multi-submodule (#0/#1) manifests remain\n"
-      << "      valid on restart; pass --no-split-lto to strip it, or --out-obj-dir <dir> to emit\n"
-      << "      objects under a separate directory (preserving relative object paths).\n\n"
+      << "      one-shot test binaries or staged swaps). Reuses the Ninja rule cache and canonicalized\n"
+      << "      shared auto-preamble PCH cache. Defaults to --overlay-dir $LLVMVM_OBJ_OVERLAY_DIR if\n"
+      << "      that environment variable is set, else --in-place (atomic temp+rename over each Ninja\n"
+      << "      target .o inside <out-dir>). Both --in-place and --overlay-dir preserve\n"
+      << "      -fsplit-lto-unit so multi-submodule (#0/#1) manifests remain valid; pass\n"
+      << "      --no-split-lto to strip it, or --out-obj-dir <dir> to emit objects under a separate\n"
+      << "      directory (preserving relative object paths).\n\n"
+      << "  prewarm-pch [--out-dir <out/LlvmVm>] [--pch-dir <dir>] [--jobs <N> | -j <N>]\n"
+      << "       [--opt=<0|1|2|3>] [--no-debug | --keep-debug] [--keep-plugins]\n"
+      << "       [--keep-split-lto | --no-split-lto] [--keep-sanitizers] [--keep-warnings]\n"
+      << "       [--extra-flag <flag>] [--json] <file.cc> [...]\n"
+      << "      Pre-build canonicalized shared auto-preamble PCHs in parallel ahead of edits.\n"
+      << "      Deduplicates identical preambles across files before compiling.\n\n"
       << "  compile-and-swap [--pid <pid> | --role <role|all>] [--session <id>]\n"
       << "       [--out-dir <out/LlvmVm>] [--module <id> ...] [--sub-module <N>] [--tier <0|1>]\n"
       << "       [--local | --ninja | --build-cmd <cmd>] [--jobs <N> | -j <N>]\n"
@@ -1763,7 +1779,7 @@ Result<NinjaLinkEdge> findNinjaLinkEdge(const fs::path& abs_out, const std::stri
   std::vector<std::string> obj_subninjas;
   std::vector<std::string> other_subninjas;
   for (const auto& sub : top.subninjas) {
-    if (sub == "toolchain.ninja") {
+    if (sub == "toolchain.ninja" || sub.ends_with("/toolchain.ninja")) {
       TopNinjaScan tc;
       scanNinjaFileForLinkOrGraph(abs_out / sub, sub, candidates, /*collect_graph=*/true, tc);
       for (auto& [k, v] : tc.phony_edges) top.phony_edges[k] = std::move(v);
@@ -1884,6 +1900,14 @@ Result<NinjaLinkEdge> findNinjaLinkEdge(const fs::path& abs_out, const std::stri
   for (auto& w : workers) w.join();
 
   if (found) return std::move(*found);
+
+  // Fallback for shared-library targets passed without `lib` prefix or `.so` suffix.
+  std::string clean_target = stripDotSlash(target);
+  if (!clean_target.empty() && clean_target.find('/') == std::string::npos &&
+      !clean_target.ends_with(".so") && !clean_target.starts_with("lib")) {
+    return findNinjaLinkEdge(abs_out, "lib" + clean_target + ".so");
+  }
+
   return Error::make(ErrorCode::NotFound,
                      "could not locate link build edge for target '" + target +
                          "' in '" + abs_out.string() + "'");
@@ -2294,6 +2318,7 @@ bool isExecutableLinkRuleName(std::string_view rule) {
   if (rule.find("solink") != std::string_view::npos ||
       rule.find("alink") != std::string_view::npos ||
       rule.find("SHARED_LIBRARY") != std::string_view::npos ||
+      rule.find("MODULE_LIBRARY") != std::string_view::npos ||
       rule.find("STATIC_LIBRARY") != std::string_view::npos) {
     return false;
   }
@@ -2398,9 +2423,29 @@ bool parseExecutableLinkOutputs(std::string_view logical_line,
   return !out_paths.empty();
 }
 
+struct ShadowFileStamp {
+  std::string rel_path;
+  int64_t mtime_sec = 0;
+  int64_t mtime_nsec = 0;
+  int64_t size = -1;
+};
+
+bool statRelFileStamp(const fs::path& abs_out, const std::string& rel_path, ShadowFileStamp& out) {
+  struct stat st {};
+  std::string full = (abs_out / rel_path).string();
+  if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  out.rel_path = rel_path;
+  out.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+  out.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+  out.size = static_cast<int64_t>(st.st_size);
+  return true;
+}
+
 struct ShadowNinjaResult {
   bool rewrote_root = false;
   std::vector<std::string> skipped_names;
+  std::vector<std::string> exec_basenames;
+  std::vector<std::string> touched_files;
   double elapsed_ms = 0.0;
 };
 
@@ -2415,7 +2460,10 @@ Result<ShadowNinjaResult> shadowNinjaWithoutHostGenerators(const fs::path& abs_o
   const fs::path tmp_dir = abs_out / tmp_rel_name;
   const std::string canonical_target = normalizeNinjaRelPath(target_output);
   const auto exec_basenames = collectExistingExecBasenames(abs_out);
+  result.exec_basenames.assign(exec_basenames.begin(), exec_basenames.end());
+  std::sort(result.exec_basenames.begin(), result.exec_basenames.end());
   if (exec_basenames.empty()) {
+    result.touched_files.push_back("build.ninja");
     result.elapsed_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return result;
@@ -2424,6 +2472,7 @@ Result<ShadowNinjaResult> shadowNinjaWithoutHostGenerators(const fs::path& abs_o
   std::unordered_map<std::string, bool> visited_rewritten;
   std::unordered_set<std::string> visiting;
   std::unordered_set<std::string> skipped_set;
+  std::unordered_set<std::string> touched_set;
   std::string shadow_err;
 
   auto assembleLogicalLine = [](const std::string& content,
@@ -2466,6 +2515,9 @@ Result<ShadowNinjaResult> shadowNinjaWithoutHostGenerators(const fs::path& abs_o
     if (!readFileToString(src_path, content)) {
       visited_rewritten[norm_rel] = false;
       return false;
+    }
+    if (touched_set.insert(norm_rel).second) {
+      result.touched_files.push_back(norm_rel);
     }
 
     visiting.insert(norm_rel);
@@ -2620,12 +2672,14 @@ Result<ShadowNinjaResult> shadowNinjaWithoutHostGenerators(const fs::path& abs_o
     if (modified) {
       std::error_code ec;
       if (!fs::exists(tmp_dir, ec)) {
-        if (::mkdir(tmp_dir.c_str(), 0700) != 0 && errno != EEXIST) {
-          shadow_err = "failed to create temporary shadow directory '" + tmp_dir.string() +
-                       "': " + std::strerror(errno);
+        fs::create_directories(tmp_dir, ec);
+        if (ec) {
+          shadow_err = "failed to create shadow directory '" + tmp_dir.string() +
+                       "': " + ec.message();
           visiting.erase(norm_rel);
           return false;
         }
+        ::chmod(tmp_dir.c_str(), 0700);
       }
       fs::path shadow_path = tmp_dir / norm_rel;
       if (shadow_path.has_parent_path()) {
@@ -2654,9 +2708,232 @@ Result<ShadowNinjaResult> shadowNinjaWithoutHostGenerators(const fs::path& abs_o
     return Error::make(ErrorCode::IOError, shadow_err);
   }
   std::sort(result.skipped_names.begin(), result.skipped_names.end());
+  std::sort(result.touched_files.begin(), result.touched_files.end());
   result.elapsed_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return result;
+}
+
+struct NoLinkCacheMeta {
+  std::string link_output;
+  std::string link_rule;
+  std::string source_ninja;
+  uint64_t explicit_count = 0;
+  uint64_t implicit_count = 0;
+  uint64_t solibs_count = 0;
+  uint64_t order_only_count = 0;
+  bool rewrote_root = false;
+  std::vector<std::string> skipped_names;
+};
+
+bool tryLoadNoLinkCache(const fs::path& abs_out,
+                        const fs::path& cache_entry_dir,
+                        const std::string& target,
+                        bool include_order_only,
+                        bool skip_host_generators,
+                        NoLinkCacheMeta& out_meta) {
+  std::string raw;
+  if (!readFileToString(cache_entry_dir / "meta.json", raw)) return false;
+  auto parsed = json::parse(raw);
+  if (!parsed.ok() || !parsed.value().isObject()) return false;
+  const auto& obj = parsed.value();
+
+  auto getInt = [&](const char* k, int64_t def = -1) -> int64_t {
+    const auto* v = obj.get(k);
+    return v ? v->asInt(def) : def;
+  };
+  auto getBool = [&](const char* k, bool def = false) -> bool {
+    const auto* v = obj.get(k);
+    return (v && v->isBool()) ? v->asBool() : def;
+  };
+  auto getStr = [&](const char* k) -> std::string {
+    const auto* v = obj.get(k);
+    return (v && v->isString()) ? v->asString() : "";
+  };
+
+  if (getInt("version") != 1) return false;
+  if (getStr("target") != target) return false;
+  if (getBool("include_order_only") != include_order_only) return false;
+  if (getBool("skip_host_generators") != skip_host_generators) return false;
+
+  std::error_code ec;
+  if (!fs::is_regular_file(cache_entry_dir / "wrapper.ninja", ec)) return false;
+  bool rewrote_root = getBool("rewrote_root");
+  if (rewrote_root && !fs::is_regular_file(cache_entry_dir / "shadow/build.ninja", ec)) {
+    return false;
+  }
+
+  const auto* files_v = obj.get("files");
+  if (!files_v || !files_v->isArray() || files_v->asArray().empty()) return false;
+  for (const auto& fv : files_v->asArray()) {
+    if (!fv.isObject()) return false;
+    const auto* rp = fv.get("rel_path");
+    const auto* ms = fv.get("mtime_sec");
+    const auto* mn = fv.get("mtime_nsec");
+    const auto* sz = fv.get("size");
+    if (!rp || !rp->isString() || !ms || !mn || !sz) return false;
+    ShadowFileStamp cur;
+    if (!statRelFileStamp(abs_out, rp->asString(), cur)) return false;
+    if (cur.mtime_sec != ms->asInt() || cur.mtime_nsec != mn->asInt() || cur.size != sz->asInt()) {
+      return false;
+    }
+  }
+
+  std::vector<std::string> skipped;
+  if (const auto* sk = obj.get("skipped_names"); sk && sk->isArray()) {
+    for (const auto& sv : sk->asArray()) {
+      if (!sv.isString()) return false;
+      skipped.push_back(sv.asString());
+    }
+  }
+
+  if (skip_host_generators) {
+    for (const auto& srel : skipped) {
+      struct stat st {};
+      std::string full = (abs_out / srel).string();
+      if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    }
+    const auto* eb_v = obj.get("exec_basenames");
+    if (!eb_v || !eb_v->isArray()) return false;
+    std::vector<std::string> cached_eb;
+    cached_eb.reserve(eb_v->asArray().size());
+    for (const auto& ev : eb_v->asArray()) {
+      if (!ev.isString()) return false;
+      cached_eb.push_back(ev.asString());
+    }
+    auto cur_eb_set = collectExistingExecBasenames(abs_out);
+    std::vector<std::string> cur_eb(cur_eb_set.begin(), cur_eb_set.end());
+    std::sort(cur_eb.begin(), cur_eb.end());
+    if (cur_eb != cached_eb) return false;
+  }
+
+  out_meta.link_output = getStr("link_output");
+  out_meta.link_rule = getStr("link_rule");
+  out_meta.source_ninja = getStr("source_ninja");
+  out_meta.explicit_count = obj.get("explicit_inputs") ? obj.get("explicit_inputs")->asUint() : 0;
+  out_meta.implicit_count = obj.get("implicit_inputs") ? obj.get("implicit_inputs")->asUint() : 0;
+  out_meta.solibs_count = obj.get("solibs") ? obj.get("solibs")->asUint() : 0;
+  out_meta.order_only_count =
+      obj.get("order_only_inputs") ? obj.get("order_only_inputs")->asUint() : 0;
+  out_meta.rewrote_root = rewrote_root;
+  out_meta.skipped_names = std::move(skipped);
+  return true;
+}
+
+bool writeNoLinkCacheMeta(const fs::path& cache_entry_dir,
+                          const std::string& target,
+                          bool include_order_only,
+                          bool skip_host_generators,
+                          const NoLinkCacheMeta& meta,
+                          const std::vector<std::string>& exec_basenames,
+                          const std::vector<ShadowFileStamp>& stamps) {
+  json::Value o = json::Value::object();
+  o["version"] = 1;
+  o["target"] = target;
+  o["include_order_only"] = include_order_only;
+  o["skip_host_generators"] = skip_host_generators;
+  o["link_output"] = meta.link_output;
+  o["link_rule"] = meta.link_rule;
+  o["source_ninja"] = meta.source_ninja;
+  o["explicit_inputs"] = meta.explicit_count;
+  o["implicit_inputs"] = meta.implicit_count;
+  o["solibs"] = meta.solibs_count;
+  o["order_only_inputs"] = meta.order_only_count;
+  o["rewrote_root"] = meta.rewrote_root;
+
+  json::Value::Array sk;
+  sk.reserve(meta.skipped_names.size());
+  for (const auto& s : meta.skipped_names) sk.emplace_back(s);
+  o["skipped_names"] = std::move(sk);
+
+  json::Value::Array eb;
+  eb.reserve(exec_basenames.size());
+  for (const auto& s : exec_basenames) eb.emplace_back(s);
+  o["exec_basenames"] = std::move(eb);
+
+  json::Value::Array fl;
+  fl.reserve(stamps.size());
+  for (const auto& st : stamps) {
+    json::Value fo = json::Value::object();
+    fo["rel_path"] = st.rel_path;
+    fo["mtime_sec"] = st.mtime_sec;
+    fo["mtime_nsec"] = st.mtime_nsec;
+    fo["size"] = st.size;
+    fl.emplace_back(std::move(fo));
+  }
+  o["files"] = std::move(fl);
+
+  fs::path tmp_meta = cache_entry_dir / ("meta.json.tmp." + std::to_string(getpid()));
+  if (!writeStringToFile(tmp_meta, json::dump(o, 2))) return false;
+  std::error_code ec;
+  fs::rename(tmp_meta, cache_entry_dir / "meta.json", ec);
+  if (ec) {
+    fs::remove(tmp_meta, ec);
+    return false;
+  }
+  return true;
+}
+
+struct OverlayBaseSnapshot {
+  fs::path overlay_path;
+  fs::path base_path;
+  bool base_existed = false;
+  int64_t mtime_sec = 0;
+  int64_t mtime_nsec = 0;
+  int64_t size = -1;
+  uint64_t ino = 0;
+};
+
+std::vector<OverlayBaseSnapshot> snapshotOverlayBaseStates(const fs::path& abs_out,
+                                                           const fs::path& abs_overlay) {
+  std::vector<OverlayBaseSnapshot> snaps;
+  std::error_code ec;
+  if (!fs::is_directory(abs_overlay, ec)) return snaps;
+  for (auto it = fs::recursive_directory_iterator(
+           abs_overlay, fs::directory_options::skip_permission_denied, ec);
+       it != fs::recursive_directory_iterator(); it.increment(ec)) {
+    if (ec) break;
+    std::error_code e2;
+    if (!it->is_regular_file(e2)) continue;
+    fs::path rel = fs::relative(it->path(), abs_overlay, e2);
+    if (e2 || rel.empty()) continue;
+    std::string fname = rel.filename().string();
+    if (fname.empty() || fname[0] == '.') continue;
+    if (rel.extension() != ".o") continue;
+
+    OverlayBaseSnapshot snap;
+    snap.overlay_path = it->path();
+    snap.base_path = abs_out / rel;
+    struct stat st {};
+    if (::stat(snap.base_path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+      snap.base_existed = true;
+      snap.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+      snap.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+      snap.size = static_cast<int64_t>(st.st_size);
+      snap.ino = static_cast<uint64_t>(st.st_ino);
+    }
+    snaps.push_back(std::move(snap));
+  }
+  return snaps;
+}
+
+uint64_t pruneRebuiltOverlayFiles(const std::vector<OverlayBaseSnapshot>& snaps) {
+  uint64_t pruned = 0;
+  for (const auto& s : snaps) {
+    struct stat st {};
+    if (::stat(s.base_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    const bool changed =
+        !s.base_existed ||
+        static_cast<int64_t>(st.st_mtim.tv_sec) != s.mtime_sec ||
+        static_cast<int64_t>(st.st_mtim.tv_nsec) != s.mtime_nsec ||
+        static_cast<int64_t>(st.st_size) != s.size ||
+        static_cast<uint64_t>(st.st_ino) != s.ino;
+    if (changed) {
+      std::error_code ec;
+      if (fs::remove(s.overlay_path, ec)) ++pruned;
+    }
+  }
+  return pruned;
 }
 
 int cmdBuildObjs(const std::vector<std::string>& args) {
@@ -2664,11 +2941,13 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   std::string target;
   std::string manifest_path;
   std::string build_cmd;
+  std::string overlay_dir_opt;
   bool reindex = false;
   bool full_reindex = false;
   bool include_order_only = true;
   bool auto_regen = true;
   bool skip_host_generators = false;
+  bool use_shadow_cache = true;
   bool dry_run = false;
   bool keep_ninja_file = false;
   bool json_output = false;
@@ -2685,11 +2964,14 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     else if (a.starts_with("--manifest=")) manifest_path = a.substr(11);
     else if (a == "--build-cmd" && i + 1 < args.size()) build_cmd = args[++i];
     else if (a.starts_with("--build-cmd=")) build_cmd = a.substr(12);
+    else if (a == "--overlay-dir" && i + 1 < args.size()) overlay_dir_opt = args[++i];
+    else if (a.starts_with("--overlay-dir=")) overlay_dir_opt = a.substr(14);
     else if (a == "--reindex") reindex = true;
     else if (a == "--full-reindex") { reindex = true; full_reindex = true; }
     else if (a == "--no-order-only") include_order_only = false;
     else if (a == "--no-regen") auto_regen = false;
     else if (a == "--skip-host-generators") skip_host_generators = true;
+    else if (a == "--no-shadow-cache") use_shadow_cache = false;
     else if (a == "--dry-run" || a == "-n") dry_run = true;
     else if (a == "--keep-ninja-file") keep_ninja_file = true;
     else if (a == "--json") json_output = true;
@@ -2797,38 +3079,14 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     }
   }
 
-  auto edge_res = findNinjaLinkEdge(abs_out, target);
-  if (!edge_res.ok()) {
-    return emitError(edge_res.error().message);
-  }
-  const NinjaLinkEdge& edge = edge_res.value();
-
-  // Deduplicate inputs while preserving raw Ninja escapes and deterministic order.
-  std::vector<std::string> primary_inputs;
-  primary_inputs.reserve(edge.explicit_inputs.size() + edge.implicit_inputs.size() +
-                         edge.solibs.size());
-  std::unordered_set<std::string> seen;
-  auto pushUnique = [&](const std::vector<std::string>& src, std::vector<std::string>& dst) {
-    for (const auto& tok : src) {
-      if (!tok.empty() && seen.insert(tok).second) dst.push_back(tok);
+  if (overlay_dir_opt.empty()) {
+    if (const char* env_ov = std::getenv("LLVMVM_OBJ_OVERLAY_DIR"); env_ov && *env_ov) {
+      overlay_dir_opt = env_ov;
     }
-  };
-  pushUnique(edge.explicit_inputs, primary_inputs);
-  pushUnique(edge.implicit_inputs, primary_inputs);
-  pushUnique(edge.solibs, primary_inputs);
-
-  std::vector<std::string> oo_inputs;
-  if (include_order_only) {
-    oo_inputs.reserve(edge.order_only_inputs.size());
-    pushUnique(edge.order_only_inputs, oo_inputs);
   }
 
   const std::string safe_name = sanitizeNinjaIdent(stripDotSlash(target));
   const std::string pid_str = std::to_string(getpid());
-  const std::string wrapper_name = "llvmvm_nolink_" + safe_name + "_" + pid_str + ".ninja";
-  const fs::path wrapper_path = abs_out / wrapper_name;
-  const std::string shadow_dir_name = ".llvmvm_tmp_" + pid_str;
-  const fs::path shadow_dir = abs_out / shadow_dir_name;
   const std::string phony_root = "__llvmvm_nolink_" + safe_name;
 
   struct TempArtifactRemover {
@@ -2838,73 +3096,224 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     ~TempArtifactRemover() {
       if (enabled) {
         std::error_code e2;
-        fs::remove(wrapper, e2);
-        fs::remove_all(shadow_dir, e2);
+        if (!wrapper.empty()) fs::remove(wrapper, e2);
+        if (!shadow_dir.empty()) fs::remove_all(shadow_dir, e2);
       }
     }
-  } remover{wrapper_path, shadow_dir, !keep_ninja_file};
+  } remover{{}, {}, false};
 
-  std::string root_subninja = "build.ninja";
-  std::vector<std::string> skipped_host_gen_names;
+  struct FlockGuard {
+    int fd = -1;
+    ~FlockGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  } cache_lock;
+
+  const bool persistent_cache = use_shadow_cache && !keep_ninja_file;
+  std::string wrapper_name;
+  fs::path wrapper_path;
+  NoLinkCacheMeta meta;
+  bool shadow_cache_hit = false;
   double shadow_ms = 0.0;
-  if (skip_host_generators) {
-    auto sh_res = shadowNinjaWithoutHostGenerators(abs_out, shadow_dir_name, edge.output);
-    if (!sh_res.ok()) {
-      return emitError(sh_res.error().message);
-    }
-    shadow_ms = sh_res.value().elapsed_ms;
-    skipped_host_gen_names = std::move(sh_res.value().skipped_names);
-    if (sh_res.value().rewrote_root) {
-      root_subninja = shadow_dir_name + "/build.ninja";
-    }
-  }
 
-  // Use `subninja build.ninja` (not `include build.ninja`) so both standard ninja and
-  // alternate Ninja-compatible build drivers load the graph cleanly without mutating scope,
-  // and chunk phony edges into <=256 inputs each to avoid single-line or ARG_MAX limits.
-  constexpr size_t kChunkSize = 256;
-  std::string ninja_src;
-  ninja_src.reserve(1024 + (primary_inputs.size() + oo_inputs.size()) * 64);
-  ninja_src.append("ninja_required_version = 1.7.2\nsubninja ")
-      .append(root_subninja)
-      .push_back('\n');
+  auto writeWrapperFile = [&](const fs::path& dst,
+                              const std::string& root_subninja,
+                              const NinjaLinkEdge& edge,
+                              std::vector<std::string>& oo_inputs_out) -> bool {
+    std::vector<std::string> primary_inputs;
+    primary_inputs.reserve(edge.explicit_inputs.size() + edge.implicit_inputs.size() +
+                           edge.solibs.size());
+    std::unordered_set<std::string> seen;
+    auto pushUnique = [&](const std::vector<std::string>& src, std::vector<std::string>& dst_vec) {
+      for (const auto& tok : src) {
+        if (!tok.empty() && seen.insert(tok).second) dst_vec.push_back(tok);
+      }
+    };
+    pushUnique(edge.explicit_inputs, primary_inputs);
+    pushUnique(edge.implicit_inputs, primary_inputs);
+    pushUnique(edge.solibs, primary_inputs);
 
-  std::vector<std::string> in_chunks;
-  for (size_t idx = 0; idx < primary_inputs.size(); idx += kChunkSize) {
-    std::string cname = phony_root + "_in_" + std::to_string(idx / kChunkSize);
-    in_chunks.push_back(cname);
-    ninja_src.append("build ").append(cname).append(": phony");
-    size_t end = std::min(primary_inputs.size(), idx + kChunkSize);
-    for (size_t k = idx; k < end; ++k) {
-      ninja_src.push_back(' ');
-      ninja_src.append(primary_inputs[k]);
+    oo_inputs_out.clear();
+    if (include_order_only) {
+      oo_inputs_out.reserve(edge.order_only_inputs.size());
+      pushUnique(edge.order_only_inputs, oo_inputs_out);
+    }
+
+    // Use `subninja` (not `include`) so both standard ninja and alternate Ninja-compatible
+    // build drivers load the graph cleanly without mutating scope, and chunk phony edges into
+    // <=256 inputs each to avoid single-line or ARG_MAX limits.
+    constexpr size_t kChunkSize = 256;
+    std::string ninja_src;
+    ninja_src.reserve(1024 + (primary_inputs.size() + oo_inputs_out.size()) * 64);
+    ninja_src.append("ninja_required_version = 1.7.2\nsubninja ")
+        .append(root_subninja)
+        .push_back('\n');
+
+    std::vector<std::string> in_chunks;
+    for (size_t idx = 0; idx < primary_inputs.size(); idx += kChunkSize) {
+      std::string cname = phony_root + "_in_" + std::to_string(idx / kChunkSize);
+      in_chunks.push_back(cname);
+      ninja_src.append("build ").append(cname).append(": phony");
+      size_t end = std::min(primary_inputs.size(), idx + kChunkSize);
+      for (size_t k = idx; k < end; ++k) {
+        ninja_src.push_back(' ');
+        ninja_src.append(primary_inputs[k]);
+      }
+      ninja_src.push_back('\n');
+    }
+
+    std::vector<std::string> oo_chunks;
+    for (size_t idx = 0; idx < oo_inputs_out.size(); idx += kChunkSize) {
+      std::string cname = phony_root + "_oo_" + std::to_string(idx / kChunkSize);
+      oo_chunks.push_back(cname);
+      ninja_src.append("build ").append(cname).append(": phony");
+      size_t end = std::min(oo_inputs_out.size(), idx + kChunkSize);
+      for (size_t k = idx; k < end; ++k) {
+        ninja_src.push_back(' ');
+        ninja_src.append(oo_inputs_out[k]);
+      }
+      ninja_src.push_back('\n');
+    }
+
+    ninja_src.append("build ").append(phony_root).append(": phony");
+    for (const auto& c : in_chunks) ninja_src.append(" ").append(c);
+    if (!oo_chunks.empty()) {
+      ninja_src.append(" ||");
+      for (const auto& c : oo_chunks) ninja_src.append(" ").append(c);
     }
     ninja_src.push_back('\n');
-  }
 
-  std::vector<std::string> oo_chunks;
-  for (size_t idx = 0; idx < oo_inputs.size(); idx += kChunkSize) {
-    std::string cname = phony_root + "_oo_" + std::to_string(idx / kChunkSize);
-    oo_chunks.push_back(cname);
-    ninja_src.append("build ").append(cname).append(": phony");
-    size_t end = std::min(oo_inputs.size(), idx + kChunkSize);
-    for (size_t k = idx; k < end; ++k) {
-      ninja_src.push_back(' ');
-      ninja_src.append(oo_inputs[k]);
+    return writeStringToFile(dst, ninja_src);
+  };
+
+  if (persistent_cache) {
+    const std::string key_seed = std::string("llvmvm-nolink-cache-v1\0", 23) + target + "\0" +
+                                 (include_order_only ? "1" : "0") +
+                                 (skip_host_generators ? "1" : "0");
+    const std::string entry_name = safe_name + "_" + sha256Hex(key_seed).substr(0, 16);
+    const std::string cache_rel_dir = ".llvmvm_nolink_cache/" + entry_name;
+    const fs::path cache_root = abs_out / ".llvmvm_nolink_cache";
+    const fs::path cache_entry_dir = cache_root / entry_name;
+    wrapper_name = cache_rel_dir + "/wrapper.ninja";
+    wrapper_path = cache_entry_dir / "wrapper.ninja";
+
+    fs::create_directories(cache_entry_dir, ec);
+    if (!ec) {
+      ::chmod(cache_root.c_str(), 0700);
+      ::chmod(cache_entry_dir.c_str(), 0700);
+      fs::path lock_path = cache_root / (entry_name + ".lock");
+      cache_lock.fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+      if (cache_lock.fd >= 0) {
+        while (::flock(cache_lock.fd, LOCK_EX) < 0 && errno == EINTR) {}
+      }
     }
-    ninja_src.push_back('\n');
-  }
 
-  ninja_src.append("build ").append(phony_root).append(": phony");
-  for (const auto& c : in_chunks) ninja_src.append(" ").append(c);
-  if (!oo_chunks.empty()) {
-    ninja_src.append(" ||");
-    for (const auto& c : oo_chunks) ninja_src.append(" ").append(c);
-  }
-  ninja_src.push_back('\n');
+    const auto t_cache = std::chrono::steady_clock::now();
+    if (tryLoadNoLinkCache(abs_out, cache_entry_dir, target, include_order_only,
+                           skip_host_generators, meta)) {
+      shadow_cache_hit = true;
+      shadow_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cache)
+              .count();
+    } else {
+      auto edge_res = findNinjaLinkEdge(abs_out, target);
+      if (!edge_res.ok()) {
+        return emitError(edge_res.error().message);
+      }
+      const NinjaLinkEdge& edge = edge_res.value();
 
-  if (!writeStringToFile(wrapper_path, ninja_src)) {
-    return emitError("failed to write temporary ninja wrapper '" + wrapper_path.string() + "'");
+      std::string root_subninja = "build.ninja";
+      std::vector<std::string> exec_basenames;
+      std::vector<std::string> touched_files;
+      fs::remove(cache_entry_dir / "meta.json", ec);
+      fs::remove_all(cache_entry_dir / "shadow", ec);
+
+      if (skip_host_generators) {
+        const std::string shadow_rel_name = cache_rel_dir + "/shadow";
+        auto sh_res = shadowNinjaWithoutHostGenerators(abs_out, shadow_rel_name, edge.output);
+        if (!sh_res.ok()) {
+          return emitError(sh_res.error().message);
+        }
+        shadow_ms = sh_res.value().elapsed_ms;
+        meta.skipped_names = std::move(sh_res.value().skipped_names);
+        meta.rewrote_root = sh_res.value().rewrote_root;
+        exec_basenames = std::move(sh_res.value().exec_basenames);
+        touched_files = std::move(sh_res.value().touched_files);
+        if (meta.rewrote_root) {
+          root_subninja = shadow_rel_name + "/build.ninja";
+        }
+      } else {
+        touched_files.push_back("build.ninja");
+        if (fs::is_regular_file(abs_out / "toolchain.ninja", ec)) {
+          touched_files.push_back("toolchain.ninja");
+        }
+      }
+
+      std::vector<std::string> oo_inputs;
+      if (!writeWrapperFile(wrapper_path, root_subninja, edge, oo_inputs)) {
+        return emitError("failed to write cached ninja wrapper '" + wrapper_path.string() + "'");
+      }
+
+      meta.link_output = edge.output;
+      meta.link_rule = edge.rule;
+      meta.source_ninja = edge.source_ninja;
+      meta.explicit_count = static_cast<uint64_t>(edge.explicit_inputs.size());
+      meta.implicit_count = static_cast<uint64_t>(edge.implicit_inputs.size());
+      meta.solibs_count = static_cast<uint64_t>(edge.solibs.size());
+      meta.order_only_count = static_cast<uint64_t>(oo_inputs.size());
+
+      if (!edge.source_ninja.empty()) touched_files.push_back(edge.source_ninja);
+      std::sort(touched_files.begin(), touched_files.end());
+      touched_files.erase(std::unique(touched_files.begin(), touched_files.end()),
+                          touched_files.end());
+      std::vector<ShadowFileStamp> stamps;
+      stamps.reserve(touched_files.size());
+      for (const auto& rf : touched_files) {
+        ShadowFileStamp st;
+        if (statRelFileStamp(abs_out, rf, st)) stamps.push_back(std::move(st));
+      }
+      (void)writeNoLinkCacheMeta(cache_entry_dir, target, include_order_only, skip_host_generators,
+                                 meta, exec_basenames, stamps);
+    }
+  } else {
+    auto edge_res = findNinjaLinkEdge(abs_out, target);
+    if (!edge_res.ok()) {
+      return emitError(edge_res.error().message);
+    }
+    const NinjaLinkEdge& edge = edge_res.value();
+
+    wrapper_name = "llvmvm_nolink_" + safe_name + "_" + pid_str + ".ninja";
+    wrapper_path = abs_out / wrapper_name;
+    const std::string shadow_dir_name = ".llvmvm_tmp_" + pid_str;
+    const fs::path shadow_dir = abs_out / shadow_dir_name;
+    remover = TempArtifactRemover{wrapper_path, shadow_dir, !keep_ninja_file};
+
+    std::string root_subninja = "build.ninja";
+    if (skip_host_generators) {
+      auto sh_res = shadowNinjaWithoutHostGenerators(abs_out, shadow_dir_name, edge.output);
+      if (!sh_res.ok()) {
+        return emitError(sh_res.error().message);
+      }
+      shadow_ms = sh_res.value().elapsed_ms;
+      meta.skipped_names = std::move(sh_res.value().skipped_names);
+      meta.rewrote_root = sh_res.value().rewrote_root;
+      if (meta.rewrote_root) {
+        root_subninja = shadow_dir_name + "/build.ninja";
+      }
+    }
+
+    std::vector<std::string> oo_inputs;
+    if (!writeWrapperFile(wrapper_path, root_subninja, edge, oo_inputs)) {
+      return emitError("failed to write temporary ninja wrapper '" + wrapper_path.string() + "'");
+    }
+
+    meta.link_output = edge.output;
+    meta.link_rule = edge.rule;
+    meta.source_ninja = edge.source_ninja;
+    meta.explicit_count = static_cast<uint64_t>(edge.explicit_inputs.size());
+    meta.implicit_count = static_cast<uint64_t>(edge.implicit_inputs.size());
+    meta.solibs_count = static_cast<uint64_t>(edge.solibs.size());
+    meta.order_only_count = static_cast<uint64_t>(oo_inputs.size());
   }
 
   if (build_cmd.empty()) {
@@ -2941,15 +3350,22 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     run_cwd = out_dir_str;
   }
 
+  std::vector<OverlayBaseSnapshot> overlay_snaps;
+  if (!overlay_dir_opt.empty() && !dry_run) {
+    fs::path abs_overlay = fs::absolute(overlay_dir_opt, ec).lexically_normal();
+    overlay_snaps = snapshotOverlayBaseStates(abs_out, abs_overlay);
+  }
+
   if (!json_output) {
-    std::cout << "Building link inputs for '" << edge.output << "' ("
-              << edge.explicit_inputs.size() << " explicit, "
-              << edge.implicit_inputs.size() << " implicit, "
-              << edge.solibs.size() << " solibs, "
-              << oo_inputs.size() << " order-only; skipping '" << edge.rule << "'";
+    std::cout << "Building link inputs for '" << meta.link_output << "' ("
+              << meta.explicit_count << " explicit, "
+              << meta.implicit_count << " implicit, "
+              << meta.solibs_count << " solibs, "
+              << meta.order_only_count << " order-only; skipping '" << meta.link_rule << "'";
     if (skip_host_generators) {
-      std::cout << ", " << skipped_host_gen_names.size() << " host generator(s)";
+      std::cout << ", " << meta.skipped_names.size() << " host generator(s)";
     }
+    if (shadow_cache_hit) std::cout << ", cache hit";
     std::cout << ")" << (dry_run ? " [dry-run]" : "") << "...\n";
   }
 
@@ -2965,6 +3381,9 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     return emitError(msg);
   }
 
+  const uint64_t pruned_overlay_files =
+      overlay_snaps.empty() ? 0 : pruneRebuiltOverlayFiles(overlay_snaps);
+
   bool did_reindex = false;
   double reindex_ms = 0.0;
   std::string final_manifest;
@@ -2974,7 +3393,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       return emitError("could not locate 'llvmvm-index' next to llvmvm-ctl or on PATH");
     }
     if (manifest_path.empty()) {
-      std::string base = fs::path(stripDotSlash(edge.output)).filename().string();
+      std::string base = fs::path(stripDotSlash(meta.link_output)).filename().string();
       final_manifest = (abs_out / (base + "-vm.llvmvm.manifest")).string();
     } else {
       final_manifest = manifest_path;
@@ -3005,19 +3424,21 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     o["ok"] = true;
     o["out_dir"] = out_dir_str;
     o["target"] = target;
-    o["link_output"] = edge.output;
-    o["link_rule"] = edge.rule;
-    o["source_ninja"] = edge.source_ninja;
-    o["explicit_inputs"] = static_cast<uint64_t>(edge.explicit_inputs.size());
-    o["implicit_inputs"] = static_cast<uint64_t>(edge.implicit_inputs.size());
-    o["solibs"] = static_cast<uint64_t>(edge.solibs.size());
-    o["order_only_inputs"] = static_cast<uint64_t>(oo_inputs.size());
-    o["skipped_host_generators"] = static_cast<uint64_t>(skipped_host_gen_names.size());
+    o["link_output"] = meta.link_output;
+    o["link_rule"] = meta.link_rule;
+    o["source_ninja"] = meta.source_ninja;
+    o["explicit_inputs"] = meta.explicit_count;
+    o["implicit_inputs"] = meta.implicit_count;
+    o["solibs"] = meta.solibs_count;
+    o["order_only_inputs"] = meta.order_only_count;
+    o["skipped_host_generators"] = static_cast<uint64_t>(meta.skipped_names.size());
     json::Value::Array skipped_arr;
-    skipped_arr.reserve(skipped_host_gen_names.size());
-    for (const auto& name : skipped_host_gen_names) skipped_arr.emplace_back(name);
+    skipped_arr.reserve(meta.skipped_names.size());
+    for (const auto& name : meta.skipped_names) skipped_arr.emplace_back(name);
     o["skipped_host_generator_names"] = std::move(skipped_arr);
     o["shadow_ms"] = std::round(shadow_ms * 100.0) / 100.0;
+    o["shadow_cache_hit"] = shadow_cache_hit;
+    o["pruned_overlay_files"] = pruned_overlay_files;
     o["dry_run"] = dry_run;
     o["regenerated_ninja"] = regenerated_ninja;
     o["would_regenerate"] = would_regenerate;
@@ -3032,8 +3453,13 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   } else {
     std::cout << "build-objs OK in " << std::fixed << std::setprecision(1) << build_ms << " ms";
     if (skip_host_generators) {
-      std::cout << " (skipped " << skipped_host_gen_names.size() << " host generator(s) in "
-                << shadow_ms << " ms)";
+      std::cout << " (skipped " << meta.skipped_names.size() << " host generator(s) in "
+                << shadow_ms << " ms" << (shadow_cache_hit ? ", cache hit" : "") << ")";
+    } else if (shadow_cache_hit) {
+      std::cout << " (wrapper cache hit in " << shadow_ms << " ms)";
+    }
+    if (pruned_overlay_files > 0) {
+      std::cout << " (pruned " << pruned_overlay_files << " stale overlay file(s))";
     }
     if (regenerated_ninja) std::cout << " (regen in " << regen_ms << " ms)";
     if (did_reindex) std::cout << " (re-indexed in " << reindex_ms << " ms)";
@@ -3065,6 +3491,261 @@ struct SingleCompileResult {
   uint64_t bitcode_bytes = 0;
 };
 
+// Canonicalizes a C/C++ include preamble by stripping comments (outside literals),
+// leading/trailing horizontal whitespace, and blank lines so sibling files sharing
+// identical #include/#if/#define directives reuse a single PCH cache entry.
+std::string canonicalizePreambleForKey(std::string_view preamble) {
+  std::string out;
+  out.reserve(preamble.size());
+  bool in_block = false;
+  bool in_str = false;
+  bool in_chr = false;
+  bool prev_continued = false;
+  size_t pos = 0;
+
+  while (pos < preamble.size()) {
+    size_t nl = preamble.find('\n', pos);
+    size_t end = (nl == std::string_view::npos) ? preamble.size() : nl;
+    size_t next_pos = (nl == std::string_view::npos) ? preamble.size() : (nl + 1);
+    std::string_view line = preamble.substr(pos, end - pos);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    pos = next_pos;
+    if (!prev_continued) {
+      in_str = false;
+      in_chr = false;
+    }
+    prev_continued = endsWithUnescapedBackslash(line);
+
+    std::string cleaned;
+    cleaned.reserve(line.size());
+    for (size_t i = 0; i < line.size(); ++i) {
+      char c = line[i];
+      if (in_block) {
+        if (c == '*' && i + 1 < line.size() && line[i + 1] == '/') {
+          in_block = false;
+          ++i;
+          cleaned.push_back(' ');
+        }
+        continue;
+      }
+      if (in_str) {
+        cleaned.push_back(c);
+        if (c == '\\' && i + 1 < line.size()) {
+          cleaned.push_back(line[++i]);
+        } else if (c == '"') {
+          in_str = false;
+        }
+        continue;
+      }
+      if (in_chr) {
+        cleaned.push_back(c);
+        if (c == '\\' && i + 1 < line.size()) {
+          cleaned.push_back(line[++i]);
+        } else if (c == '\'') {
+          in_chr = false;
+        }
+        continue;
+      }
+      if (c == '/' && i + 1 < line.size() && line[i + 1] == '/') break;
+      if (c == '/' && i + 1 < line.size() && line[i + 1] == '*') {
+        in_block = true;
+        ++i;
+        continue;
+      }
+      if (c == '"') in_str = true;
+      else if (c == '\'') in_chr = true;
+      cleaned.push_back(c);
+    }
+
+    std::string t = trim(cleaned);
+    if (!t.empty()) {
+      out.append(t);
+      out.push_back('\n');
+    }
+  }
+  return out;
+}
+
+bool preambleUsesLocalRelativeInclude(std::string_view canonical_preamble,
+                                      const fs::path& src_dir) {
+  size_t pos = 0;
+  std::error_code ec;
+  while (pos < canonical_preamble.size()) {
+    size_t nl = canonical_preamble.find('\n', pos);
+    size_t end = (nl == std::string_view::npos) ? canonical_preamble.size() : nl;
+    std::string_view line = canonical_preamble.substr(pos, end - pos);
+    pos = (nl == std::string_view::npos) ? canonical_preamble.size() : (nl + 1);
+
+    if (line.empty() || line[0] != '#') continue;
+    size_t i = 1;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (line.substr(i).starts_with("include_next")) i += 12;
+    else if (line.substr(i).starts_with("include")) i += 7;
+    else continue;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (i >= line.size() || line[i] != '"') continue;
+    size_t qend = line.find('"', i + 1);
+    if (qend == std::string_view::npos || qend <= i + 1) continue;
+    std::string inc(line.substr(i + 1, qend - i - 1));
+    if (fs::exists(src_dir / inc, ec)) return true;
+  }
+  return false;
+}
+
+struct PreparedPch {
+  bool eligible = false;
+  bool is_c = false;
+  std::string ext;
+  fs::path abs_src;
+  std::string src_dir_str;
+  std::string flags_joined;
+  std::string canonical_preamble;
+  PreambleSplit split;
+  std::string_view body_view;
+  std::string src_content;
+  fs::path compiler_abs;
+  std::string key;
+  fs::path pch_path;
+  fs::path dep_path;
+  fs::path preamble_path;
+  ParsedCompileCmd parsed;
+};
+
+PreparedPch prepareLocalPch(const NinjaCompileSpec& spec,
+                            const fs::path& source_file,
+                            const fs::path& pch_dir,
+                            const FastCompileOptions& opts) {
+  PreparedPch p;
+  p.parsed = buildFastLocalCommand(spec, source_file, opts);
+  if (!opts.use_pch || !p.parsed.pch_eligible) return p;
+
+  p.ext = source_file.extension().string();
+  p.is_c = (p.ext == ".c");
+  const bool is_cpp = (p.ext == ".cc" || p.ext == ".cpp" || p.ext == ".cxx" ||
+                       p.ext == ".C" || p.ext == ".c++");
+  if (!p.is_c && !is_cpp) return p;
+
+  std::error_code ec;
+  p.abs_src = fs::weakly_canonical(source_file, ec);
+  if (ec) p.abs_src = fs::absolute(source_file, ec);
+  if (!readFileToString(p.abs_src, p.src_content)) return p;
+
+  p.split = splitSourcePreamble(p.src_content);
+  if (p.split.include_count < 2 || p.split.end_offset == 0 ||
+      p.split.end_offset >= p.src_content.size()) {
+    return p;
+  }
+
+  std::string_view preamble(p.src_content.data(), p.split.end_offset);
+  p.body_view = std::string_view(p.src_content.data() + p.split.end_offset,
+                                 p.src_content.size() - p.split.end_offset);
+  p.canonical_preamble = canonicalizePreambleForKey(preamble);
+  if (p.canonical_preamble.empty()) return p;
+
+  fs::path compiler_path(p.parsed.compiler_unquoted);
+  if (compiler_path.is_relative()) {
+    if (p.parsed.compiler_unquoted.find('/') != std::string::npos) {
+      compiler_path = fs::path(spec.work_dir) / compiler_path;
+    } else if (auto on_path = findExecutableOnPath(p.parsed.compiler_unquoted)) {
+      compiler_path = *on_path;
+    }
+  }
+  p.compiler_abs = fs::weakly_canonical(compiler_path, ec);
+  if (ec) p.compiler_abs = compiler_path;
+
+  p.src_dir_str = p.abs_src.parent_path().string();
+  p.flags_joined = joinShellTokens(p.parsed.base_flags);
+  const bool has_local_inc =
+      preambleUsesLocalRelativeInclude(p.canonical_preamble, p.abs_src.parent_path());
+
+  std::string key_material;
+  key_material.reserve(p.flags_joined.size() + p.canonical_preamble.size() + 256);
+  key_material.append("llvmvm-pch-v2\0", 14);
+  key_material.append(p.compiler_abs.string());
+  key_material.push_back('\0');
+  key_material.append(spec.work_dir);
+  key_material.push_back('\0');
+  key_material.append(has_local_inc ? p.src_dir_str : "");
+  key_material.push_back('\0');
+  key_material.append(p.is_c ? "c" : "c++");
+  key_material.push_back('\0');
+  key_material.append(p.flags_joined);
+  key_material.push_back('\0');
+  key_material.append(p.canonical_preamble);
+  p.key = sha256Hex(key_material);
+
+  p.pch_path = pch_dir / (p.key + ".pch");
+  p.dep_path = pch_dir / (p.key + ".pch.d");
+  // Persist the canonical preamble header alongside the .pch because Clang verifies its input
+  // header exists on disk when loading `-include-pch`.
+  p.preamble_path = pch_dir / (p.key + (p.is_c ? ".pch.h" : ".pch.hh"));
+  p.eligible = true;
+  return p;
+}
+
+bool emitSharedPch(const NinjaCompileSpec& spec,
+                   const PreparedPch& p,
+                   const std::string& unique_tag,
+                   std::string& err_out) {
+  std::error_code e2;
+  const std::string preamble_tmp = p.preamble_path.string() + "." + unique_tag + ".tmp";
+  const std::string pch_tmp = p.pch_path.string() + "." + unique_tag + ".tmp";
+  const std::string dep_tmp = p.dep_path.string() + "." + unique_tag + ".tmp";
+  auto cleanup = [&]() {
+    std::error_code e3;
+    fs::remove(preamble_tmp, e3);
+    fs::remove(pch_tmp, e3);
+    fs::remove(dep_tmp, e3);
+  };
+
+  if (!fs::exists(p.preamble_path, e2)) {
+    if (!writeStringToFile(preamble_tmp, p.canonical_preamble)) {
+      err_out = "failed to write temporary preamble file";
+      cleanup();
+      return false;
+    }
+    fs::rename(preamble_tmp, p.preamble_path, e2);
+    if (e2) {
+      cleanup();
+      return false;
+    }
+  }
+  std::string cmd = p.parsed.compiler_tok;
+  if (!p.flags_joined.empty()) {
+    cmd.push_back(' ');
+    cmd.append(p.flags_joined);
+  }
+  cmd.append(" -iquote ");
+  cmd.append(shellQuote(p.src_dir_str));
+  cmd.append(p.is_c ? " -x c-header" : " -x c++-header");
+  cmd.append(" -Xclang -emit-pch");
+  if (!p.is_c) cmd.append(" -fpch-instantiate-templates");
+  cmd.append(" -MMD -MF ");
+  cmd.append(shellQuote(dep_tmp));
+  cmd.append(" -o ");
+  cmd.append(shellQuote(pch_tmp));
+  cmd.push_back(' ');
+  cmd.append(shellQuote(p.preamble_path.string()));
+
+  int rc = runShellCommandInDir(spec.work_dir, cmd, err_out);
+  if (rc != 0) {
+    cleanup();
+    return false;
+  }
+
+  fs::rename(dep_tmp, p.dep_path, e2);
+  if (e2) {
+    cleanup();
+    return false;
+  }
+  fs::rename(pch_tmp, p.pch_path, e2);
+  if (e2) {
+    cleanup();
+    return false;
+  }
+  return true;
+}
+
 SingleCompileResult compileOneLocal(const NinjaCompileSpec& spec,
                                     const fs::path& source_file,
                                     const std::string& temp_out_obj,
@@ -3085,8 +3766,8 @@ SingleCompileResult compileOneLocal(const NinjaCompileSpec& spec,
     return res;
   };
 
-  ParsedCompileCmd parsed = buildFastLocalCommand(spec, source_file, opts);
-  const std::string direct_cmd = makeDirectCompileCmd(parsed, temp_out_obj);
+  PreparedPch p = prepareLocalPch(spec, source_file, pch_dir, opts);
+  const std::string direct_cmd = makeDirectCompileCmd(p.parsed, temp_out_obj);
 
   auto runDirect = [&](const char* status_tag) {
     res.pch_status = status_tag;
@@ -3098,140 +3779,30 @@ SingleCompileResult compileOneLocal(const NinjaCompileSpec& spec,
     runDirect("off");
     return finish();
   }
-  if (!parsed.pch_eligible) {
+  if (!p.eligible) {
     runDirect("skip");
     return finish();
   }
 
-  const std::string ext = source_file.extension().string();
-  const bool is_c = (ext == ".c");
-  const bool is_cpp = (ext == ".cc" || ext == ".cpp" || ext == ".cxx" ||
-                       ext == ".C" || ext == ".c++");
-  if (!is_c && !is_cpp) {
-    runDirect("skip");
-    return finish();
-  }
-
-  std::string src_content;
   std::error_code ec;
-  fs::path abs_src = fs::weakly_canonical(source_file, ec);
-  if (ec) abs_src = fs::absolute(source_file, ec);
-  if (!readFileToString(abs_src, src_content)) {
-    runDirect("skip");
-    return finish();
-  }
-
-  PreambleSplit split = splitSourcePreamble(src_content);
-  // Skip PCH overhead for tiny files with fewer than 2 #includes or an empty body.
-  if (split.include_count < 2 || split.end_offset == 0 || split.end_offset >= src_content.size()) {
-    runDirect("skip");
-    return finish();
-  }
-
-  std::string_view preamble(src_content.data(), split.end_offset);
-  std::string_view body(src_content.data() + split.end_offset,
-                        src_content.size() - split.end_offset);
-
-  // Resolve absolute compiler path for cache key & freshness mtime.
-  fs::path compiler_path(parsed.compiler_unquoted);
-  if (compiler_path.is_relative()) {
-    if (parsed.compiler_unquoted.find('/') != std::string::npos) {
-      compiler_path = fs::path(spec.work_dir) / compiler_path;
-    } else if (auto on_path = findExecutableOnPath(parsed.compiler_unquoted)) {
-      compiler_path = *on_path;
-    }
-  }
-  fs::path compiler_abs = fs::weakly_canonical(compiler_path, ec);
-  if (ec) compiler_abs = compiler_path;
-
-  const std::string src_dir_str = abs_src.parent_path().string();
-  const std::string flags_joined = joinShellTokens(parsed.base_flags);
-
-  std::string key_material;
-  key_material.reserve(flags_joined.size() + preamble.size() + 256);
-  key_material.append("llvmvm-pch-v1\0", 14);
-  key_material.append(compiler_abs.string());
-  key_material.push_back('\0');
-  key_material.append(spec.work_dir);
-  key_material.push_back('\0');
-  key_material.append(src_dir_str);
-  key_material.push_back('\0');
-  key_material.append(is_c ? "c" : "c++");
-  key_material.push_back('\0');
-  key_material.append(flags_joined);
-  key_material.push_back('\0');
-  key_material.append(preamble);
-  const std::string key = sha256Hex(key_material);
-
   fs::create_directories(pch_dir, ec);
-  const fs::path pch_path = pch_dir / (key + ".pch");
-  const fs::path dep_path = pch_dir / (key + ".pch.d");
-  // Persist the tiny preamble header alongside the .pch because Clang verifies its input
-  // header exists on disk when loading `-include-pch`.
-  const fs::path preamble_path = pch_dir / (key + (is_c ? ".pch.h" : ".pch.hh"));
   const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-  const std::string unique_tag =
-      std::to_string(getpid()) + "-" + std::to_string(seq);
-  const fs::path body_tmp = fs::path(tmp_dir) / (unique_tag + ".llvmvm-body" + ext);
-  const std::string preamble_tmp = preamble_path.string() + "." + unique_tag + ".tmp";
-  const std::string pch_tmp = pch_path.string() + "." + unique_tag + ".tmp";
-  const std::string dep_tmp = dep_path.string() + "." + unique_tag + ".tmp";
+  const std::string unique_tag = std::to_string(getpid()) + "-" + std::to_string(seq);
+  const fs::path body_tmp = fs::path(tmp_dir) / (unique_tag + ".llvmvm-body" + p.ext);
 
-  auto cleanupTemps = [&]() {
+  auto cleanupBody = [&]() {
     std::error_code e2;
-    fs::remove(preamble_tmp, e2);
     fs::remove(body_tmp, e2);
-    fs::remove(pch_tmp, e2);
-    fs::remove(dep_tmp, e2);
   };
 
-  auto buildPch = [&](std::string& err_out) -> bool {
-    std::error_code e2;
-    // Key is SHA-256 of preamble bytes, so avoid bumping mtime if an identical file exists.
-    if (!fs::exists(preamble_path, e2)) {
-      if (!writeStringToFile(preamble_tmp, preamble)) {
-        err_out = "failed to write temporary preamble file";
-        return false;
-      }
-      fs::rename(preamble_tmp, preamble_path, e2);
-      if (e2) return false;
-    }
-    std::string cmd = parsed.compiler_tok;
-    if (!flags_joined.empty()) {
-      cmd.push_back(' ');
-      cmd.append(flags_joined);
-    }
-    cmd.append(" -iquote ");
-    cmd.append(shellQuote(src_dir_str));
-    cmd.append(is_c ? " -x c-header" : " -x c++-header");
-    cmd.append(" -Xclang -emit-pch");
-    if (!is_c) cmd.append(" -fpch-instantiate-templates");
-    cmd.append(" -MMD -MF ");
-    cmd.append(shellQuote(dep_tmp));
-    cmd.append(" -o ");
-    cmd.append(shellQuote(pch_tmp));
-    cmd.push_back(' ');
-    cmd.append(shellQuote(preamble_path.string()));
-
-    int rc = runShellCommandInDir(spec.work_dir, cmd, err_out);
-    if (rc != 0) return false;
-
-    fs::rename(dep_tmp, dep_path, e2);
-    if (e2) return false;
-    fs::rename(pch_tmp, pch_path, e2);
-    return !e2;
-  };
-
-  bool was_hit = isPchFresh(pch_path, dep_path, spec.work_dir, compiler_abs, parsed.pcm_files);
+  bool was_hit = isPchFresh(p.pch_path, p.dep_path, spec.work_dir, p.compiler_abs, p.parsed.pcm_files);
   if (!was_hit) {
     if (allow_parallel_pch_warmup) {
-      // Overlap direct TU compilation with cold PCH emission so wall time is
-      // max(T_direct, T_pch) instead of T_pch + T_body (and if PCH fails, zero retry cost).
       bool pch_ok = false;
       std::string pch_err;
       std::thread pch_thread([&]() {
         const auto tp = std::chrono::steady_clock::now();
-        pch_ok = buildPch(pch_err);
+        pch_ok = emitSharedPch(spec, p, unique_tag, pch_err);
         res.pch_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp)
                 .count();
@@ -3241,10 +3812,10 @@ SingleCompileResult compileOneLocal(const NinjaCompileSpec& spec,
       res.body_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count();
       pch_thread.join();
-      cleanupTemps();
+      cleanupBody();
       if (pch_ok) {
         res.pch_status = "miss";
-        res.pch_path_used = pch_path.string();
+        res.pch_path_used = p.pch_path.string();
       } else {
         res.pch_status = "fallback";
       }
@@ -3253,13 +3824,11 @@ SingleCompileResult compileOneLocal(const NinjaCompileSpec& spec,
 
     std::string pch_err;
     const auto tp = std::chrono::steady_clock::now();
-    const bool pch_ok = buildPch(pch_err);
+    const bool pch_ok = emitSharedPch(spec, p, unique_tag, pch_err);
     res.pch_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
     if (!pch_ok) {
-      cleanupTemps();
-      // Fall back to direct compilation so any header error is reported cleanly against
-      // the original source path and any PCH-specific quirk never breaks a swap.
+      cleanupBody();
       const auto tb = std::chrono::steady_clock::now();
       runDirect("fallback");
       res.body_ms =
@@ -3267,37 +3836,37 @@ SingleCompileResult compileOneLocal(const NinjaCompileSpec& spec,
       return finish();
     }
   } else {
-    touchAtimeOnly(pch_path);
+    touchAtimeOnly(p.pch_path);
   }
 
   // Emit body with `#line <K+1> "<orig>"` so __FILE__/__LINE__ and diagnostics match verbatim.
-  const std::string line_file = spec.input_src.empty() ? abs_src.string() : spec.input_src;
+  const std::string line_file = spec.input_src.empty() ? p.abs_src.string() : spec.input_src;
   std::string body_with_line;
-  body_with_line.reserve(body.size() + line_file.size() + 32);
+  body_with_line.reserve(p.body_view.size() + line_file.size() + 32);
   body_with_line.append("#line ");
-  body_with_line.append(std::to_string(split.line_count + 1));
+  body_with_line.append(std::to_string(p.split.line_count + 1));
   body_with_line.append(" \"");
   body_with_line.append(escapeCppString(line_file));
   body_with_line.append("\"\n");
-  body_with_line.append(body);
+  body_with_line.append(p.body_view);
   if (!writeStringToFile(body_tmp, body_with_line)) {
-    cleanupTemps();
+    cleanupBody();
     runDirect("fallback");
     return finish();
   }
 
   auto makeBodyCmd = [&]() {
-    std::string cmd = parsed.compiler_tok;
-    if (!flags_joined.empty()) {
+    std::string cmd = p.parsed.compiler_tok;
+    if (!p.flags_joined.empty()) {
       cmd.push_back(' ');
-      cmd.append(flags_joined);
+      cmd.append(p.flags_joined);
     }
     cmd.append(" -iquote ");
-    cmd.append(shellQuote(src_dir_str));
+    cmd.append(shellQuote(p.src_dir_str));
     cmd.append(" -include-pch ");
-    cmd.append(shellQuote(pch_path.string()));
-    if (!is_c) cmd.append(" -fpch-instantiate-templates");
-    cmd.append(is_c ? " -x c -c " : " -x c++ -c ");
+    cmd.append(shellQuote(p.pch_path.string()));
+    if (!p.is_c) cmd.append(" -fpch-instantiate-templates");
+    cmd.append(p.is_c ? " -x c -c " : " -x c++ -c ");
     cmd.append(shellQuote(body_tmp.string()));
     cmd.append(" -o ");
     cmd.append(shellQuote(temp_out_obj));
@@ -3310,30 +3879,29 @@ SingleCompileResult compileOneLocal(const NinjaCompileSpec& spec,
   res.body_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count();
   if (res.exit_code != 0 && was_hit && isStalePchCompilerError(res.output)) {
-    // Stale/corrupted PCH detected by Clang; rebuild once and retry.
     std::error_code e2;
-    fs::remove(pch_path, e2);
-    fs::remove(dep_path, e2);
-    fs::remove(preamble_path, e2);
+    fs::remove(p.pch_path, e2);
+    fs::remove(p.dep_path, e2);
+    fs::remove(p.preamble_path, e2);
     std::string pch_err;
-    if (buildPch(pch_err)) {
+    if (emitSharedPch(spec, p, unique_tag + "r", pch_err)) {
       was_hit = false;
       res.exit_code = runShellCommandInDir(spec.work_dir, body_cmd, res.output);
     } else {
-      cleanupTemps();
+      cleanupBody();
       runDirect("fallback");
       return finish();
     }
   } else if (res.exit_code != 0 && !was_hit && isStalePchCompilerError(res.output)) {
-    cleanupTemps();
+    cleanupBody();
     runDirect("fallback");
     return finish();
   }
 
-  cleanupTemps();
+  cleanupBody();
   res.ok = (res.exit_code == 0);
   res.pch_status = was_hit ? "hit" : "miss";
-  if (res.ok) res.pch_path_used = pch_path.string();
+  if (res.ok) res.pch_path_used = p.pch_path.string();
   return finish();
 }
 
@@ -3626,6 +4194,104 @@ int cmdSymbolize(const std::vector<std::string>& args) {
     std::cout << " (gen " << gen << ")\n";
   }
   return 0;
+}
+
+int cmdWarmsetPreload(const std::vector<std::string>& args) {
+  TargetFilter filter;
+  std::vector<std::string> warmset_paths;
+
+  for (size_t i = 0; i < args.size(); ++i) {
+    const std::string& a = args[i];
+    int pid_val = 0;
+    if (a == "--pid" && i + 1 < args.size()) {
+      if (!parseIntOpt(args[++i], pid_val) || pid_val <= 0) {
+        std::cerr << "Error: invalid --pid value '" << args[i] << "'.\n";
+        return 1;
+      }
+      filter.pid = pid_val;
+    } else if (a == "--session" && i + 1 < args.size()) {
+      filter.session = args[++i];
+    } else if (a == "--control-dir" && i + 1 < args.size()) {
+      filter.control_dir = args[++i];
+    } else if (parseKeyValIntFlag(args, i, "--timeout", filter.timeout_ms)) {
+    } else if (a == "--json") {
+      filter.json_output = true;
+    } else if (a == "-h" || a == "--help") {
+      printUsage();
+      return 0;
+    } else if (a.starts_with("-")) {
+      std::cerr << "Error: unknown option '" << a << "' for warmset-preload.\n";
+      return 1;
+    } else if (!filter.pid.has_value()) {
+      if (!parseIntOpt(a, pid_val) || pid_val <= 0) {
+        std::cerr << "Error: invalid pid '" << a << "'.\n";
+        return 1;
+      }
+      filter.pid = pid_val;
+    } else {
+      std::error_code ec;
+      fs::path abs_p = fs::absolute(a, ec).lexically_normal();
+      warmset_paths.push_back(ec ? a : abs_p.string());
+    }
+  }
+
+  if (!filter.pid.has_value()) {
+    std::cerr << "Error: warmset-preload requires <pid> <warmset_file...>.\n";
+    return 1;
+  }
+  if (warmset_paths.empty()) {
+    std::cerr << "Error: warmset-preload requires at least one warmset file path.\n";
+    return 1;
+  }
+
+  auto targets = resolveTargets(filter);
+  if (targets.empty()) {
+    std::cerr << "Error: no matching live llvmvm process found.\n";
+    return 1;
+  }
+  const auto& target = targets.front();
+
+  json::Value params = json::Value::object();
+  json::Value::Array paths_arr;
+  paths_arr.reserve(warmset_paths.size());
+  for (const auto& p : warmset_paths) paths_arr.emplace_back(p);
+  params["paths"] = std::move(paths_arr);
+
+  auto resp = ControlClient::sendRequest(
+      target.socket_path, buildRpcRequest(1, "preload_warmset", params), filter.timeout_ms);
+  if (!resp.ok()) {
+    std::cerr << "Error: " << resp.error().message << "\n";
+    return 1;
+  }
+  auto parsed = json::parse(resp.value());
+  if (!parsed.ok()) {
+    std::cerr << "Error parsing RPC response: " << parsed.error().message << "\n";
+    return 1;
+  }
+  if (const auto* err = parsed.value().get("error")) {
+    std::cerr << "RPC error: " << json::dump(*err, 2) << "\n";
+    return 1;
+  }
+  const auto* res = parsed.value().get("result");
+  if (!res) {
+    std::cout << resp.value() << "\n";
+    return 0;
+  }
+  const bool ok = !res->get("ok") || res->get("ok")->asBool();
+  if (filter.json_output) {
+    std::cout << json::dump(*res, 2) << "\n";
+    return ok ? 0 : 1;
+  }
+  uint64_t matched = res->get("matched_modules") ? res->get("matched_modules")->asUint() : 0;
+  uint64_t mat = res->get("materialized_modules") ? res->get("materialized_modules")->asUint() : 0;
+  uint64_t linked = res->get("linked_modules") ? res->get("linked_modules")->asUint() : 0;
+  uint64_t upgraded = res->get("upgraded_slots") ? res->get("upgraded_slots")->asUint() : 0;
+  double ms = res->get("elapsed_ms") ? res->get("elapsed_ms")->asDouble() : 0.0;
+  std::cout << "[pid " << target.pid << "] preload_warmset " << (ok ? "OK" : "FAILED")
+            << ": matched=" << matched << " materialized=" << mat << " linked=" << linked
+            << " upgraded=" << upgraded << " (" << std::fixed << std::setprecision(1) << ms
+            << " ms)\n";
+  return ok ? 0 : 1;
 }
 
 bool dispatchSwapAgainstTargets(const std::vector<ProcessDescriptor>& targets,
@@ -3947,6 +4613,7 @@ enum class CompileDestMode {
   TempSnapshot = 0,  // /tmp/llvmvm-hotswap-<uid>/... (for live compile-and-swap)
   InPlace = 1,       // Atomic same-dir temp+rename over <out_dir>/<orig_out_obj>
   OutObjDir = 2,     // Atomic same-dir temp+rename under --out-obj-dir
+  OverlayDir = 3,    // Atomic same-dir temp+rename under <overlay_dir>/<orig_out_obj>
 };
 
 struct BatchCompileResult {
@@ -3995,12 +4662,14 @@ BatchCompileResult compileBatch(const fs::path& out_dir,
                       .count();
 
   fs::path abs_out_obj_dir;
-  if (dest_mode == CompileDestMode::OutObjDir) {
+  if (dest_mode == CompileDestMode::OutObjDir || dest_mode == CompileDestMode::OverlayDir) {
     abs_out_obj_dir = fs::absolute(out_obj_dir, ec).lexically_normal();
     fs::create_directories(abs_out_obj_dir, ec);
     if (ec) {
-      out.error_message = "failed to create --out-obj-dir '" + abs_out_obj_dir.string() +
-                          "': " + ec.message();
+      const char* flag_name =
+          (dest_mode == CompileDestMode::OverlayDir) ? "--overlay-dir" : "--out-obj-dir";
+      out.error_message = std::string("failed to create ") + flag_name + " '" +
+                          abs_out_obj_dir.string() + "': " + ec.message();
       return out;
     }
   }
@@ -4036,6 +4705,18 @@ BatchCompileResult compileBatch(const fs::path& out_dir,
       fs::create_directories(target.parent_path(), ec);
       out.output_objs[i] = target.string();
       // Place staging file in the exact same directory so rename() is atomic (no EXDEV).
+      stage_objs[i] = out.output_objs[i] + ".llvmvm-tmp." + std::to_string(getpid()) + "." +
+                      std::to_string(i);
+    } else if (dest_mode == CompileDestMode::OverlayDir) {
+      fs::path rel_out(out.specs[i].orig_out_obj);
+      if (!isSafeRelativeSubpath(rel_out)) {
+        out.error_message = "could not determine safe relative object path for '" +
+                            source_files[i] + "' under --overlay-dir";
+        return out;
+      }
+      fs::path target = (abs_out_obj_dir / rel_out).lexically_normal();
+      fs::create_directories(target.parent_path(), ec);
+      out.output_objs[i] = target.string();
       stage_objs[i] = out.output_objs[i] + ".llvmvm-tmp." + std::to_string(getpid()) + "." +
                       std::to_string(i);
     } else {
@@ -4229,7 +4910,8 @@ BatchCompileResult compileBatch(const fs::path& out_dir,
         out.error_message = "expected built object not found: '" + built_obj.string() + "'";
         return out;
       }
-    } else if (dest_mode == CompileDestMode::OutObjDir) {
+    } else if (dest_mode == CompileDestMode::OutObjDir ||
+               dest_mode == CompileDestMode::OverlayDir) {
       fs::copy_file(built_obj, stage_objs[i], fs::copy_options::overwrite_existing, e2);
       if (e2) {
         cleanupStaged();
@@ -4275,9 +4957,12 @@ int cmdCompile(const std::vector<std::string>& args) {
   FastCompileOptions comp_opts;
   std::string out_dir_opt;
   std::string out_obj_dir;
+  std::string overlay_dir;
   bool in_place = true;
   bool explicit_in_place = false;
   bool explicit_out_obj_dir = false;
+  bool explicit_overlay_dir = false;
+  bool using_overlay = false;
   bool user_set_split_lto = false;
   bool json_output = false;
   std::vector<std::string> source_files;
@@ -4299,6 +4984,16 @@ int cmdCompile(const std::vector<std::string>& args) {
       out_obj_dir = a.substr(14);
       in_place = false;
       explicit_out_obj_dir = true;
+    } else if (a == "--overlay-dir" && i + 1 < args.size()) {
+      overlay_dir = args[++i];
+      in_place = false;
+      explicit_overlay_dir = true;
+      using_overlay = true;
+    } else if (a.starts_with("--overlay-dir=")) {
+      overlay_dir = a.substr(14);
+      in_place = false;
+      explicit_overlay_dir = true;
+      using_overlay = true;
     } else if (a == "--json") {
       json_output = true;
     } else if (a == "-h" || a == "--help") {
@@ -4325,26 +5020,37 @@ int cmdCompile(const std::vector<std::string>& args) {
     }
   };
 
-  if (explicit_in_place && explicit_out_obj_dir) {
-    emitJsonError("--in-place and --out-obj-dir are mutually exclusive.");
+  if ((explicit_in_place && explicit_out_obj_dir) ||
+      (explicit_in_place && explicit_overlay_dir) ||
+      (explicit_out_obj_dir && explicit_overlay_dir)) {
+    emitJsonError("--in-place, --out-obj-dir, and --overlay-dir are mutually exclusive.");
     return 1;
+  }
+  if (!explicit_in_place && !explicit_out_obj_dir && !explicit_overlay_dir) {
+    if (const char* env_ov = std::getenv("LLVMVM_OBJ_OVERLAY_DIR"); env_ov && *env_ov) {
+      overlay_dir = env_ov;
+      in_place = false;
+      using_overlay = true;
+    }
   }
   if (source_files.empty()) {
     emitJsonError("compile requires at least one source file path.");
     return 1;
   }
 
-  // When replacing an object in place for next-boot execution, preserve -fsplit-lto-unit by
+  // When replacing an object in place or in an overlay directory, preserve -fsplit-lto-unit by
   // default so manifests referencing both foo.o#0 and foo.o#1 keep both sub-modules intact.
-  if (in_place && !user_set_split_lto) {
+  if ((in_place || using_overlay) && !user_set_split_lto) {
     comp_opts.strip_split_lto = false;
   }
 
   const fs::path out_dir = out_dir_opt.empty() ? fs::path("out/LlvmVm") : fs::path(out_dir_opt);
   const CompileDestMode dest_mode =
-      in_place ? CompileDestMode::InPlace : CompileDestMode::OutObjDir;
+      in_place ? CompileDestMode::InPlace
+               : (using_overlay ? CompileDestMode::OverlayDir : CompileDestMode::OutObjDir);
+  const std::string& dest_dir = using_overlay ? overlay_dir : out_obj_dir;
 
-  auto res = compileBatch(out_dir, source_files, comp_opts, dest_mode, out_obj_dir, json_output);
+  auto res = compileBatch(out_dir, source_files, comp_opts, dest_mode, dest_dir, json_output);
   if (!res.ok) {
     if (json_output) emitJsonError(res.error_message, res.compile_ms);
     else if (comp_opts.mode != BuildMode::Local) std::cerr << res.error_message << "\n";
@@ -4359,6 +5065,10 @@ int cmdCompile(const std::vector<std::string>& args) {
     obj["ok"] = true;
     obj["mode"] = res.mode_name;
     obj["in_place"] = in_place;
+    if (using_overlay) {
+      std::error_code ec;
+      obj["overlay_dir"] = fs::absolute(overlay_dir, ec).lexically_normal().string();
+    }
     obj["out_dir"] = res.abs_out_dir;
     obj["compile_ms"] = std::round(res.compile_ms * 100.0) / 100.0;
     obj["files"] = std::move(res.files_json);
@@ -4366,9 +5076,214 @@ int cmdCompile(const std::vector<std::string>& args) {
   } else {
     std::cout << "Compiled " << source_files.size() << " file(s) in " << std::fixed
               << std::setprecision(1) << res.compile_ms << " ms ("
-              << (in_place ? "updated in place" : ("written to " + out_obj_dir)) << ").\n";
+              << (in_place ? "updated in place"
+                           : (using_overlay ? ("written to overlay " + overlay_dir)
+                                            : ("written to " + out_obj_dir)))
+              << ").\n";
   }
   return 0;
+}
+
+int cmdPrewarmPch(const std::vector<std::string>& args) {
+  FastCompileOptions comp_opts;
+  comp_opts.use_pch = true;
+  std::string out_dir_opt;
+  bool user_set_split_lto = false;
+  bool json_output = false;
+  std::vector<std::string> source_files;
+
+  for (size_t i = 0; i < args.size(); ++i) {
+    const std::string& a = args[i];
+    if (a == "--out-dir" && i + 1 < args.size()) out_dir_opt = args[++i];
+    else if (a.starts_with("--out-dir=")) out_dir_opt = a.substr(10);
+    else if (a == "--json") json_output = true;
+    else if (a == "-h" || a == "--help") {
+      printUsage();
+      return 0;
+    } else {
+      int rc = parseCommonCompileFlag(args, i, comp_opts, &user_set_split_lto);
+      if (rc < 0) return 1;
+      if (rc > 0) continue;
+      if (!a.starts_with("-")) source_files.push_back(a);
+    }
+  }
+
+  auto emitError = [&](const std::string& msg) -> int {
+    if (json_output) {
+      json::Value o = json::Value::object();
+      o["ok"] = false;
+      o["error"] = msg;
+      std::cout << json::dump(o, 2) << "\n";
+    } else {
+      std::cerr << "Error: " << msg << "\n";
+    }
+    return 1;
+  };
+
+  if (source_files.empty()) {
+    return emitError("prewarm-pch requires at least one source file path.");
+  }
+  // Match `compile` default (preserve -fsplit-lto-unit unless --no-split-lto is passed).
+  if (!user_set_split_lto) comp_opts.strip_split_lto = false;
+  comp_opts.use_pch = true;
+
+  const fs::path out_dir = out_dir_opt.empty() ? fs::path("out/LlvmVm") : fs::path(out_dir_opt);
+  NinjaRuleCache cache;
+  if (Error init_err = cache.init(out_dir); !init_err.ok()) {
+    return emitError(init_err.message);
+  }
+
+  const fs::path pch_dir = resolvePchCacheDir(comp_opts);
+  std::error_code ec;
+  fs::create_directories(pch_dir, ec);
+
+  const auto t_start = std::chrono::steady_clock::now();
+  const size_t n = source_files.size();
+  std::vector<NinjaCompileSpec> specs(n);
+  std::vector<PreparedPch> preps(n);
+  std::vector<std::string> statuses(n, "skip");
+  std::vector<double> key_ms;
+  std::vector<std::string> key_errors;
+  std::vector<size_t> key_rep_idx;
+  std::unordered_map<std::string, size_t> key_to_slot;
+  std::vector<size_t> file_to_slot(n, SIZE_MAX);
+
+  for (size_t i = 0; i < n; ++i) {
+    auto spec_res = findCompileCommand(cache, source_files[i], "/dev/null");
+    if (!spec_res.ok()) {
+      statuses[i] = "error";
+      continue;
+    }
+    specs[i] = std::move(spec_res.value());
+    preps[i] = prepareLocalPch(specs[i], source_files[i], pch_dir, comp_opts);
+    if (!preps[i].eligible) {
+      statuses[i] = "skip";
+      continue;
+    }
+    auto [it, inserted] = key_to_slot.emplace(preps[i].key, key_rep_idx.size());
+    if (inserted) key_rep_idx.push_back(i);
+    file_to_slot[i] = it->second;
+  }
+
+  const size_t num_unique = key_rep_idx.size();
+  std::vector<std::string> slot_status(num_unique, "hit");
+  key_ms.assign(num_unique, 0.0);
+  key_errors.resize(num_unique);
+  std::vector<size_t> to_build;
+  for (size_t s = 0; s < num_unique; ++s) {
+    size_t idx = key_rep_idx[s];
+    const auto& p = preps[idx];
+    if (isPchFresh(p.pch_path, p.dep_path, specs[idx].work_dir, p.compiler_abs,
+                   p.parsed.pcm_files)) {
+      touchAtimeOnly(p.pch_path);
+      slot_status[s] = "hit";
+    } else {
+      slot_status[s] = "warmed";
+      to_build.push_back(s);
+    }
+  }
+
+  if (!to_build.empty()) {
+    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t nthreads =
+        std::min<size_t>(to_build.size(), comp_opts.jobs > 0 ? comp_opts.jobs : hw);
+    std::atomic<size_t> next{0};
+    auto worker = [&]() {
+      while (true) {
+        size_t pos = next.fetch_add(1, std::memory_order_relaxed);
+        if (pos >= to_build.size()) break;
+        size_t s = to_build[pos];
+        size_t idx = key_rep_idx[s];
+        const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+        const std::string tag = std::to_string(getpid()) + "-prewarm-" + std::to_string(seq);
+        const auto tp = std::chrono::steady_clock::now();
+        bool ok = emitSharedPch(specs[idx], preps[idx], tag, key_errors[s]);
+        key_ms[s] =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp)
+                .count();
+        if (!ok) slot_status[s] = "error";
+      }
+    };
+    if (nthreads > 1) {
+      std::vector<std::thread> threads;
+      threads.reserve(nthreads);
+      for (size_t t = 0; t < nthreads; ++t) threads.emplace_back(worker);
+      for (auto& th : threads) th.join();
+    } else {
+      worker();
+    }
+  }
+
+  std::unordered_set<std::string> protected_pchs;
+  uint64_t warmed = 0, hits = 0, shared = 0, skipped = 0, errors = 0;
+  std::unordered_set<size_t> seen_slot;
+  json::Value::Array files_arr;
+  files_arr.reserve(n);
+  bool all_ok = true;
+
+  for (size_t i = 0; i < n; ++i) {
+    json::Value fj = json::Value::object();
+    fj["source"] = source_files[i];
+    size_t s = file_to_slot[i];
+    if (s == SIZE_MAX) {
+      fj["status"] = statuses[i];
+      if (statuses[i] == "error") {
+        all_ok = false;
+        ++errors;
+      } else {
+        ++skipped;
+      }
+    } else {
+      const bool first_for_slot = seen_slot.insert(s).second;
+      std::string st = slot_status[s];
+      if (st != "error") protected_pchs.insert(preps[i].pch_path.string());
+      if (!first_for_slot && st != "error") {
+        st = "shared";
+        ++shared;
+      } else if (st == "warmed") {
+        ++warmed;
+      } else if (st == "hit") {
+        ++hits;
+      } else {
+        all_ok = false;
+        ++errors;
+        if (!key_errors[s].empty()) fj["error"] = key_errors[s];
+      }
+      fj["status"] = st;
+      fj["pch_key"] = preps[i].key.substr(0, 16);
+      fj["pch_path"] = preps[i].pch_path.string();
+      if (first_for_slot && key_ms[s] > 0.0) {
+        fj["pch_ms"] = std::round(key_ms[s] * 100.0) / 100.0;
+      }
+    }
+    files_arr.emplace_back(std::move(fj));
+  }
+
+  if (!protected_pchs.empty()) evictPchCacheIfNeeded(pch_dir, protected_pchs);
+  const double total_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+
+  if (json_output) {
+    json::Value o = json::Value::object();
+    o["ok"] = all_ok;
+    o["out_dir"] = cache.abs_out.string();
+    o["pch_dir"] = pch_dir.string();
+    o["unique_pchs"] = static_cast<uint64_t>(num_unique);
+    o["warmed"] = warmed;
+    o["hits"] = hits;
+    o["shared"] = shared;
+    o["skipped"] = skipped;
+    o["errors"] = errors;
+    o["total_ms"] = std::round(total_ms * 100.0) / 100.0;
+    o["files"] = std::move(files_arr);
+    std::cout << json::dump(o, 2) << "\n";
+  } else {
+    std::cout << "prewarm-pch " << (all_ok ? "OK" : "FAILED") << " in " << std::fixed
+              << std::setprecision(1) << total_ms << " ms (" << num_unique
+              << " unique: " << warmed << " warmed, " << hits << " hit, " << shared
+              << " shared, " << skipped << " skipped, " << errors << " error).\n";
+  }
+  return all_ok ? 0 : 1;
 }
 
 int executeCompileAndSwap(const TargetFilter& filter,
@@ -4877,9 +5792,11 @@ int main(int argc, char** argv) {
   if (cmd == "ps") return cmdPs(args);
   if (cmd == "inspect") return cmdInspect(args);
   if (cmd == "symbolize") return cmdSymbolize(args);
+  if (cmd == "warmset-preload") return cmdWarmsetPreload(args);
   if (cmd == "swap") return cmdSwap(args);
   if (cmd == "build-objs") return cmdBuildObjs(args);
   if (cmd == "compile") return cmdCompile(args);
+  if (cmd == "prewarm-pch") return cmdPrewarmPch(args);
   if (cmd == "compile-and-swap") return cmdCompileAndSwap(args);
   if (cmd == "rollback") return cmdRollback(args);
   if (cmd == "tier") return cmdTier(args);

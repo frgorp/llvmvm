@@ -583,12 +583,215 @@ exec "{Path(ninja_dir) / 'ninja'}" -C "$out" "$@"
         out, err = proc.communicate(timeout=10)
         assert proc.returncode == 0, f"Process exited rc={proc.returncode}\nstderr={err}"
         test_standalone_compile(bins, ninja_dir)
-        print("PASS: m2_compile_and_swap (parallel 3-file, PCH cold/warm/header-invalidation, --opt=0 --no-pch, --build-cmd, --ninja, standalone compile OK)")
+        test_overlay_and_shared_pch(bins, ninja_dir)
+        print("PASS: m2_compile_and_swap (parallel 3-file, PCH cold/warm/header-invalidation, --opt=0 --no-pch, --build-cmd, --ninja, standalone compile, overlay-dir, shared PCH + prewarm-pch OK)")
         return 0
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_overlay_and_shared_pch(bins: tc.BuildBins, ninja_dir: str | None) -> None:
+    """Tests FR-006b compile --overlay-dir / $LLVMVM_OBJ_OVERLAY_DIR and FR-008 shared PCH + prewarm-pch."""
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m2_ov_pch_"))
+    try:
+        src = tmp / "src"
+        out = tmp / "out"
+        ov = tmp / "overlay"
+        ov_env = tmp / "overlay_env"
+        pch_dir = tmp / "pch"
+        src.mkdir()
+        (out / "obj").mkdir(parents=True)
+        (src / "sub_a").mkdir()
+        (src / "sub_b").mkdir()
+
+        hdr = src / "shared.h"
+        tc.write_text(hdr, "#pragma once\ninline constexpr int kShared = 10;\n")
+
+        # Two sibling files in DIFFERENT subdirs with DIFFERENT comments/blank lines
+        # but IDENTICAL canonicalized #include preambles (no local relative includes).
+        sib_a = src / "sub_a/sib_a.cc"
+        sib_b = src / "sub_b/sib_b.cc"
+        tc.write_text(
+            sib_a,
+            "// File A copyright banner\n\n"
+            "#include <cstdint>\n"
+            '#include "shared.h"\n\n'
+            "struct SibPoly {\n"
+            "  virtual ~SibPoly() = default;\n"
+            "  virtual int val() const;\n"
+            "};\n"
+            "int SibPoly::val() const { return kShared + 1; }\n"
+            'extern "C" SibPoly* make_sib_a() { return new SibPoly(); }\n',
+        )
+        tc.write_text(
+            sib_b,
+            "/* File B block comment\n   spanning two lines */\n"
+            "  #include <cstdint>   // trailing comment\n"
+            '  #include "shared.h"\n'
+            'extern "C" int sib_b() { return kShared + 2; }\n',
+        )
+
+        # Sibling file with a local relative include (must stay scoped to its own dir).
+        tc.write_text(src / "sub_a/local.h", "#pragma once\ninline constexpr int kLoc = 1;\n")
+        tc.write_text(src / "sub_b/local.h", "#pragma once\ninline constexpr int kLoc = 2;\n")
+        loc_a = src / "sub_a/loc_a.cc"
+        loc_b = src / "sub_b/loc_b.cc"
+        tc.write_text(
+            loc_a,
+            '#include <cstdint>\n#include "local.h"\nextern "C" int loc_a() { return kLoc; }\n',
+        )
+        tc.write_text(
+            loc_b,
+            '#include <cstdint>\n#include "local.h"\nextern "C" int loc_b() { return kLoc; }\n',
+        )
+
+        gcc_flag = f"--gcc-install-dir={tc.GCC_INSTALL_DIR}" if tc.GCC_INSTALL_DIR else ""
+        cflags = (
+            f"{gcc_flag} -std=c++23 -fPIC -O2 -flto=thin -fsplit-lto-unit "
+            f"-fwhole-program-vtables -fvisibility=hidden -g1 "
+            f"-fno-exceptions -fno-rtti -I../src"
+        )
+        tc.write_text(
+            out / "build.ninja",
+            f"rule cxx\n"
+            f"  command = {tc.CLANGXX} -MMD -MF $out.d {cflags} -c $in -o $out\n"
+            f"  depfile = $out.d\n"
+            f"  deps = gcc\n"
+            f"build obj/sib_a.o: cxx ../src/sub_a/sib_a.cc\n"
+            f"build obj/sib_b.o: cxx ../src/sub_b/sib_b.cc\n"
+            f"build obj/loc_a.o: cxx ../src/sub_a/loc_a.cc\n"
+            f"build obj/loc_b.o: cxx ../src/sub_b/loc_b.cc\n",
+        )
+
+        env = {}
+        if ninja_dir:
+            env["PATH"] = ninja_dir + os.pathsep + os.environ.get("PATH", "")
+
+        # 1. prewarm-pch deduplicates sib_a.cc and sib_b.cc into ONE unique PCH,
+        #    while keeping loc_a.cc and loc_b.cc separate (different local.h dirs).
+        jpw = json.loads(
+            tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "prewarm-pch",
+                    "--out-dir", str(out), "--pch-dir", str(pch_dir),
+                    "--json",
+                    str(sib_a), str(sib_b), str(loc_a), str(loc_b),
+                ],
+                env=env,
+            ).stdout
+        )
+        assert jpw["ok"] is True, jpw
+        assert jpw["unique_pchs"] == 3 and jpw["warmed"] == 3 and jpw["shared"] == 1, jpw
+        st_map = {Path(f["source"]).name: f for f in jpw["files"]}
+        assert st_map["sib_a.cc"]["pch_key"] == st_map["sib_b.cc"]["pch_key"], st_map
+        assert st_map["sib_b.cc"]["status"] == "shared", st_map
+        assert st_map["loc_a.cc"]["pch_key"] != st_map["loc_b.cc"]["pch_key"], st_map
+
+        # Repeat prewarm-pch -> all hits!
+        jpw2 = json.loads(
+            tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "prewarm-pch",
+                    "--out-dir", str(out), "--pch-dir", str(pch_dir),
+                    "--json",
+                    str(sib_a), str(sib_b),
+                ],
+                env=env,
+            ).stdout
+        )
+        assert jpw2["ok"] is True and jpw2["hits"] == 1 and jpw2["shared"] == 1 and jpw2["warmed"] == 0, jpw2
+
+        # 2. First-touch `compile --overlay-dir` on BOTH sib_a.cc and sib_b.cc hits shared PCH,
+        #    preserves split-LTO (2 sub-modules), and does NOT touch <out>/obj/!
+        j_ov = json.loads(
+            tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "compile",
+                    "--out-dir", str(out), "--overlay-dir", str(ov),
+                    "--pch-dir", str(pch_dir), "--json",
+                    str(sib_a), str(sib_b),
+                ],
+                env=env,
+            ).stdout
+        )
+        assert j_ov["ok"] is True and j_ov["in_place"] is False, j_ov
+        assert Path(j_ov["overlay_dir"]) == ov.resolve(), j_ov
+        for f in j_ov["files"]:
+            assert f["pch"] == "hit", f
+        assert not (out / "obj/sib_a.o").exists() and not (out / "obj/sib_b.o").exists()
+        ov_a = ov / "obj/sib_a.o"
+        ov_b = ov / "obj/sib_b.o"
+        assert ov_a.is_file() and ov_b.is_file()
+        n_mods = count_bitcode_modules(ov_a)
+        if n_mods != -1:
+            assert n_mods == 2, f"Expected split-LTO preserved on --overlay-dir, got {n_mods}"
+
+        # 3. $LLVMVM_OBJ_OVERLAY_DIR automatically redirects default `compile`,
+        #    while explicit `--in-place` overrides the env var.
+        env_ov = dict(env)
+        env_ov["LLVMVM_OBJ_OVERLAY_DIR"] = str(ov_env)
+        j_env = json.loads(
+            tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "compile",
+                    "--out-dir", str(out), "--pch-dir", str(pch_dir), "--json",
+                    str(sib_a),
+                ],
+                env=env_ov,
+            ).stdout
+        )
+        assert j_env["ok"] is True and j_env["in_place"] is False, j_env
+        assert (ov_env / "obj/sib_a.o").is_file()
+        assert not (out / "obj/sib_a.o").exists()
+
+        j_ip = json.loads(
+            tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "compile",
+                    "--out-dir", str(out), "--in-place", "--pch-dir", str(pch_dir), "--json",
+                    str(sib_a),
+                ],
+                env=env_ov,
+            ).stdout
+        )
+        assert j_ip["ok"] is True and j_ip["in_place"] is True, j_ip
+        assert (out / "obj/sib_a.o").is_file()
+
+        # 4. Header edit inside shared preamble invalidates shared PCH cleanly.
+        mt_pch = Path(st_map["sib_a.cc"]["pch_path"]).stat().st_mtime_ns
+        tc.write_text(hdr, "#pragma once\ninline constexpr int kShared = 99;\n")
+        future_ns = max(time.time_ns(), mt_pch) + 2_000_000_000
+        os.utime(hdr, ns=(future_ns, future_ns))
+        j_inv = json.loads(
+            tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "compile",
+                    "--out-dir", str(out), "--overlay-dir", str(ov),
+                    "--pch-dir", str(pch_dir), "--json",
+                    str(sib_b),
+                ],
+                env=env,
+            ).stdout
+        )
+        assert j_inv["ok"] is True and j_inv["files"][0]["pch"] == "miss", j_inv
+
+        # 5. Mutual exclusion between --overlay-dir and --in-place / --out-obj-dir.
+        for bad_flags in (
+            ["--overlay-dir", str(ov), "--in-place"],
+            ["--overlay-dir", str(ov), "--out-obj-dir", str(ov_env)],
+        ):
+            r_bad = tc.run_cmd(
+                [str(bins.llvmvm_ctl), "compile", "--out-dir", str(out), *bad_flags, str(sib_a)],
+                env=env,
+                check=False,
+            )
+            assert r_bad.returncode != 0, f"expected mutual exclusion failure for {bad_flags}"
+
+        print("Overlay (--overlay-dir / env) + shared canonical PCH + prewarm-pch OK")
+    finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 

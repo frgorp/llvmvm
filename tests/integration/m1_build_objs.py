@@ -473,9 +473,10 @@ build app_alias: phony phony/app/my_app
 
         test_auto_regen(bins, ninja_bin, base_env)
         test_skip_host_generators(bins, ninja_bin, base_env)
+        test_shadow_cache_and_solink_and_overlay_prune(bins, ninja_bin, base_env)
         test_symbolize_cli_errors(bins, base_env)
 
-        print("PASS: m1_build_objs (8 builder + 3 auto-regen + 4 skip-host-gen + symbolize CLI checks)")
+        print("PASS: m1_build_objs (8 builder + 3 auto-regen + 4 skip-host-gen + shadow-cache/solink/overlay + CLI checks)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1066,7 +1067,196 @@ def test_symbolize_cli_errors(bins: tc.BuildBins, base_env: dict[str, str]) -> N
         )
         assert res.returncode != 0, f"expected failure for symbolize {bad_args}"
         assert needle in res.stderr, f"expected {needle!r} in stderr, got: {res.stderr!r}"
-    print("10e. `llvmvm-ctl symbolize` CLI validation OK")
+    for bad_args, needle in [
+        ([], "requires <pid>"),
+        (["1234"], "at least one warmset"),
+        (["badpid", "a.warmset"], "invalid pid"),
+    ]:
+        res = subprocess.run(
+            [str(bins.llvmvm_ctl), "warmset-preload", *bad_args],
+            env=base_env,
+            text=True,
+            capture_output=True,
+        )
+        assert res.returncode != 0, f"expected failure for warmset-preload {bad_args}"
+        assert needle in res.stderr, f"expected {needle!r} in stderr, got: {res.stderr!r}"
+    print("10e. `llvmvm-ctl symbolize` & `warmset-preload` CLI validation OK")
+
+
+def test_shadow_cache_and_solink_and_overlay_prune(
+    bins: tc.BuildBins, ninja_bin: str, base_env: dict[str, str]
+) -> None:
+    """Tests FR-006a persistent shadow cache, FR-009a solink .so target, and FR-006b overlay pruning."""
+    gcc_flag = f"--gcc-install-dir={tc.GCC_INSTALL_DIR}" if tc.GCC_INSTALL_DIR else ""
+    py = sys.executable
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m1_cache_solink_"))
+    try:
+        src = tmp / "src"
+        out = tmp / "out"
+        ov = tmp / "overlay"
+        src.mkdir()
+        (out / "obj/tools/gen_tool").mkdir(parents=True)
+        (out / "obj/lib").mkdir(parents=True)
+        (out / "gen").mkdir(parents=True)
+        ov.mkdir()
+
+        hdr = src / "defs.h"
+        tc.write_text(hdr, "#pragma once\ninline constexpr int kV = 1;\n")
+        tc.write_text(
+            src / "gen.cc",
+            '#include <fstream>\n#include "defs.h"\n'
+            'int main(int argc, char** argv) { std::ofstream(argv[1]) << "#pragma once\\ninline constexpr int kG = " << kV << ";\\n"; return 0; }\n',
+        )
+        tc.write_text(
+            src / "a.cc",
+            '#include "defs.h"\n#include "g.h"\n'
+            'extern "C" __attribute__((visibility("default"))) int fn_a() { return kV + kG; }\n',
+        )
+        tc.write_text(
+            src / "b.cc",
+            'extern "C" __attribute__((visibility("default"))) int fn_b() { return 7; }\n',
+        )
+
+        gen_cnt = out / "gen_link_cnt.txt"
+        lw = tmp / "lw.py"
+        tc.write_text(
+            lw,
+            """import pathlib, subprocess, sys
+out_bin, cp, *cmd = sys.argv[1:]
+p = pathlib.Path(cp)
+p.write_text(f"{(int(p.read_text().strip()) if p.exists() else 0) + 1}\\n")
+subprocess.check_call(cmd + ["-o", out_bin])
+""",
+        )
+        tc.write_text(
+            out / "obj/tools/gen_tool/gen_tool.ninja",
+            "build obj/tools/gen_tool/gen.o: cxx ../src/gen.cc\n"
+            f"build ./gen_tool: host_link obj/tools/gen_tool/gen.o\n"
+            f"  cnt = {shlex.quote(str(gen_cnt))}\n",
+        )
+        tc.write_text(
+            out / "obj/lib/my_lib.ninja",
+            "build gen/g.h: run_gen ./gen_tool\n"
+            "build obj/lib/a.o: cxx ../src/a.cc | gen/g.h\n"
+            "build obj/lib/b.o: cxx ../src/b.cc\n"
+            "build ./libmy_lib.so | ./libmy_lib.so.TOC: app_solink obj/lib/a.o obj/lib/b.o\n",
+        )
+        tc.write_text(
+            out / "toolchain.ninja",
+            "subninja obj/tools/gen_tool/gen_tool.ninja\n"
+            "subninja obj/lib/my_lib.ninja\n",
+        )
+        tc.write_text(
+            out / "build.ninja",
+            f"rule cxx\n"
+            f"  command = {tc.CLANGXX} {gcc_flag} -std=c++23 -fPIC -O0 -MD -MF $out.d -I../src -Igen -c $in -o $out\n"
+            f"  depfile = $out.d\n"
+            f"  deps = gcc\n"
+            f"rule host_link\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(lw))} $out $cnt {tc.CLANGXX} {gcc_flag} $in\n"
+            f"rule run_gen\n"
+            f"  command = ./$in $out\n"
+            f"rule app_solink\n"
+            f"  command = touch LINK_WAS_RUN && exit 99\n"
+            f"subninja toolchain.ninja\n",
+        )
+
+        # Pre-build gen_tool so --skip-host-generators can skip it.
+        tc.run_cmd([ninja_bin, "-C", str(out), "gen_tool"])
+        assert int(gen_cnt.read_text().strip()) == 1
+
+        # 1. Cold shadow cache + solink .so target passed WITHOUT lib prefix / .so suffix.
+        j1 = json.loads(
+            run_ctl(
+                bins,
+                ["--out-dir", str(out), "--target", "my_lib", "--skip-host-generators", "--no-regen", "--json"],
+                env=base_env,
+            ).stdout
+        )
+        assert j1["ok"] is True and j1["link_output"] == "./libmy_lib.so", j1
+        assert j1["shadow_cache_hit"] is False and j1["skipped_host_generator_names"] == ["gen_tool"], j1
+        assert (out / ".llvmvm_nolink_cache").is_dir()
+        assert (out / "obj/lib/a.o").is_file() and (out / "obj/lib/b.o").is_file()
+        assert not (out / "libmy_lib.so").exists()
+        assert_no_link_or_stray_wrappers(out, "solink-cold")
+
+        # 2. Warm shadow cache hit on repeat invocation (exact same target & flags).
+        j2 = json.loads(
+            run_ctl(
+                bins,
+                ["--out-dir", str(out), "--target", "my_lib", "--skip-host-generators", "--no-regen", "--json"],
+                env=base_env,
+            ).stdout
+        )
+        assert j2["ok"] is True and j2["shadow_cache_hit"] is True, j2
+        assert j2["skipped_host_generator_names"] == ["gen_tool"], j2
+
+        # 3. Deleting a skipped host generator invalidates the shadow cache and rebuilds it cleanly.
+        (out / "gen_tool").unlink()
+        j3 = json.loads(
+            run_ctl(
+                bins,
+                ["--out-dir", str(out), "--target", "my_lib", "--skip-host-generators", "--no-regen", "--json"],
+                env=base_env,
+            ).stdout
+        )
+        assert j3["ok"] is True and j3["shadow_cache_hit"] is False, j3
+        assert j3["skipped_host_generators"] == 0 and (out / "gen_tool").is_file(), j3
+        assert int(gen_cnt.read_text().strip()) == 2
+
+        # 4. Deleting build.ninja invalidation check (touch build.ninja -> cache miss).
+        j4 = json.loads(
+            run_ctl(
+                bins,
+                ["--out-dir", str(out), "--target", "libmy_lib.so", "--skip-host-generators", "--no-regen", "--json"],
+                env=base_env,
+            ).stdout
+        )
+        assert j4["ok"] is True and j4["shadow_cache_hit"] is False and j4["skipped_host_generators"] == 1, j4
+        bn = out / "build.ninja"
+        bn_mtime = bn.stat().st_mtime_ns
+        ensure_newer_present(bn, bn_mtime)
+        j5 = json.loads(
+            run_ctl(
+                bins,
+                ["--out-dir", str(out), "--target", "libmy_lib.so", "--skip-host-generators", "--no-regen", "--json"],
+                env=base_env,
+            ).stdout
+        )
+        assert j5["ok"] is True and j5["shadow_cache_hit"] is False, j5
+
+        # 5. Stale overlay pruning: create overlay/obj/lib/a.o and overlay/obj/lib/b.o.
+        #    Edit defs.h -> only a.o rebuilds -> overlay a.o is pruned, overlay b.o stays!
+        ov_a = ov / "obj/lib/a.o"
+        ov_b = ov / "obj/lib/b.o"
+        ov_a.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(out / "obj/lib/a.o", ov_a)
+        shutil.copy2(out / "obj/lib/b.o", ov_b)
+        mt_a = (out / "obj/lib/a.o").stat().st_mtime_ns
+        tc.write_text(hdr, "#pragma once\ninline constexpr int kV = 2;\n")
+        ensure_newer_present(hdr, mt_a)
+        j6 = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "libmy_lib.so",
+                    "--skip-host-generators",
+                    "--overlay-dir", str(ov),
+                    "--no-regen",
+                    "--json",
+                ],
+                env=base_env,
+            ).stdout
+        )
+        assert j6["ok"] is True and j6["shadow_cache_hit"] is True, j6
+        assert j6["pruned_overlay_files"] == 1, j6
+        assert not ov_a.exists(), "rebuilt a.o should have pruned overlay a.o"
+        assert ov_b.is_file(), "untouched b.o should have kept overlay b.o"
+        assert_no_link_or_stray_wrappers(out, "solink-overlay-prune")
+        print("11. Shadow cache + solink .so + overlay pruning OK")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
