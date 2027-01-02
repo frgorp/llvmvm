@@ -79,3 +79,96 @@ In non-component ThinLTO bitcode builds (`is_component_build = false`), editing 
 
 ### Acceptance Criteria
 - Editing non-V8-snapshot headers/schemas no longer triggers 60–160s native ThinLTO host-generator links when using the fast object-only mode.
+
+---
+
+## FR-005: Multi-Role Unified Warmset Recording & Auto-Merge
+
+- **Status:** Open
+- **Priority:** High
+
+### Problem
+Subprocess child delegation (`--share-subproc-zygote`) currently preloads a single browser-recorded warmset (~16k modules), cutting `browser_tests` median test time from ~36s to ~19s. However, delegated child processes (`--type=utility`, `--type=zygote`, and forked GPU/renderer children) still lazily JITLink role-specific modules (networking, Blink, Skia, Viz) on every test launch.
+
+### Proposed Design
+- Add an automatic multi-role warmset recorder (`LLVMVM_RECORD_WARMSET_DIR=<dir>`) that lets browser, utility, zygote, GPU, and renderer processes each dump their loaded module/symbol sets cleanly on exit without clobbering one another.
+- Add `llvmvm-ctl merge-warmsets` (or auto-directory loading in `llvmvm zygote --warmset-dir <dir>`) reusing `mergeWarmsetFiles()` so a single COW zygote preloads the union of browser + child-role hot modules once into flat shared memory.
+
+### Acceptance Criteria
+- Recording across a single multi-process browser test run produces per-role warmsets that merge cleanly without duplicates.
+- Measurable reduction in `browser_tests` per-test p50 wall time and child-process lazy JITLink counts, keeping flat COW RSS under parallel test execution.
+
+---
+
+## FR-006: Persistent Shadow Graph Cache & Isolated Object Overlay (`LLVMVM_OBJ_OVERLAY_DIR`)
+
+- **Status:** Open
+- **Priority:** High
+
+### Problem
+Two build-integration frictions surfaced during multi-cycle benchmarks:
+1. `llvmvm-ctl build-objs --skip-host-generators` re-scans and rewrites a fresh temporary shadow Ninja graph on every invocation (~2–5s overhead) and uses a unique `-f llvmvm_nolink_<pid>.ninja` filename each time, forcing build runners to re-parse/invalidate manifest state.
+2. `llvmvm-ctl compile --in-place` overwrites `.o` files directly inside the Ninja output directory without updating `.o.d` depfiles or build-runner filesystem state caches, which can cause a subsequent `build-objs` invocation to miss order-only generated headers on externally modified targets.
+
+### Proposed Design
+1. **Persistent shadow graph cache:** Cache the generated no-link/skip-host-generators Ninja graph at deterministic paths under `<out-dir>/.llvmvm_nolink_cache/` keyed by `(target, flags, build.ninja mtime/size)`, regenerating only when `build.ninja` changes (`~10 ms` cache hit).
+2. **Isolated object overlay (`LLVMVM_OBJ_OVERLAY_DIR`):** Support compiling `.cc` edits into a dedicated overlay directory (`llvmvm-ctl compile --overlay-dir <dir>`), with `JITEngine`, `ObjectCache`, and `--hotswap-on-stale` transparently checking `<overlay_dir>/<rel_obj>` before `<out_dir>/<rel_obj>`. Because the build system's `obj/` tree is never mutated externally, subsequent `build-objs` runs stay 100% consistent (and `build-objs` can clear stale overlay entries for rebuilt objects automatically).
+
+### Acceptance Criteria
+- Warm `build-objs --skip-host-generators` shadow overhead drops from 2–5s to < 50ms.
+- `llvmvm-ctl compile --overlay-dir` + `--hotswap-on-stale` picks up edits cleanly without modifying `<out-dir>/obj/`, and a follow-up `build-objs` succeeds with zero missing-header errors.
+- Integration tests covering both persistent shadow cache invalidation and overlay precedence/hotswap.
+
+---
+
+## FR-007: Incremental Warmset Growth & Post-Init Unit-Test Checkpointing
+
+- **Status:** Open
+- **Priority:** High
+
+### Problem
+A pre-`main()` persistent zygote slashes unit-test suites whose modules are already in the warmset (e.g., 92 storage tests drop from 9.4s to 1.48s), but running a different filter in the same binary still hits a 15–20s cold tail on the first test that touches unpreloaded modules, and every forked run still re-executes static constructors and test-framework initialization.
+
+### Proposed Design
+1. **Incremental warmset append/refresh:** Allow a persistent zygote (or `llvmvm-ctl warmset-add <pid> <module_or_warmset>`) to absorb newly materialized modules discovered by child runs into the resident zygote between forks (single-threaded, COW-shared for all subsequent forks) so the warmset converges automatically to the active working set.
+2. **Post-ctor / pre-test checkpointing (opt-in `--checkpoint-after-ctors`):** For single-process unit-test binaries whose static constructors are side-effect-safe across `fork()` (before threadpool/IPC startup), allow taking the COW fork point after static constructor execution so filtered test runs skip both JIT startup and static initialization.
+
+### Acceptance Criteria
+- Running a previously cold test filter twice against the same persistent zygote shows the second run executing without the cold JIT tail.
+- Integration test verifying crash isolation, hotswap compatibility, and deterministic constructor semantics.
+
+---
+
+## FR-008: Cross-File Shared PCH Pre-Warming for First-Touch `.cc` Compiles
+
+- **Status:** Open
+- **Priority:** Medium
+
+### Problem
+`llvmvm-ctl compile` takes ~0.5–0.6s on a warm auto-preamble PCH hit, but ~4.5–5.2s on a cold PCH miss (first edit to a `.cc` file). In multi-file AI tasks, most edited `.cc` files are first-touch edits.
+
+### Proposed Design
+- Hash and share compiled PCH artifacts by canonicalized include-preamble + compiler-flag digest across sibling `.cc` files (so two files in the same component sharing a common header prefix reuse one PCH, or fall back to a longest-common-prefix shared PCH).
+- Add `llvmvm-ctl prewarm-pch --out-dir <dir> <file1.cc ...>` so an agent or background task can pre-build PCHs while reading/planning edits.
+
+### Acceptance Criteria
+- First-touch `llvmvm-ctl compile` on a file sharing a prewarmed or sibling preamble drops from ~4.5s to < 1.2s.
+- Integration test verifying PCH cache sharing and correctness when a header inside the preamble changes.
+
+---
+
+## FR-009: Zero-Link Android Native C++ / Bitcode Iteration Support
+
+- **Status:** Open
+- **Priority:** Medium
+
+### Problem
+Android native C++ builds (`target_os = "android"`) suffer heavy shared-library linking (`libchrome.so`, test `.so`s) and APK packaging overhead on every C++ edit, and many developer workstations lack hardware KVM for fast Android emulation.
+
+### Proposed Design
+- Extend `llvmvm-ctl build-objs` / `llvmvm-index` to cleanly index Android cross-compiled LLVM bitcode `.o` targets (including `.so` `solink` link-edge discovery, not only executable `link` edges).
+- Investigate running Android `x86_64` bitcode / JNI-adjacent C++ unit tests on Linux `x86_64` via a lightweight Bionic ABI compatibility shim layer (or host-linked Android-guarded builds), enabling zero-link C++ iteration for Android components.
+
+### Acceptance Criteria
+- `llvmvm-ctl build-objs` supports `solink` shared-library targets (such as Android `lib*_library.so`) cleanly with `--skip-host-generators`.
+- Documented and tested prototype path for zero-link Android C++ iteration.
