@@ -481,5 +481,25 @@ Two bottlenecks surfaced when enabling FR-017 (`--lazy-dirty`) + FR-021 (`--excl
 - Booting a zygote with `--exclude-dirty` on a header edit affecting hundreds of modules logs **zero** ORC `Failed to materialize symbols` errors and completes `warmset-preload --reload-manifest` cleanly with all deferred modules loaded once the fence drops.
 - `lazy_split_ms` on 700+ dirty objects drops from `48.67s` to `<1.0s`, with per-substep breakdown reported in `build-objs --json`.
 
+---
+
+## FR-025: Deprioritize Test Objects in Weak/COMDAT Indexing & Fast Incremental `llvmvm-index`
+
+- **Status:** In Progress
+- **Priority:** High
+
+### Problem
+1. **Test objects winning shared `WeakODR`/`LinkOnceODR` COMDAT symbols in `llvmvm-index`:** In large test binaries, test-registration objects (`*_browsertest.o`, `*_unittest.o`, `*_test.o`) often appear first in linker command-line order before production library archives. Because `llvmvm-index` breaks weak/COMDAT ties strictly by first appearance, cold unrelated test objects become the canonical manifest owners of widely-used standard-library and shared-component COMDATs (such as `std::piecewise_construct` or `Config::Get()`). Under FR-017 (`--lazy-dirty`) this forces accidental `20s+` demand-compiles of unrelated cold test objects, and under FR-021 (`--exclude-dirty`) a single dirty test object causes thousands of clean production modules to defer during overlapped preload.
+2. **Incremental `llvmvm-index` latency (`8–11s` for ~290 changed objects):** After `build-objs --lazy-dirty` finishes compiling `~290` hot objects in `~17s`, incremental `llvmvm-index --reindex` takes `8–11s` across two 100k-module manifests (likely serial `stat()`/manifest rewrite overhead).
+
+### Proposed Design
+1. **FR-025a — Production-preferred weak/COMDAT winner selection (`llvmvm-index`):** Share a canonical `isTestRegistrationPath()` helper (matching `*_unittest`, `*_browsertest`, `*_test`, `*_tests`, `*_datatest`, `*_apitest`, `*_interactive_uitest`, `*_perftest`, `*_pixeltest`, excluding `*_fuzztest` and hyphenated `*-test` runtime helpers). During manifest symbol resolution, **strong** definitions still follow strict link order; when resolving ties among `Weak`/`WeakODR`/`LinkOnceODR`/`Common` definitions, strictly prefer a non-test object over a test-registration object (preserving first-seen link order within each tier). Test-only weak symbols with no non-test definition continue to resolve to their test object cleanly.
+2. **FR-025b — Parallel/fast incremental reindex:** Audit `llvmvm-index` incremental reindex path (parallelize `stat()` checks / binary serialization / avoid unnecessary string-table copies or full-file re-reads when `<1%` of objects changed) targeting `<2s` for ~300 changed objects.
+
+### Acceptance Criteria
+- When a `*_unittest.o` appears before `prod.o` in link order and both define the same `weak_odr`/`linkonce_odr` symbol, `llvmvm-index` assigns canonical ownership to `prod.o` (while strong definitions still honor strict link order, and test-only weak symbols stay in `*_unittest.o`).
+- Incremental `llvmvm-index` after touching a single object in a multi-object manifest updates cleanly with production-preferred weak ownership preserved and measurable reindex speedup.
+
+
 
 
