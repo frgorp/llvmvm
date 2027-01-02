@@ -1782,6 +1782,10 @@ def test_explain_cmd_phase1_restat_and_split(
             src / "arch_mem.cc",
             '#include "stage2.h"\nextern "C" int arch_fn() { return kStage2 + 2; }\n',
         )
+        # Prebuilt non-thin archive outside out/ (emulates compiler runtime archive with no edge).
+        prebuilt_dir = tmp / "prebuilt"
+        prebuilt_dir.mkdir()
+        (prebuilt_dir / "libext_rt.a").write_bytes(b"!<arch>\n")
         gen_s1 = tmp / "gen_s1.py"
         tc.write_text(
             gen_s1,
@@ -1864,7 +1868,7 @@ explain_file.write_text("\\n".join(lines) + ("\\n" if lines else ""))
             f"build obj/arch_mem.o: cxx ../src/arch_mem.cc | gen/stage2.h\n"
             f"build obj/libnonthin.a: ar_static obj/arch_mem.o\n"
             f"build obj/libextra.rlib: mk_rlib gen/stage2.h\n"
-            f"build ./my_app: link obj/hot.o obj/cold.o obj/noop_user.o obj/libnonthin.a obj/libextra.rlib\n",
+            f"build ./my_app: link obj/hot.o obj/cold.o obj/noop_user.o obj/libnonthin.a obj/libextra.rlib ../prebuilt/libext_rt.a\n",
         )
 
         # Initial full build, then delete .ninja_log to emulate a runner without Ninja logs.
@@ -1954,7 +1958,11 @@ explain_file.write_text("\\n".join(lines) + ("\\n" if lines else ""))
         assert j2["ok"] is True and j2["hot_objs"] == 2 and j2["lazy_objs"] == 1, j2
         for k in ("p1_explain_ms", "p1_build_ms", "split_archive_ms", "split_source_ms", "split_warmset_ms"):
             assert k in j2 and j2[k] >= 0.0, (k, j2)
-        assert list((out / ".llvmvm_nolink_cache").rglob("non_thin_archives.tsv")), "expected cached non_thin_archives.tsv"
+        nta_files = list((out / ".llvmvm_nolink_cache").rglob("non_thin_archives.tsv"))
+        assert nta_files, "expected cached non_thin_archives.tsv"
+        nta_txt = nta_files[0].read_text()
+        assert "obj/libnonthin.a" in nta_txt, nta_txt
+        assert "libext_rt.a" not in nta_txt, f"external prebuilt .a must be skipped: {nta_txt}"
         assert (out / "obj/hot.o").stat().st_mtime_ns > mt_hot
         assert (out / "obj/libnonthin.a").stat().st_mtime_ns > mt_arch, "non-thin .a must rebuild via wrapper scan"
         assert (out / "obj/libextra.rlib").stat().st_mtime_ns > mt_rlib, "# extra-hot .rlib must rebuild in Phase 2"

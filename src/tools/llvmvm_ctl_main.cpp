@@ -3401,6 +3401,14 @@ void scanNinjaFileForExplicitInputs(
   }
 }
 
+bool isSafeRelativeSubpath(const fs::path& p) {
+  if (p.empty() || p.is_absolute()) return false;
+  for (const auto& part : p) {
+    if (part == "..") return false;
+  }
+  return true;
+}
+
 // Fast direct subninja resolver for explicit build inputs (avoids loading the full Ninja graph
 // via `ninja -t query`, falling back to `queryNinjaExplicitInputs` only for unresolved targets).
 std::unordered_map<std::string, std::vector<std::string>> queryExplicitInputsFast(
@@ -3495,10 +3503,13 @@ std::unordered_map<std::string, std::vector<std::string>> queryExplicitInputsFas
     }
   }
 
-  // Tier 3: Fall back to `ninja -t query` only for targets still unresolved.
+  // Tier 3: Fall back to `ninja -t query` only for in-tree targets still unresolved.
+  // Prebuilt external inputs (outside `abs_out`, e.g. `../...` or absolute paths) have no edge.
   std::vector<std::string> still_missing;
   for (const auto& t : remaining) {
-    if (!result.contains(t)) still_missing.push_back(t);
+    if (!result.contains(t) && isSafeRelativeSubpath(fs::path(t))) {
+      still_missing.push_back(t);
+    }
   }
   if (!still_missing.empty() && !ninja_tool.empty()) {
     std::sort(still_missing.begin(), still_missing.end());
@@ -3643,14 +3654,6 @@ bool saveNonThinArchivesCache(
     content.push_back('\n');
   }
   return writeDirtyObjsTsvAtomic(cache_file, content);
-}
-
-bool isSafeRelativeSubpath(const fs::path& p) {
-  if (p.empty() || p.is_absolute()) return false;
-  for (const auto& part : p) {
-    if (part == "..") return false;
-  }
-  return true;
 }
 
 bool loadDirtyObjectListFile(const fs::path& p,
@@ -4824,6 +4827,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     std::unordered_set<std::string> seen_nt_ar;
     std::vector<std::string> direct_nt_ar;
     for (const auto& ar : dirty_archives) {
+      if (!isSafeRelativeSubpath(fs::path(ar))) continue;
       fs::path ar_path = abs_out / ar;
       if (fs::exists(ar_path, ec) && !isThinArchiveFile(ar_path) &&
           seen_nt_ar.insert(ar).second) {
@@ -4852,6 +4856,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       if (!nta_hit) {
         std::vector<std::string> candidate_nt_ar;
         for (const auto& ar : collectArchivePathsFromWrapper(wrapper_path)) {
+          if (!isSafeRelativeSubpath(fs::path(ar))) continue;
           fs::path ar_path = abs_out / ar;
           if (fs::exists(ar_path, ec) && !isThinArchiveFile(ar_path)) {
             candidate_nt_ar.push_back(ar);
