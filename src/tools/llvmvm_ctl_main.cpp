@@ -77,7 +77,8 @@ void printUsage() {
       << "  build-objs [--out-dir <out/LlvmVm>] --target <name> [--target <name2> ...]\n"
       << "       [--reindex [--full-reindex]] [--manifest <path> ...] [--build-cmd <cmd>]\n"
       << "       [--jobs <N> | -j <N>] [--no-order-only] [--no-regen] [--skip-host-generators]\n"
-      << "       [--overlay-dir <dir>] [--no-shadow-cache] [--dry-run | -n]\n"
+      << "       [--lazy-dirty [--warmset <path> ...] [--warmset-dir <dir> ...]]\n"
+      << "       [--deps-log <filename>] [--overlay-dir <dir>] [--no-shadow-cache] [--dry-run | -n]\n"
       << "       [--keep-ninja-file] [--json]\n"
       << "      Rebuild ONLY the dirty link-step inputs (.o, .a, .rlib, .so, and order-only data deps)\n"
       << "      of one or more executable (`link`) or shared-library (`solink`) Ninja targets in a\n"
@@ -91,15 +92,18 @@ void printUsage() {
       << "      a cached shadow Ninja graph under `<out-dir>/.llvmvm_nolink_cache/` (disable caching\n"
       << "      with --no-shadow-cache); safe when editing headers/schemas that do not change the\n"
       << "      generator binary's behavior (run a full build-objs after VM snapshot, IDL, or\n"
-      << "      generator-code layout changes). When --overlay-dir (or $LLVMVM_OBJ_OVERLAY_DIR) is\n"
-      << "      set, prunes stale overlay .o files whose base .o was just rebuilt. Uses\n"
-      << "      $LLVMVM_BUILD_CMD (when --build-cmd is omitted), else $NINJA, else `autoninja` if on\n"
-      << "      PATH, else `ninja`, via a `subninja` wrapper with chunked phony targets (avoids OS\n"
-      << "      argv length limits on large targets). With --build-cmd (or --build-cmd=CMD),\n"
-      << "      {out_dir}, {ninja_file}, and {targets} are substituted (otherwise `-f <wrapper>\n"
-      << "      <phony>` is appended with cwd=<out-dir>). With --reindex, runs `llvmvm-index\n"
-      << "      --incremental --ninja-dir <out-dir> --target <name> -o <manifest>` afterwards (pass\n"
-      << "      --full-reindex to omit --incremental).\n\n"
+      << "      generator-code layout changes). With --lazy-dirty, runs codegen/data outputs eagerly,\n"
+      << "      compiles ONLY hot dirty objects (warmset, generated-source, directly-edited, missing,\n"
+      << "      or non-thin-archive objects), and records deferred dirty objects in\n"
+      << "      `.llvmvm_dirty_objs.tsv` for on-demand VM compilation (cleared on full build-objs).\n"
+      << "      When --overlay-dir (or $LLVMVM_OBJ_OVERLAY_DIR) is set, prunes stale overlay .o\n"
+      << "      files whose base .o was just rebuilt. Uses $LLVMVM_BUILD_CMD (when --build-cmd is\n"
+      << "      omitted), else $NINJA, else `autoninja` if on PATH, else `ninja`, via a `subninja`\n"
+      << "      wrapper with chunked phony targets (avoids OS argv length limits on large targets).\n"
+      << "      With --build-cmd (or --build-cmd=CMD), {out_dir}, {ninja_file}, and {targets} are\n"
+      << "      substituted (otherwise `-f <wrapper> <phony>` is appended with cwd=<out-dir>). With\n"
+      << "      --reindex, runs `llvmvm-index --incremental --ninja-dir <out-dir> --target <name>\n"
+      << "      -o <manifest>` afterwards (pass --full-reindex to omit --incremental).\n\n"
       << "  compile [--out-dir <out/LlvmVm>] [--in-place | --out-obj-dir <dir> | --overlay-dir <dir>]\n"
       << "       [--local | --ninja | --build-cmd <cmd>] [--jobs <N> | -j <N>]\n"
       << "       [--opt=<0|1|2|3>] [--no-debug | --keep-debug] [--keep-plugins]\n"
@@ -2375,7 +2379,10 @@ std::unordered_set<std::string> collectExistingExecBasenames(const fs::path& abs
     if (e2) continue;
     if (fs::is_regular_file(st) && (st.permissions() & kExecMask) != fs::perms::none) {
       names.insert(std::move(fname));
-    } else if (fs::is_directory(st) && fname[0] != '.' && fname != "obj" && fname != "gen") {
+    } else if (fs::is_directory(st) && fname[0] != '.' && fname != "obj" && fname != "gen" &&
+               (fs::is_regular_file(entry.path() / "toolchain.ninja", e2) ||
+                fname.starts_with("clang") || fname.find("host") != std::string::npos ||
+                fname.find("tools") != std::string::npos || fname == "bin")) {
       std::error_code e3;
       fs::directory_iterator sub_it(entry.path(), fs::directory_options::skip_permission_denied, e3);
       if (e3) continue;
@@ -2974,17 +2981,327 @@ uint64_t pruneRebuiltOverlayFiles(const std::vector<OverlayBaseSnapshot>& snaps)
   return pruned;
 }
 
+std::string resolveIntrospectNinjaTool(const fs::path& abs_out) {
+  if (const char* env_ln = std::getenv("LLVMVM_NINJA"); env_ln && *env_ln) {
+    return env_ln;
+  }
+  if (const char* env_ninja = std::getenv("NINJA"); env_ninja && *env_ninja) {
+    return env_ninja;
+  }
+  std::error_code ec;
+  fs::path sibling_ninja = fs::weakly_canonical(abs_out / "../../third_party/ninja/ninja", ec);
+  if (!ec && ::access(sibling_ninja.c_str(), X_OK) == 0) {
+    return sibling_ninja.string();
+  }
+  if (auto nj = findExecutableOnPath("ninja")) return *nj;
+  return resolveNinjaTool();
+}
+
+std::unordered_set<std::string> loadWarmsetObjPaths(
+    const std::vector<std::string>& warmset_files,
+    const std::vector<std::string>& warmset_dirs) {
+  std::unordered_set<std::string> objs;
+  std::vector<std::string> all_files = warmset_files;
+  std::error_code ec;
+  for (const auto& dir : warmset_dirs) {
+    if (!fs::is_directory(dir, ec)) continue;
+    std::vector<std::string> found;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+      if (ec) break;
+      std::error_code fec;
+      if (!entry.is_regular_file(fec)) continue;
+      std::string fn = entry.path().filename().string();
+      if (!fn.empty() && fn[0] != '.' && fn.ends_with(".warmset")) {
+        found.push_back(entry.path().string());
+      }
+    }
+    std::sort(found.begin(), found.end());
+    all_files.insert(all_files.end(), found.begin(), found.end());
+  }
+
+  for (const auto& wf : all_files) {
+    std::ifstream in(wf, std::ios::binary);
+    if (!in) continue;
+    bool saw_header = false;
+    std::string line;
+    while (std::getline(in, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.empty() || line[0] == '#') continue;
+      if (!saw_header) {
+        if (line != "LLVMWS01") break;
+        saw_header = true;
+        continue;
+      }
+      if (line.size() <= 2 || !line.starts_with("M ")) continue;
+      std::string_view id = std::string_view(line).substr(2);
+      if (size_t hash = id.rfind('#'); hash != std::string_view::npos) {
+        bool all_digits = (hash + 1 < id.size());
+        for (size_t k = hash + 1; k < id.size() && all_digits; ++k) {
+          all_digits = std::isdigit(static_cast<unsigned char>(id[k])) != 0;
+        }
+        if (all_digits) id = id.substr(0, hash);
+      }
+      size_t lp = id.find('(');
+      size_t rp = (lp != std::string_view::npos) ? id.rfind(')') : std::string_view::npos;
+      if (lp != std::string_view::npos && rp != std::string_view::npos && rp > lp + 1) {
+        std::string mem = normalizeNinjaRelPath(id.substr(lp + 1, rp - lp - 1));
+        if (!mem.empty()) objs.insert(std::move(mem));
+        std::string arch = normalizeNinjaRelPath(id.substr(0, lp));
+        if (!arch.empty()) objs.insert(std::move(arch));
+      } else {
+        std::string norm = normalizeNinjaRelPath(id);
+        if (!norm.empty()) objs.insert(std::move(norm));
+      }
+    }
+  }
+  return objs;
+}
+
+std::vector<std::string> parseNinjaExplainDirtyOutputs(std::string_view output) {
+  std::vector<std::string> dirty;
+  std::unordered_set<std::string> seen;
+  auto pushPath = [&](std::string_view raw) {
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\'')) {
+      raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\'' ||
+                            raw.back() == '\r')) {
+      raw.remove_suffix(1);
+    }
+    std::string norm = normalizeNinjaRelPath(raw);
+    if (!norm.empty() && seen.insert(norm).second) dirty.push_back(std::move(norm));
+  };
+
+  size_t pos = 0;
+  while (pos < output.size()) {
+    size_t nl = output.find('\n', pos);
+    size_t end = (nl == std::string_view::npos) ? output.size() : nl;
+    std::string_view line = output.substr(pos, end - pos);
+    pos = (nl == std::string_view::npos) ? output.size() : (nl + 1);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+
+    constexpr std::string_view kPrefix = "ninja explain: ";
+    if (!line.starts_with(kPrefix)) continue;
+    std::string_view msg = line.substr(kPrefix.size());
+    if (msg.starts_with("output ")) {
+      std::string_view rest = msg.substr(7);
+      if (size_t k = rest.find(" doesn't exist"); k != std::string_view::npos) {
+        pushPath(rest.substr(0, k));
+      } else if (size_t k2 = rest.find(" older than most recent input ");
+                 k2 != std::string_view::npos) {
+        pushPath(rest.substr(0, k2));
+      }
+    } else if (msg.starts_with("restat of output ")) {
+      std::string_view rest = msg.substr(17);
+      if (size_t k = rest.find(" older than most recent input ");
+          k != std::string_view::npos) {
+        pushPath(rest.substr(0, k));
+      }
+    } else if (msg.starts_with("command line changed for ")) {
+      pushPath(msg.substr(25));
+    } else if (msg.starts_with("deps for '")) {
+      std::string_view rest = msg.substr(10);
+      if (size_t k = rest.find("' are missing"); k != std::string_view::npos) {
+        pushPath(rest.substr(0, k));
+      }
+    } else if (msg.ends_with(" is dirty")) {
+      pushPath(msg.substr(0, msg.size() - 9));
+    }
+  }
+  return dirty;
+}
+
+bool isObjectPath(std::string_view p) {
+  return p.ends_with(".o") || p.ends_with(".obj");
+}
+
+bool isSourceCodePath(std::string_view p) {
+  return p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx") || p.ends_with(".c");
+}
+
+bool isPhase1CodegenOutput(std::string_view p,
+                           const std::unordered_set<std::string>& excluded_outputs) {
+  if (p.empty() || p.starts_with("__llvmvm_nolink_") || p.starts_with("phony/")) return false;
+  if (excluded_outputs.contains(std::string(p))) return false;
+  if (isObjectPath(p) || p.ends_with(".a") || p.ends_with(".rlib") || p.ends_with(".so") ||
+      p.ends_with(".so.TOC") || p.ends_with(".dylib") || p.ends_with(".stamp")) {
+    return false;
+  }
+  // Skip bare phony/target names that carry neither a directory separator nor an extension.
+  return p.find('/') != std::string_view::npos || p.find('.') != std::string_view::npos;
+}
+
+bool isThinArchiveFile(const fs::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  if (!in) return false;
+  char magic[8] = {};
+  in.read(magic, sizeof(magic));
+  return in.gcount() == 8 && std::string_view(magic, 8) == "!<thin>\n";
+}
+
+// Queries Ninja for each target's first explicit input (`rel_obj -> source_file`).
+std::unordered_map<std::string, std::vector<std::string>> queryNinjaExplicitInputs(
+    const fs::path& abs_out,
+    const std::string& wrapper_name,
+    const std::string& ninja_tool,
+    const std::vector<std::string>& query_targets) {
+  std::unordered_map<std::string, std::vector<std::string>> result;
+  constexpr size_t kChunk = 1024;
+  for (size_t i = 0; i < query_targets.size(); i += kChunk) {
+    std::string cmd = shellQuote(ninja_tool) + " -C " + shellQuote(abs_out.string()) +
+                      " -f " + shellQuote(wrapper_name) + " -t query";
+    size_t end = std::min(query_targets.size(), i + kChunk);
+    for (size_t k = i; k < end; ++k) {
+      cmd.push_back(' ');
+      cmd.append(shellQuote(query_targets[k]));
+    }
+    std::string out;
+    if (runShellCommandInDir("", cmd, out) != 0) continue;
+
+    std::string cur_target;
+    bool in_input = false;
+    size_t pos = 0;
+    while (pos < out.size()) {
+      size_t nl = out.find('\n', pos);
+      size_t e = (nl == std::string::npos) ? out.size() : nl;
+      std::string_view line(out.data() + pos, e - pos);
+      pos = (nl == std::string::npos) ? out.size() : (nl + 1);
+      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+      if (line.empty()) continue;
+
+      if (line[0] != ' ' && line[0] != '\t' && line.back() == ':') {
+        cur_target = normalizeNinjaRelPath(line.substr(0, line.size() - 1));
+        in_input = false;
+        continue;
+      }
+      if (cur_target.empty()) continue;
+      std::string t = trim(line);
+      if (t.starts_with("input:")) {
+        in_input = true;
+        continue;
+      }
+      if (t == "outputs:") {
+        in_input = false;
+        continue;
+      }
+      if (in_input) {
+        if (t == "|" || t == "||" || t == "|@") {
+          in_input = false;
+          continue;
+        }
+        std::string_view tv(t);
+        if (tv.starts_with("| ") || tv.starts_with("|| ") || tv.starts_with("|@ ")) {
+          in_input = false;
+          continue;
+        }
+        result[cur_target].push_back(normalizeNinjaRelPath(t));
+      }
+    }
+  }
+  return result;
+}
+
+bool writeChunkedPhonyWrapper(const fs::path& dst,
+                              const std::string& subninja_rel,
+                              const std::string& phony_name,
+                              const std::vector<std::string>& targets) {
+  constexpr size_t kChunk = 256;
+  std::string src;
+  src.reserve(256 + targets.size() * 64);
+  src.append("ninja_required_version = 1.7.2\nsubninja ").append(subninja_rel).push_back('\n');
+  std::vector<std::string> chunks;
+  for (size_t i = 0; i < targets.size(); i += kChunk) {
+    std::string cn = phony_name + "_c" + std::to_string(i / kChunk);
+    chunks.push_back(cn);
+    src.append("build ").append(cn).append(": phony");
+    size_t end = std::min(targets.size(), i + kChunk);
+    for (size_t k = i; k < end; ++k) {
+      src.push_back(' ');
+      src.append(targets[k]);
+    }
+    src.push_back('\n');
+  }
+  src.append("build ").append(phony_name).append(": phony");
+  for (const auto& c : chunks) src.append(" ").append(c);
+  src.push_back('\n');
+  return writeStringToFile(dst, src);
+}
+
+std::string buildNinjaInvocation(const std::string& build_cmd,
+                                 const std::string& out_dir_str,
+                                 const std::string& wrapper_name,
+                                 const fs::path& wrapper_path,
+                                 const std::string& phony_target,
+                                 size_t jobs,
+                                 bool dry_run,
+                                 std::string& run_cwd_out) {
+  run_cwd_out.clear();
+  if (build_cmd.empty()) {
+    const std::string tool = resolveNinjaTool();
+    std::string cmd = shellQuote(tool) + " -C " + shellQuote(out_dir_str) +
+                      " -f " + shellQuote(wrapper_name);
+    if (jobs > 0) cmd += " -j " + std::to_string(jobs);
+    if (dry_run) cmd += " -n";
+    cmd += " " + shellQuote(phony_target);
+    return cmd;
+  }
+  std::string cmd = build_cmd;
+  const bool has_nf = (cmd.find("{ninja_file}") != std::string::npos ||
+                       cmd.find("{ninja_path}") != std::string::npos);
+  const bool has_t = (cmd.find("{targets}") != std::string::npos);
+  cmd = replaceAll(cmd, "{out_dir}", shellQuote(out_dir_str));
+  cmd = replaceAll(cmd, "{ninja_file}", shellQuote(wrapper_name));
+  cmd = replaceAll(cmd, "{ninja_path}", shellQuote(wrapper_path.string()));
+  cmd = replaceAll(cmd, "{targets}", shellQuote(phony_target));
+  if (!has_nf && !has_t) {
+    cmd += " -f " + shellQuote(wrapper_name);
+    if (jobs > 0) cmd += " -j " + std::to_string(jobs);
+    if (dry_run) cmd += " -n";
+    cmd += " " + shellQuote(phony_target);
+  }
+  run_cwd_out = out_dir_str;
+  return cmd;
+}
+
+bool writeDirtyObjsTsvAtomic(const fs::path& dst, std::string_view content) {
+  std::error_code ec;
+  if (dst.has_parent_path()) fs::create_directories(dst.parent_path(), ec);
+  fs::path tmp = dst.string() + ".tmp." + std::to_string(getpid());
+  if (!writeStringToFile(tmp, content)) {
+    fs::remove(tmp, ec);
+    return false;
+  }
+  fs::rename(tmp, dst, ec);
+  if (ec) {
+    fs::remove(tmp, ec);
+    return false;
+  }
+  return true;
+}
+
+bool isSafeRelativeSubpath(const fs::path& p) {
+  if (p.empty() || p.is_absolute()) return false;
+  for (const auto& part : p) {
+    if (part == "..") return false;
+  }
+  return true;
+}
+
 int cmdBuildObjs(const std::vector<std::string>& args) {
   std::string out_dir_opt = "out/LlvmVm";
   std::vector<std::string> targets;
   std::vector<std::string> manifest_paths;
+  std::vector<std::string> warmset_files;
+  std::vector<std::string> warmset_dirs;
   std::string build_cmd;
+  std::string deps_log_opt;
   std::string overlay_dir_opt;
   bool reindex = false;
   bool full_reindex = false;
   bool include_order_only = true;
   bool auto_regen = true;
   bool skip_host_generators = false;
+  bool lazy_dirty = false;
   bool use_shadow_cache = true;
   bool dry_run = false;
   bool keep_ninja_file = false;
@@ -3000,8 +3317,14 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     else if (a.starts_with("--target=")) targets.push_back(a.substr(9));
     else if (a == "--manifest" && i + 1 < args.size()) manifest_paths.push_back(args[++i]);
     else if (a.starts_with("--manifest=")) manifest_paths.push_back(a.substr(11));
+    else if (a == "--warmset" && i + 1 < args.size()) warmset_files.push_back(args[++i]);
+    else if (a.starts_with("--warmset=")) warmset_files.push_back(a.substr(10));
+    else if (a == "--warmset-dir" && i + 1 < args.size()) warmset_dirs.push_back(args[++i]);
+    else if (a.starts_with("--warmset-dir=")) warmset_dirs.push_back(a.substr(14));
     else if (a == "--build-cmd" && i + 1 < args.size()) build_cmd = args[++i];
     else if (a.starts_with("--build-cmd=")) build_cmd = a.substr(12);
+    else if (a == "--deps-log" && i + 1 < args.size()) deps_log_opt = args[++i];
+    else if (a.starts_with("--deps-log=")) deps_log_opt = a.substr(11);
     else if (a == "--overlay-dir" && i + 1 < args.size()) overlay_dir_opt = args[++i];
     else if (a.starts_with("--overlay-dir=")) overlay_dir_opt = a.substr(14);
     else if (a == "--reindex") reindex = true;
@@ -3009,6 +3332,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     else if (a == "--no-order-only") include_order_only = false;
     else if (a == "--no-regen") auto_regen = false;
     else if (a == "--skip-host-generators") skip_host_generators = true;
+    else if (a == "--lazy-dirty") lazy_dirty = true;
     else if (a == "--no-shadow-cache") use_shadow_cache = false;
     else if (a == "--dry-run" || a == "-n") dry_run = true;
     else if (a == "--keep-ninja-file") keep_ninja_file = true;
@@ -3436,76 +3760,368 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       build_cmd = env_cmd;
     }
   }
-
-  std::string cmd;
-  std::string run_cwd;
+  if (deps_log_opt.empty()) {
+    if (const char* env_dl = std::getenv("LLVMVM_NINJA_DEPS_LOG"); env_dl && *env_dl) {
+      deps_log_opt = env_dl;
+    }
+  }
   const std::string out_dir_str = abs_out.string();
-  if (build_cmd.empty()) {
-    const std::string tool = resolveNinjaTool();
-    cmd = shellQuote(tool) + " -C " + shellQuote(out_dir_str) +
-          " -f " + shellQuote(wrapper_name);
-    if (jobs > 0) cmd += " -j " + std::to_string(jobs);
-    if (dry_run) cmd += " -n";
-    cmd += " " + shellQuote(phony_root);
-  } else {
-    cmd = build_cmd;
-    const bool has_nf = (cmd.find("{ninja_file}") != std::string::npos ||
-                         cmd.find("{ninja_path}") != std::string::npos);
-    const bool has_t = (cmd.find("{targets}") != std::string::npos);
-    cmd = replaceAll(cmd, "{out_dir}", shellQuote(out_dir_str));
-    cmd = replaceAll(cmd, "{ninja_file}", shellQuote(wrapper_name));
-    cmd = replaceAll(cmd, "{ninja_path}", shellQuote(wrapper_path.string()));
-    cmd = replaceAll(cmd, "{targets}", shellQuote(phony_root));
-    if (!has_nf && !has_t) {
-      cmd += " -f " + shellQuote(wrapper_name);
-      if (jobs > 0) cmd += " -j " + std::to_string(jobs);
-      if (dry_run) cmd += " -n";
-      cmd += " " + shellQuote(phony_root);
-    }
-    run_cwd = out_dir_str;
-  }
-
+  std::string run_cwd;
+  fs::path abs_overlay;
   std::vector<OverlayBaseSnapshot> overlay_snaps;
-  if (!overlay_dir_opt.empty() && !dry_run) {
-    fs::path abs_overlay = fs::absolute(overlay_dir_opt, ec).lexically_normal();
-    overlay_snaps = snapshotOverlayBaseStates(abs_out, abs_overlay);
+  if (!overlay_dir_opt.empty()) {
+    abs_overlay = fs::absolute(overlay_dir_opt, ec).lexically_normal();
+    if (!dry_run) overlay_snaps = snapshotOverlayBaseStates(abs_out, abs_overlay);
   }
 
-  if (!json_output) {
-    if (multi_target) {
-      std::cout << "Building merged link inputs for " << targets.size() << " targets (";
-      for (size_t i = 0; i < targets.size(); ++i) {
-        if (i > 0) std::cout << ", ";
-        std::cout << targets[i];
+  double build_ms = 0.0;
+  double lazy_phase1_ms = 0.0;
+  double lazy_split_ms = 0.0;
+  uint64_t phase1_codegen_count = 0;
+  uint64_t dirty_objs_total = 0;
+  uint64_t hot_objs_count = 0;
+  uint64_t lazy_objs_count = 0;
+  std::string dirty_tsv_path;
+
+  if (!lazy_dirty) {
+    std::string cmd = buildNinjaInvocation(build_cmd, out_dir_str, wrapper_name, wrapper_path,
+                                           phony_root, jobs, dry_run, run_cwd);
+    if (!json_output) {
+      if (multi_target) {
+        std::cout << "Building merged link inputs for " << targets.size() << " targets (";
+        for (size_t i = 0; i < targets.size(); ++i) {
+          if (i > 0) std::cout << ", ";
+          std::cout << targets[i];
+        }
+        std::cout << "; " << meta.explicit_count << " explicit, "
+                  << meta.implicit_count << " implicit, "
+                  << meta.solibs_count << " solibs, "
+                  << meta.order_only_count << " order-only";
+      } else {
+        std::cout << "Building link inputs for '" << meta.link_output << "' ("
+                  << meta.explicit_count << " explicit, "
+                  << meta.implicit_count << " implicit, "
+                  << meta.solibs_count << " solibs, "
+                  << meta.order_only_count << " order-only; skipping '" << meta.link_rule << "'";
       }
-      std::cout << "; " << meta.explicit_count << " explicit, "
-                << meta.implicit_count << " implicit, "
-                << meta.solibs_count << " solibs, "
-                << meta.order_only_count << " order-only";
-    } else {
-      std::cout << "Building link inputs for '" << meta.link_output << "' ("
-                << meta.explicit_count << " explicit, "
-                << meta.implicit_count << " implicit, "
-                << meta.solibs_count << " solibs, "
-                << meta.order_only_count << " order-only; skipping '" << meta.link_rule << "'";
+      if (skip_host_generators) {
+        std::cout << ", " << meta.skipped_names.size() << " host generator(s)";
+      }
+      if (shadow_cache_hit) std::cout << ", cache hit";
+      std::cout << ")" << (dry_run ? " [dry-run]" : "") << "...\n";
     }
-    if (skip_host_generators) {
-      std::cout << ", " << meta.skipped_names.size() << " host generator(s)";
-    }
-    if (shadow_cache_hit) std::cout << ", cache hit";
-    std::cout << ")" << (dry_run ? " [dry-run]" : "") << "...\n";
-  }
 
-  const auto t_build = std::chrono::steady_clock::now();
-  std::string build_out;
-  int rc = json_output ? runShellCommandInDir(run_cwd, cmd, build_out)
-                       : runShellCommandStreaming(run_cwd, cmd);
-  const double build_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_build).count();
-  if (rc != 0) {
-    std::string msg = "build-objs failed (exit " + std::to_string(rc) + ")";
-    if (!build_out.empty()) msg += ":\n" + build_out;
-    return emitError(msg);
+    const auto t_build = std::chrono::steady_clock::now();
+    std::string build_out;
+    int rc = json_output ? runShellCommandInDir(run_cwd, cmd, build_out)
+                         : runShellCommandStreaming(run_cwd, cmd);
+    build_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_build)
+            .count();
+    if (rc != 0) {
+      std::string msg = "build-objs failed (exit " + std::to_string(rc) + ")";
+      if (!build_out.empty()) msg += ":\n" + build_out;
+      return emitError(msg);
+    }
+
+    // Full build-objs clears any prior lazy-dirty guard file.
+    if (!dry_run) {
+      fs::remove(abs_out / ".llvmvm_dirty_objs.tsv", ec);
+      if (!abs_overlay.empty()) fs::remove(abs_overlay / ".llvmvm_dirty_objs.tsv", ec);
+    }
+  } else {
+    // Two-phase FR-017a lazy-dirty flow:
+    //   Phase 1: Eagerly build all dirty codegen/data outputs (non-.o/.a/.so/.stamp).
+    //   Phase 2: Post-restat split dirty .o files into D_hot (build now) vs D_lazy (defer to VM).
+    const std::string introspect_ninja = resolveIntrospectNinjaTool(abs_out);
+    std::unordered_set<std::string> excluded_p1;
+    for (const auto& to : meta.target_outputs) excluded_p1.insert(normalizeNinjaRelPath(to));
+    for (const auto& sn : meta.skipped_names) excluded_p1.insert(normalizeNinjaRelPath(sn));
+
+    struct TempFileGuard {
+      std::vector<fs::path> paths;
+      ~TempFileGuard() {
+        std::error_code e2;
+        for (const auto& p : paths) fs::remove_all(p, e2);
+      }
+    } temp_files;
+
+    // Optional read-only deps-log bridge when an out-dir stores Ninja v4 deps under an
+    // alternate filename (without creating a permanent `.ninja_deps` in `abs_out`).
+    std::string explain_wrapper_name = wrapper_name;
+    if (!deps_log_opt.empty()) {
+      fs::path dl_rel(deps_log_opt);
+      if (!isSafeRelativeSubpath(dl_rel)) {
+        return emitError("invalid --deps-log relative path '" + deps_log_opt + "'");
+      }
+      fs::path alt_deps = abs_out / dl_rel;
+      if (!fs::exists(abs_out / ".ninja_deps", ec) && fs::is_regular_file(alt_deps, ec)) {
+        const std::string deps_dir_name = ".llvmvm_deps_" + pid_str;
+        const fs::path deps_dir = abs_out / deps_dir_name;
+        fs::remove_all(deps_dir, ec);
+        fs::create_directories(deps_dir, ec);
+        if (ec) {
+          return emitError("failed to create temporary deps-log dir '" + deps_dir.string() +
+                           "': " + ec.message());
+        }
+        ::chmod(deps_dir.c_str(), 0700);
+        temp_files.paths.push_back(deps_dir);
+        fs::path deps_target = fs::relative(alt_deps, deps_dir, ec);
+        if (ec || deps_target.empty()) deps_target = alt_deps;
+        fs::create_symlink(deps_target, deps_dir / ".ninja_deps", ec);
+        if (ec) {
+          return emitError("failed to symlink alternate deps log '" + alt_deps.string() +
+                           "': " + ec.message());
+        }
+        if (fs::is_regular_file(abs_out / ".ninja_log", ec)) {
+          fs::create_symlink(fs::path("../.ninja_log"), deps_dir / ".ninja_log", ec);
+        }
+        explain_wrapper_name = "llvmvm_exp_" + safe_name + "_" + pid_str + ".ninja";
+        fs::path exp_path = abs_out / explain_wrapper_name;
+        std::string exp_src = "ninja_required_version = 1.7.2\nbuilddir = " + deps_dir_name +
+                              "\nsubninja " + wrapper_name + "\n";
+        if (!writeStringToFile(exp_path, exp_src)) {
+          return emitError("failed to write explain wrapper '" + exp_path.string() + "'");
+        }
+        temp_files.paths.push_back(exp_path);
+      }
+    }
+
+    auto explainIndicatesClean = [](std::string_view out) {
+      return out.find("no work to do") != std::string_view::npos ||
+             out.find("Nothing to do") != std::string_view::npos;
+    };
+
+    auto runExplain = [&](std::string& out_buf) -> int {
+      std::string ecmd = shellQuote(introspect_ninja) + " -C " + shellQuote(out_dir_str) +
+                         " -f " + shellQuote(explain_wrapper_name) + " -n -d explain " +
+                         shellQuote(phony_root);
+      return runShellCommandInDir("", ecmd, out_buf);
+    };
+
+    const auto t_p1 = std::chrono::steady_clock::now();
+    std::string exp1;
+    int erc1 = runExplain(exp1);
+    if (erc1 != 0) {
+      return emitError("lazy-dirty Phase 1 explain failed (exit " + std::to_string(erc1) +
+                       "):\n" + exp1);
+    }
+    std::vector<std::string> p1_dirty = parseNinjaExplainDirtyOutputs(exp1);
+    if (p1_dirty.empty() && !explainIndicatesClean(exp1)) {
+      return emitError("lazy-dirty introspection tool '" + introspect_ninja +
+                       "' did not emit 'ninja explain:' output; set LLVMVM_NINJA or NINJA "
+                       "to a Ninja binary supporting `-n -d explain`.");
+    }
+    std::vector<std::string> p1_targets;
+    std::unordered_set<std::string> phase1_gen_sources;
+    for (const auto& p : p1_dirty) {
+      if (isPhase1CodegenOutput(p, excluded_p1)) {
+        p1_targets.push_back(p);
+        if (isSourceCodePath(p)) phase1_gen_sources.insert(p);
+      }
+    }
+    phase1_codegen_count = static_cast<uint64_t>(p1_targets.size());
+
+    if (!p1_targets.empty() && !dry_run) {
+      const std::string p1_name = "llvmvm_p1_" + safe_name + "_" + pid_str + ".ninja";
+      const fs::path p1_path = abs_out / p1_name;
+      const std::string p1_phony = "__llvmvm_p1_" + safe_name;
+      if (!writeChunkedPhonyWrapper(p1_path, wrapper_name, p1_phony, p1_targets)) {
+        return emitError("failed to write Phase 1 codegen wrapper '" + p1_path.string() + "'");
+      }
+      temp_files.paths.push_back(p1_path);
+      std::string p1_cmd = buildNinjaInvocation(build_cmd, out_dir_str, p1_name, p1_path, p1_phony,
+                                                jobs, false, run_cwd);
+      if (!json_output) {
+        std::cout << "lazy-dirty Phase 1: building " << p1_targets.size()
+                  << " codegen/data output(s)...\n";
+      }
+      std::string p1_out;
+      int p1_rc = json_output ? runShellCommandInDir(run_cwd, p1_cmd, p1_out)
+                              : runShellCommandStreaming(run_cwd, p1_cmd);
+      if (p1_rc != 0) {
+        std::string msg = "lazy-dirty Phase 1 codegen failed (exit " + std::to_string(p1_rc) + ")";
+        if (!p1_out.empty()) msg += ":\n" + p1_out;
+        return emitError(msg);
+      }
+    }
+    lazy_phase1_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p1).count();
+
+    const auto t_split = std::chrono::steady_clock::now();
+    const int64_t dirty_since_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+
+    std::string exp2;
+    if (dry_run || p1_targets.empty()) {
+      exp2 = std::move(exp1);
+    } else {
+      int erc2 = runExplain(exp2);
+      if (erc2 != 0) {
+        return emitError("lazy-dirty Phase 2 explain failed (exit " + std::to_string(erc2) +
+                         "):\n" + exp2);
+      }
+    }
+    std::vector<std::string> p2_dirty = parseNinjaExplainDirtyOutputs(exp2);
+    if (p2_dirty.empty() && !explainIndicatesClean(exp2)) {
+      return emitError("lazy-dirty Phase 2 introspection tool '" + introspect_ninja +
+                       "' did not emit 'ninja explain:' output.");
+    }
+    std::vector<std::string> dirty_objs;
+    std::vector<std::string> dirty_archives;
+    std::vector<std::string> dirty_extra_hot;
+    for (const auto& p : p2_dirty) {
+      if (isObjectPath(p)) {
+        dirty_objs.push_back(p);
+      } else if (p.ends_with(".a")) {
+        dirty_archives.push_back(p);
+      } else if (!excluded_p1.contains(p) &&
+                 (p.ends_with(".rlib") || p.ends_with(".so") || p.ends_with(".so.TOC"))) {
+        dirty_extra_hot.push_back(p);
+      }
+    }
+    std::sort(dirty_objs.begin(), dirty_objs.end());
+    dirty_objs.erase(std::unique(dirty_objs.begin(), dirty_objs.end()), dirty_objs.end());
+    dirty_objs_total = static_cast<uint64_t>(dirty_objs.size());
+
+    // Any dirty non-thin archive promotes both its member objects and the archive itself to D_hot.
+    std::unordered_set<std::string> non_thin_members;
+    std::vector<std::string> non_thin_archives;
+    for (const auto& ar : dirty_archives) {
+      fs::path ar_path = abs_out / ar;
+      if (fs::exists(ar_path, ec) && !isThinArchiveFile(ar_path)) {
+        non_thin_archives.push_back(ar);
+      }
+    }
+    if (!non_thin_archives.empty()) {
+      auto ar_inputs = queryNinjaExplicitInputs(abs_out, wrapper_name, introspect_ninja,
+                                                non_thin_archives);
+      for (const auto& [ar, inps] : ar_inputs) {
+        for (const auto& inp : inps) {
+          if (isObjectPath(inp)) non_thin_members.insert(inp);
+        }
+      }
+    }
+
+    auto obj_inputs = dirty_objs.empty()
+                          ? std::unordered_map<std::string, std::vector<std::string>>{}
+                          : queryNinjaExplicitInputs(abs_out, wrapper_name, introspect_ninja,
+                                                     dirty_objs);
+    const std::unordered_set<std::string> warmset_objs =
+        loadWarmsetObjPaths(warmset_files, warmset_dirs);
+
+    std::vector<std::string> hot_objs;
+    struct LazyEntry {
+      std::string rel_obj;
+      std::string source;
+    };
+    std::vector<LazyEntry> lazy_entries;
+    for (const auto& obj : dirty_objs) {
+      std::string src;
+      if (auto it = obj_inputs.find(obj); it != obj_inputs.end() && !it->second.empty()) {
+        src = it->second.front();
+      }
+      int64_t obj_mtime_ns = 0;
+      int64_t src_mtime_ns = 0;
+      const bool obj_exists = getFileMtimeNs(abs_out / obj, obj_mtime_ns);
+      const bool src_newer = !src.empty() && obj_exists &&
+                             getFileMtimeNs(abs_out / src, src_mtime_ns) &&
+                             src_mtime_ns > obj_mtime_ns;
+      const bool is_gen_src = !src.empty() &&
+                              (phase1_gen_sources.contains(src) || src.starts_with("gen/"));
+      const bool is_hot =
+          !obj_exists ||
+          warmset_objs.contains(obj) ||
+          is_gen_src ||
+          src_newer ||
+          non_thin_members.contains(obj);
+      if (is_hot) {
+        hot_objs.push_back(obj);
+      } else {
+        lazy_entries.push_back(LazyEntry{obj, std::move(src)});
+      }
+    }
+    hot_objs_count = static_cast<uint64_t>(hot_objs.size());
+    lazy_objs_count = static_cast<uint64_t>(lazy_entries.size());
+    std::vector<std::string> hot_targets = hot_objs;
+    for (const auto& ar : non_thin_archives) hot_targets.push_back(ar);
+    for (const auto& ex : dirty_extra_hot) hot_targets.push_back(ex);
+    std::sort(hot_targets.begin(), hot_targets.end());
+    hot_targets.erase(std::unique(hot_targets.begin(), hot_targets.end()), hot_targets.end());
+    lazy_split_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_split)
+            .count();
+
+    if (!hot_targets.empty() && !dry_run) {
+      const std::string hot_name = "llvmvm_hot_" + safe_name + "_" + pid_str + ".ninja";
+      const fs::path hot_path = abs_out / hot_name;
+      const std::string hot_phony = "__llvmvm_hot_" + safe_name;
+      if (!writeChunkedPhonyWrapper(hot_path, wrapper_name, hot_phony, hot_targets)) {
+        return emitError("failed to write D_hot wrapper '" + hot_path.string() + "'");
+      }
+      temp_files.paths.push_back(hot_path);
+      std::string hot_cmd = buildNinjaInvocation(build_cmd, out_dir_str, hot_name, hot_path,
+                                                 hot_phony, jobs, false, run_cwd);
+      if (!json_output) {
+        std::cout << "lazy-dirty Phase 2: building " << hot_objs.size() << " hot obj(s)"
+                  << (hot_targets.size() > hot_objs.size()
+                          ? (" + " + std::to_string(hot_targets.size() - hot_objs.size()) +
+                             " archive/lib target(s)")
+                          : "")
+                  << ", deferring " << lazy_entries.size()
+                  << " cold obj(s) to on-demand VM compile...\n";
+      }
+      const auto t_build = std::chrono::steady_clock::now();
+      std::string hot_out;
+      int hrc = json_output ? runShellCommandInDir(run_cwd, hot_cmd, hot_out)
+                            : runShellCommandStreaming(run_cwd, hot_cmd);
+      build_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_build)
+              .count();
+      if (hrc != 0) {
+        std::string msg = "lazy-dirty D_hot build failed (exit " + std::to_string(hrc) + ")";
+        if (!hot_out.empty()) msg += ":\n" + hot_out;
+        return emitError(msg);
+      }
+    } else if (!json_output) {
+      std::cout << "lazy-dirty: " << phase1_codegen_count << " codegen, " << hot_objs_count
+                << " hot obj(s), " << lazy_objs_count << " deferred obj(s)"
+                << (dry_run ? " [dry-run]" : "") << ".\n";
+    }
+
+    if (!dry_run) {
+      fs::path out_tsv = abs_out / ".llvmvm_dirty_objs.tsv";
+      if (lazy_entries.empty()) {
+        fs::remove(out_tsv, ec);
+        if (!abs_overlay.empty()) fs::remove(abs_overlay / ".llvmvm_dirty_objs.tsv", ec);
+      } else {
+        std::string tsv;
+        tsv.reserve(lazy_entries.size() * 128);
+        const std::string ns_str = std::to_string(dirty_since_ns);
+        for (const auto& e : lazy_entries) {
+          tsv.append(e.rel_obj)
+              .append("\t")
+              .append(e.source)
+              .append("\t")
+              .append(out_dir_str)
+              .append("\t")
+              .append(ns_str)
+              .push_back('\n');
+        }
+        if (!writeDirtyObjsTsvAtomic(out_tsv, tsv)) {
+          return emitError("failed to write '" + out_tsv.string() + "'");
+        }
+        dirty_tsv_path = out_tsv.string();
+        if (!abs_overlay.empty()) {
+          fs::path ov_tsv = abs_overlay / ".llvmvm_dirty_objs.tsv";
+          if (!writeDirtyObjsTsvAtomic(ov_tsv, tsv)) {
+            return emitError("failed to write '" + ov_tsv.string() + "'");
+          }
+        }
+      }
+    }
   }
 
   const uint64_t pruned_overlay_files =
@@ -3640,6 +4256,16 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     o["shadow_ms"] = std::round(shadow_ms * 100.0) / 100.0;
     o["shadow_cache_hit"] = shadow_cache_hit;
     o["pruned_overlay_files"] = pruned_overlay_files;
+    o["lazy_dirty"] = lazy_dirty;
+    if (lazy_dirty) {
+      o["phase1_codegen_targets"] = phase1_codegen_count;
+      o["dirty_objs_total"] = dirty_objs_total;
+      o["hot_objs"] = hot_objs_count;
+      o["lazy_objs"] = lazy_objs_count;
+      o["dirty_objs_tsv"] = dirty_tsv_path;
+      o["lazy_phase1_ms"] = std::round(lazy_phase1_ms * 100.0) / 100.0;
+      o["lazy_split_ms"] = std::round(lazy_split_ms * 100.0) / 100.0;
+    }
     o["dry_run"] = dry_run;
     o["regenerated_ninja"] = regenerated_ninja;
     o["would_regenerate"] = would_regenerate;
@@ -4986,14 +5612,6 @@ struct BatchCompileResult {
   std::vector<std::string> output_objs;
   json::Value files_json = json::Value::array();
 };
-
-bool isSafeRelativeSubpath(const fs::path& p) {
-  if (p.empty() || p.is_absolute()) return false;
-  for (const auto& part : p) {
-    if (part == "..") return false;
-  }
-  return true;
-}
 
 BatchCompileResult compileBatch(const fs::path& out_dir,
                                 const std::vector<std::string>& source_files,

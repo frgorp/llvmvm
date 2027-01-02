@@ -475,9 +475,10 @@ build app_alias: phony phony/app/my_app
         test_skip_host_generators(bins, ninja_bin, base_env)
         test_shadow_cache_and_solink_and_overlay_prune(bins, ninja_bin, base_env)
         test_multi_target_build_objs(bins, ninja_bin, base_env)
+        test_lazy_dirty_build_objs(bins, ninja_bin, base_env)
         test_symbolize_cli_errors(bins, base_env)
 
-        print("PASS: m1_build_objs (8 builder + 3 auto-regen + 4 skip-host-gen + shadow-cache/solink/overlay + multi-target + CLI checks)")
+        print("PASS: m1_build_objs (8 builder + 3 auto-regen + 4 skip-host-gen + shadow-cache/solink/overlay + multi-target + lazy-dirty + CLI checks)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1404,6 +1405,197 @@ subprocess.check_call(cmd + ["-o", out_bin])
         assert Path(j2["reindexes"][1]["manifest_path"]).name == "app_a-vm.llvmvm.manifest", j2
         assert (out / "app_a-vm.llvmvm.manifest").is_file() and (out / "app_b-vm.llvmvm.manifest").is_file()
         print("12. Multi-target build-objs (dedup, order-independent cache hit, skip-host-gen, parallel reindex) OK")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_lazy_dirty_build_objs(
+    bins: tc.BuildBins, ninja_bin: str, base_env: dict[str, str]
+) -> None:
+    """Tests FR-017a `build-objs --lazy-dirty` two-phase codegen, hot/lazy split, TSV output, and full clear."""
+    gcc_flag = f"--gcc-install-dir={tc.GCC_INSTALL_DIR}" if tc.GCC_INSTALL_DIR else ""
+    py = sys.executable
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m1_lazy_dirty_"))
+    try:
+        src = tmp / "src"
+        out = tmp / "out"
+        ov = tmp / "overlay"
+        src.mkdir()
+        (out / "obj").mkdir(parents=True)
+        (out / "gen").mkdir(parents=True)
+        ov.mkdir()
+
+        hdr = src / "shared.h"
+        schema = src / "schema.txt"
+        tc.write_text(hdr, "#pragma once\ninline constexpr int kH = 1;\n")
+        tc.write_text(schema, "10\n")
+        tc.write_text(
+            src / "hot.cc",
+            '#include "shared.h"\n#include "g.h"\nextern "C" int hot_fn() { return kH + kGen; }\n',
+        )
+        tc.write_text(
+            src / "cold.cc",
+            '#include "shared.h"\nextern "C" int cold_fn() { return kH + 100; }\n',
+        )
+        tc.write_text(
+            src / "direct.cc",
+            'extern "C" int direct_fn() { return 1; }\n',
+        )
+        tc.write_text(
+            src / "arch_mem.cc",
+            '#include "shared.h"\nextern "C" int arch_fn() { return kH + 50; }\n',
+        )
+        gen_py = tmp / "gen_hdr.py"
+        tc.write_text(
+            gen_py,
+            """import pathlib, sys
+inp, out_h, out_cc = sys.argv[1:]
+v = int(pathlib.Path(inp).read_text().strip())
+pathlib.Path(out_h).write_text(f"#pragma once\\ninline constexpr int kGen = {v};\\n")
+pathlib.Path(out_cc).write_text(f'extern "C" int gen_fn() {{ return {v}; }}\\n')
+""",
+        )
+        tc.write_text(
+            out / "build.ninja",
+            f"rule cxx\n"
+            f"  command = {tc.CLANGXX} {gcc_flag} -std=c++23 -O0 -MD -MF $out.d -I../src -Igen -c $in -o $out\n"
+            f"  depfile = $out.d\n"
+            f"  deps = gcc\n"
+            f"rule gen_pair\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(gen_py))} $in gen/g.h gen/g.cc\n"
+            f"rule ar_static\n"
+            f"  command = ar rcs $out $in\n"
+            f"rule link\n"
+            f"  command = touch LINK_WAS_RUN && exit 99\n"
+            f"build gen/g.h gen/g.cc: gen_pair ../src/schema.txt\n"
+            f"build obj/hot.o: cxx ../src/hot.cc | gen/g.h\n"
+            f"build obj/cold.o: cxx ../src/cold.cc\n"
+            f"build obj/direct.o: cxx ../src/direct.cc\n"
+            f"build obj/arch_mem.o: cxx ../src/arch_mem.cc\n"
+            f"build obj/libnonthin.a: ar_static obj/arch_mem.o\n"
+            f"build obj/gen.o: cxx gen/g.cc\n"
+            f"build ./my_app: link obj/hot.o obj/cold.o obj/direct.o obj/libnonthin.a obj/gen.o\n",
+        )
+
+        # Initial full build-objs creates all objects and generated files.
+        j0 = json.loads(
+            run_ctl(
+                bins,
+                ["--out-dir", str(out), "--target", "my_app", "--no-regen", "--json"],
+                env=base_env,
+            ).stdout
+        )
+        assert j0["ok"] is True, j0
+
+        ws = tmp / "app.warmset"
+        ws.write_text("LLVMWS01\nM obj/hot.o#0\n")
+
+        mt_hot = (out / "obj/hot.o").stat().st_mtime_ns
+        mt_cold = (out / "obj/cold.o").stat().st_mtime_ns
+        mt_direct = (out / "obj/direct.o").stat().st_mtime_ns
+        mt_arch = (out / "obj/libnonthin.a").stat().st_mtime_ns
+        mt_gen = (out / "obj/gen.o").stat().st_mtime_ns
+
+        # Edit shared.h (dirties hot.o + cold.o + arch_mem.o/libnonthin.a), schema.txt (dirties gen/g.h, gen/g.cc -> gen.o + hot.o),
+        # and direct.cc (directly edited -> must promote to D_hot!).
+        tc.write_text(hdr, "#pragma once\ninline constexpr int kH = 2;\n")
+        tc.write_text(schema, "20\n")
+        tc.write_text(src / "direct.cc", 'extern "C" int direct_fn() { return 2; }\n')
+        ref = max(mt_hot, mt_cold, mt_direct, mt_arch, mt_gen)
+        ensure_newer_present(hdr, ref)
+        ensure_newer_present(schema, ref)
+        ensure_newer_present(src / "direct.cc", ref)
+
+        env_cmd = dict(base_env)
+        env_cmd["LLVMVM_BUILD_CMD"] = shlex.quote(ninja_bin)
+        j1 = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "my_app",
+                    "--lazy-dirty",
+                    "--warmset", str(ws),
+                    "--overlay-dir", str(ov),
+                    "--no-regen",
+                    "--json",
+                ],
+                env=env_cmd,
+            ).stdout
+        )
+        assert j1["ok"] is True and j1["lazy_dirty"] is True, j1
+        assert j1["phase1_codegen_targets"] >= 1, j1
+        assert j1["hot_objs"] == 4 and j1["lazy_objs"] == 1, j1
+        assert (out / "obj/hot.o").stat().st_mtime_ns > mt_hot
+        assert (out / "obj/direct.o").stat().st_mtime_ns > mt_direct
+        assert (out / "obj/libnonthin.a").stat().st_mtime_ns > mt_arch, "non-thin archive must rebuild in D_hot"
+        assert (out / "obj/gen.o").stat().st_mtime_ns > mt_gen
+        assert (out / "obj/cold.o").stat().st_mtime_ns == mt_cold, "cold.o should have been deferred!"
+
+        out_tsv = out / ".llvmvm_dirty_objs.tsv"
+        ov_tsv = ov / ".llvmvm_dirty_objs.tsv"
+        assert out_tsv.is_file() and ov_tsv.is_file()
+        rows = [ln.split("\t") for ln in out_tsv.read_text().splitlines() if ln.strip()]
+        assert len(rows) == 1 and rows[0][0] == "obj/cold.o", rows
+        assert rows[0][1] == "../src/cold.cc" and rows[0][2] == str(out.resolve()), rows
+        assert int(rows[0][3]) > 0, rows
+        assert_no_link_or_stray_wrappers(out, "lazy-dirty")
+
+        # Full build-objs compiles cold.o and clears .llvmvm_dirty_objs.tsv from both out_dir and overlay_dir.
+        j2 = json.loads(
+            run_ctl(
+                bins,
+                [
+                    "--out-dir", str(out),
+                    "--target", "my_app",
+                    "--overlay-dir", str(ov),
+                    "--no-regen",
+                    "--json",
+                ],
+                env=base_env,
+            ).stdout
+        )
+        assert j2["ok"] is True and j2["lazy_dirty"] is False, j2
+        assert (out / "obj/cold.o").stat().st_mtime_ns > mt_cold
+        assert not out_tsv.exists() and not ov_tsv.exists(), "full build-objs must clear dirty TSV"
+
+        # Alternate deps-log bridge (--deps-log / $LLVMVM_NINJA_DEPS_LOG):
+        # Move .ninja_deps -> .alt_deps, touch shared.h -> ONLY hot.o/cold.o/arch_mem.o dirty,
+        # direct.o stays clean (proves alternate deps log was loaded!), and zero .ninja_deps created.
+        ninja_deps = out / ".ninja_deps"
+        alt_deps = out / ".alt_deps"
+        if ninja_deps.is_file():
+            ninja_deps.rename(alt_deps)
+            mt_now = max(
+                (out / "obj/hot.o").stat().st_mtime_ns,
+                (out / "obj/cold.o").stat().st_mtime_ns,
+                (out / "obj/direct.o").stat().st_mtime_ns,
+            )
+            tc.write_text(hdr, "#pragma once\ninline constexpr int kH = 3;\n")
+            ensure_newer_present(hdr, mt_now)
+            env_dl = dict(base_env)
+            env_dl["LLVMVM_NINJA_DEPS_LOG"] = ".alt_deps"
+            j3 = json.loads(
+                run_ctl(
+                    bins,
+                    [
+                        "--out-dir", str(out),
+                        "--target", "my_app",
+                        "--lazy-dirty",
+                        "--warmset", str(ws),
+                        "--no-regen",
+                        "--dry-run",
+                        "--json",
+                    ],
+                    env=env_dl,
+                ).stdout
+            )
+            assert j3["ok"] is True and j3["hot_objs"] == 2 and j3["lazy_objs"] == 1, j3
+            assert not ninja_deps.exists(), "must not create permanent .ninja_deps in out_dir"
+            assert not list(out.glob(".llvmvm_deps_*")), "stray .llvmvm_deps_* dir left behind"
+            assert not list(out.glob("llvmvm_exp_*.ninja")), "stray explain wrapper left behind"
+
+        print("13. Lazy-dirty two-phase codegen + hot/lazy split + TSV clear + --deps-log OK")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
