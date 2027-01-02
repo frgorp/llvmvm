@@ -24,13 +24,25 @@
 
 namespace llvmvm::jit {
 
+class DemandCompiler;
+class DescendantModuleTracker;
 class SymbolRegistry;
+
+// Module counts by how their code was generated.
+struct CodegenTierCounts {
+  uint64_t post_link = 0;  // kPostLinkOptTag: post-link IR optimizations + O2 codegen
+  uint64_t o1 = 0;
+  uint64_t o0 = 0;
+  uint64_t other = 0;      // Explicit --opt=2 or --opt=3
+};
 
 struct JITStats {
   uint64_t bitcode_modules_loaded = 0;
   uint64_t native_elf_modules_loaded = 0;
   uint64_t cache_hits = 0;
   uint64_t cache_misses = 0;
+  CodegenTierCounts cache_hits_by_tier;
+  CodegenTierCounts compiled_by_tier;
   uint64_t symbols_resolved = 0;
   uint64_t deferred_meta_modules = 0;
   uint64_t deferred_meta_symbols = 0;
@@ -78,6 +90,22 @@ struct WarmsetPreloadStats {
   size_t linked_modules = 0;        // Loaded modules emitted to SymbolState::Ready
   size_t upgraded_slots = 0;        // Trampoline slots now bypassing their lazy stub
   size_t skipped_errors = 0;        // Modules/symbols skipped because they failed or vanished
+  double elapsed_ms = 0.0;
+};
+
+struct PrewarmCacheOptions {
+  uint8_t opt_level = 2;  // 2 = post-link optimized tier, 1 = plain O1 codegen
+  uint32_t threads = 0;   // 0 = one per CPU
+  size_t limit = 0;       // Compile at most this many modules (0 = all)
+};
+
+struct PrewarmCacheStats {
+  size_t selected = 0;  // Bitcode modules considered
+  size_t unknown = 0;   // Warmset entries missing from the manifest
+  size_t cached = 0;    // Already in the cache at this tier
+  size_t compiled = 0;
+  size_t failed = 0;
+  size_t remaining = 0;  // Left for a later run because of `limit`
   double elapsed_ms = 0.0;
 };
 
@@ -161,8 +189,16 @@ class JITEngine {
   void hydrateAllMetadata();
   std::pair<size_t, size_t> deferredMetadataCounts() const;
 
-  // Captures the currently loaded modules and already-resolved lazy functions. Modules whose
-  // manifest file path satisfies `skip_file` (and their functions) are omitted.
+  // Compiles the modules of `cfg.manifest_path` (only those in `ws`, if given) into the
+  // ObjectCache without loading them. Skips cached modules, so it can be rerun to resume.
+  // Processes that already loaded a module keep the code they have.
+  static Result<PrewarmCacheStats> prewarmObjectCache(const VMConfig& cfg,
+                                                      const WarmsetData* ws,
+                                                      const PrewarmCacheOptions& opts);
+
+  // Captures the currently loaded modules and the lazy functions resolved on demand. Modules
+  // whose manifest file path satisfies `skip_file` (and their functions) are omitted, as are
+  // functions that preloadWarmset() binds anyway because their module is listed.
   WarmsetData exportWarmset(
       const std::function<bool(std::string_view file_path)>& skip_file = {}) const;
 
@@ -189,6 +225,13 @@ class JITEngine {
   // so a second rebuild during compilation remains visible to the next check.
   std::vector<StalePreloadedFile> collectStalePreloadedFiles() const;
   void updatePreloadedFileStamps(const std::vector<PreloadedFileStamp>& updated);
+  // Base and overlay paths of all preloaded files. Overlay files may not exist yet.
+  std::vector<std::string> preloadedFilePaths() const;
+
+  // Reports every module this process loads from now on. Not owned. Inherited across fork().
+  void setDescendantTracker(DescendantModuleTracker* tracker);
+  // Recompiles out-of-date object files right before they are loaded. Not owned.
+  void setDemandCompiler(DemandCompiler* compiler);
 
   // Resolves a preloaded base or overlay object path back to its canonical module ID
   // (e.g. for `-g0` hotswaps of overlay or thin-archive `.o` files).
@@ -211,6 +254,8 @@ class JITEngine {
   void unlockAfterForkChild();
 
   JITStats stats() const;
+  // Prints counters and timings to stderr if LLVMVM_PROFILE=1.
+  void dumpProfile(const char* tag) const;
 
   // Address-to-symbol lookup for JIT code. Valid after initialize().
   SymbolRegistry& symbols() const;

@@ -17,6 +17,10 @@ class MemoryBuffer;
 
 namespace llvmvm::jit {
 
+// Opt tag of objects that went through the ThinLTO post-link IR pipeline at O2 before O2
+// codegen. Bump the version when that pipeline changes. Plain codegen levels use "0".."3".
+inline constexpr std::string_view kPostLinkOptTag = "2-postlink-v1";
+
 struct CachedObjectBundle {
   std::unique_ptr<llvm::MemoryBuffer> object_buffer;  // Compiled relocatable ELF .o
   hotswap::ModuleMetadataExtract metadata;            // Companion `.meta` sidecar
@@ -35,7 +39,7 @@ struct CachedBindingsBundle {
 // Chromium subprocesses (browser, renderer, gpu, utility, zygote) via atomic temp+rename.
 //
 // Cache key incorporates:
-//   (bitcode_sha256, sub_module_index, target_cpu, codegen_opt_level, ir::kObjectCacheAbiSalt)
+//   (bitcode_sha256, sub_module_index, target_cpu, opt tag, ir::kObjectCacheAbiSalt)
 // Each cache entry stores TWO files:
 //   <dir>/<key[0..1]>/<key>.o     — address-independent compiled ELF object
 //   <dir>/<key[0..1]>/<key>.meta  — serialized ModuleMetadataExtract sidecar
@@ -54,6 +58,10 @@ class ObjectCache {
                                 uint32_t sub_module_index,
                                 std::string_view target_cpu,
                                 uint8_t codegen_opt_level);
+  static std::string computeKeyForTag(std::string_view bitcode_sha256,
+                                      uint32_t sub_module_index,
+                                      std::string_view target_cpu,
+                                      std::string_view opt_tag);
 
   // True if `<key>.o` exists (store() publishes it last, after `<key>.meta`).
   bool contains(std::string_view cache_key) const;

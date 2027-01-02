@@ -60,6 +60,16 @@ class TrampolineTable {
   void* getOrCreateLazyStub(SlotId slot);
   bool isLazyStub(void* target) const;
 
+  // Writes the stubs and lazy stubs of the next `count` unused slots ahead of time (stub bytes
+  // depend only on the slot number). A forked child that stays within these slots keeps using
+  // the inherited mappings instead of copying them. No-op in a child still sharing them, or
+  // without dual mappings.
+  void reserveSpareStubs(uint32_t count);
+  // Spare stubs left for forked children. 0 if reserveSpareStubs() was never called.
+  uint32_t spareStubCount() const;
+  // How often this process replaced inherited stub mappings with private copies.
+  uint32_t forkCopyCount() const;
+
   // Returns pointer to the underlying atomic slot (useful for diagnostics/fast inspection).
   std::atomic<void*>* getSlotPtr(SlotId slot) const;
 
@@ -84,6 +94,8 @@ class TrampolineTable {
     }
   };
 
+  // True while this process still shares the stub memfds with its parent.
+  bool sharesInheritedStubsLocked() const;
   Error ensureForkPrivateDualMapLocked();
   Error ensureLazyForkPrivateDualMapLocked();
   Error commitDispatchSlotsLocked(uint32_t needed_slots);
@@ -116,6 +128,9 @@ class TrampolineTable {
   std::atomic<uint32_t> next_slot_{0};
   size_t committed_stub_bytes_ = 0;
   size_t committed_slot_bytes_ = 0;
+  // Slots below this have both stubs written, and had them before any later fork().
+  uint32_t prewritten_slots_ = 0;
+  uint32_t fork_copies_ = 0;
   std::unordered_map<std::string, SlotId, TransparentHash, TransparentEq> name_to_slot_;
 };
 

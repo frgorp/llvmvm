@@ -109,6 +109,8 @@ Error TrampolineTable::initialize(VMArena* arena) {
   committed_stub_bytes_ = 0;
   committed_slot_bytes_ = 0;
   committed_lazy_bytes_ = 0;
+  prewritten_slots_ = 0;
+  fork_copies_ = 0;
   name_to_slot_.clear();
   creator_pid_ = static_cast<int32_t>(getpid());
   lazy_creator_pid_ = creator_pid_;
@@ -189,6 +191,12 @@ Error TrampolineTable::initialize(VMArena* arena) {
   return Error::success();
 }
 
+bool TrampolineTable::sharesInheritedStubsLocked() const {
+  if (fork_sentinel_) return fork_sentinel_[0] != 1 || fork_sentinel_[1] != 1;
+  const int32_t pid = static_cast<int32_t>(getpid());
+  return pid != creator_pid_ || pid != lazy_creator_pid_;
+}
+
 Error TrampolineTable::ensureForkPrivateDualMapLocked() {
   if (!stub_rw_alias_) {
     return Error::success();
@@ -239,6 +247,7 @@ Error TrampolineTable::ensureForkPrivateDualMapLocked() {
   close(new_fd);
   stub_rw_alias_ = static_cast<uint8_t*>(new_rw);
   creator_pid_ = cur_pid;
+  ++fork_copies_;
   if (fork_sentinel_) fork_sentinel_[0] = 1;
   return Error::success();
 }
@@ -291,6 +300,7 @@ Error TrampolineTable::ensureLazyForkPrivateDualMapLocked() {
   close(new_fd);
   lazy_rw_alias_ = static_cast<uint8_t*>(new_rw);
   lazy_creator_pid_ = cur_pid;
+  ++fork_copies_;
   if (fork_sentinel_) fork_sentinel_[1] = 1;
   return Error::success();
 }
@@ -373,6 +383,7 @@ Error TrampolineTable::emitStubLocked(SlotId slot) {
   const size_t offset = static_cast<size_t>(slot) * kStubStrideBytes;
   const size_t end_offset = offset + kStubStrideBytes;
 
+  if (slot < prewritten_slots_) return Error::success();
   if (stub_rw_alias_) {
     if (auto err = ensureForkPrivateDualMapLocked(); err) {
       return err;
@@ -473,9 +484,6 @@ void* TrampolineTable::getOrCreateLazyStub(SlotId slot) {
       slot >= next_slot_.load(std::memory_order_acquire)) {
     return nullptr;
   }
-  if (auto err = ensureLazyForkPrivateDualMapLocked(); err) {
-    return nullptr;
-  }
 
   const size_t offset = kLazyHeaderBytes + static_cast<size_t>(slot) * kLazyStubStrideBytes;
   const size_t end_offset = offset + kLazyStubStrideBytes;
@@ -484,11 +492,16 @@ void* TrampolineTable::getOrCreateLazyStub(SlotId slot) {
   }
 
   // Emit deterministic 16-byte lazy stub if not yet written for this slot.
-  if (lazy_rw_alias_[offset] != 0xF3) {
-    writeLazyStubBytes(lazy_rw_alias_ + offset, slot);
-    std::atomic_thread_fence(std::memory_order_release);
-    if (end_offset > committed_lazy_bytes_) {
-      committed_lazy_bytes_ = end_offset;
+  if (slot >= prewritten_slots_) {
+    if (auto err = ensureLazyForkPrivateDualMapLocked(); err) {
+      return nullptr;
+    }
+    if (lazy_rw_alias_[offset] != 0xF3) {
+      writeLazyStubBytes(lazy_rw_alias_ + offset, slot);
+      std::atomic_thread_fence(std::memory_order_release);
+      if (end_offset > committed_lazy_bytes_) {
+        committed_lazy_bytes_ = end_offset;
+      }
     }
   }
 
@@ -498,6 +511,44 @@ void* TrampolineTable::getOrCreateLazyStub(SlotId slot) {
   dispatch_slots_[slot].compare_exchange_strong(
       expected, lazy_stub_addr, std::memory_order_release, std::memory_order_relaxed);
   return lazy_stub_addr;
+}
+
+void TrampolineTable::reserveSpareStubs(uint32_t count) {
+  std::lock_guard<std::mutex> lock(mu_);
+  // Writing into inherited memfds would race the parent and siblings.
+  if (!stub_rw_alias_ || !lazy_rw_alias_ || sharesInheritedStubsLocked()) return;
+  const uint32_t used = next_slot_.load(std::memory_order_relaxed);
+  const uint32_t lazy_capacity = static_cast<uint32_t>(
+      (lazy_backing_size_ - kLazyHeaderBytes) / kLazyStubStrideBytes);
+  const uint32_t end = used + std::min(count, std::min(max_slots_, lazy_capacity) - used);
+  for (SlotId slot = prewritten_slots_; slot < end; ++slot) {
+    // Canonical stubs of used slots exist already, lazy ones only for slots that needed one.
+    if (slot >= used) {
+      writeStubBytes(stub_rw_alias_ + static_cast<size_t>(slot) * kStubStrideBytes, slot);
+    }
+    uint8_t* lazy =
+        lazy_rw_alias_ + kLazyHeaderBytes + static_cast<size_t>(slot) * kLazyStubStrideBytes;
+    if (*lazy != 0xF3) writeLazyStubBytes(lazy, slot);
+  }
+  if (end <= prewritten_slots_) return;
+  std::atomic_thread_fence(std::memory_order_release);
+  prewritten_slots_ = end;
+  committed_stub_bytes_ =
+      std::max(committed_stub_bytes_, static_cast<size_t>(end) * kStubStrideBytes);
+  committed_lazy_bytes_ =
+      std::max(committed_lazy_bytes_,
+               kLazyHeaderBytes + static_cast<size_t>(end) * kLazyStubStrideBytes);
+}
+
+uint32_t TrampolineTable::spareStubCount() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  const uint32_t used = next_slot_.load(std::memory_order_relaxed);
+  return prewritten_slots_ > used ? prewritten_slots_ - used : 0;
+}
+
+uint32_t TrampolineTable::forkCopyCount() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return fork_copies_;
 }
 
 bool TrampolineTable::isLazyStub(void* target) const {

@@ -270,6 +270,17 @@ LLVMVM_TEST(ObjectCache, AtomicStoreLookupAndMetaSidecar) {
   fs::remove_all(tmp);
 }
 
+LLVMVM_TEST(ObjectCache, KeysDifferByOptTag) {
+  const std::string sha(64, 'a');
+  // Plain levels must keep their keys, or existing caches become useless.
+  for (uint8_t opt : {0, 1, 2, 3}) {
+    EXPECT_EQ(jit::ObjectCache::computeKey(sha, 1, "x86-64", opt),
+              jit::ObjectCache::computeKeyForTag(sha, 1, "x86-64", std::to_string(opt)));
+  }
+  EXPECT_NE(jit::ObjectCache::computeKey(sha, 1, "x86-64", 2),
+            jit::ObjectCache::computeKeyForTag(sha, 1, "x86-64", jit::kPostLinkOptTag));
+}
+
 }  // namespace
 
 LLVMVM_TEST_MAIN()

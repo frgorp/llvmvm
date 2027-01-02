@@ -52,6 +52,8 @@
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/MC/TargetRegistry.h>
+#include <llvm/Passes/OptimizationLevel.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/Alignment.h>
 #include <llvm/Support/CodeGen.h>
 #include <llvm/Support/Error.h>
@@ -69,6 +71,8 @@
 #include "llvmvm/ir/loader.h"
 #include "llvmvm/ir/passes.h"
 #include "llvmvm/jit/crash_handler.h"
+#include "llvmvm/jit/demand_compiler.h"
+#include "llvmvm/jit/descendant_tracker.h"
 #include "llvmvm/jit/symbol_registry.h"
 
 extern "C" void* llvmvm_lazy_resolve(uint32_t slot_id);
@@ -1477,8 +1481,32 @@ struct CompiledBitcodeObject {
   uint32_t symbol_count = 0;
 };
 
-Result<std::unique_ptr<llvm::MemoryBuffer>> emitObjectFromModule(
-    llvm::Module& M,
+// One way of generating code for a module. Each tier has its own ObjectCache entry.
+struct CodegenTier {
+  uint8_t opt_level = 0;
+  bool post_link = false;
+
+  std::string cacheTag() const {
+    return post_link ? std::string(kPostLinkOptTag) : std::to_string(opt_level);
+  }
+};
+
+inline constexpr CodegenTier kPostLinkTier{/*opt_level=*/2, /*post_link=*/true};
+
+struct AtomicTierCounts {
+  std::atomic<uint64_t> post_link{0}, o1{0}, o0{0}, other{0};
+
+  void add(CodegenTier tier) {
+    auto& n = tier.post_link ? post_link : tier.opt_level == 1 ? o1 : tier.opt_level == 0 ? o0 : other;
+    n.fetch_add(1, std::memory_order_relaxed);
+  }
+  CodegenTierCounts load() const {
+    return {post_link.load(std::memory_order_relaxed), o1.load(std::memory_order_relaxed),
+            o0.load(std::memory_order_relaxed), other.load(std::memory_order_relaxed)};
+  }
+};
+
+Result<std::unique_ptr<llvm::TargetMachine>> createTargetMachine(
     const std::string& target_triple,
     const std::string& target_cpu,
     uint8_t codegen_opt_level,
@@ -1506,11 +1534,64 @@ Result<std::unique_ptr<llvm::MemoryBuffer>> emitObjectFromModule(
     return Error::make(ErrorCode::CompileError,
                        "Failed to create X86 TargetMachine");
   }
+  return tm;
+}
 
-  M.setDataLayout(tm->createDataLayout());
+void setModuleTarget(llvm::Module& M, const llvm::TargetMachine& tm) {
+  M.setDataLayout(tm.createDataLayout());
   if (M.getTargetTriple().empty()) {
-    M.setTargetTriple(triple);
+    M.setTargetTriple(tm.getTargetTriple());
   }
+}
+
+// ThinLTO bitcode only went through the pre-link pipeline. Runs the passes that it leaves to
+// the link step, such as vectorization and unrolling.
+Error runPostLinkOptimizations(llvm::Module& M,
+                               const std::string& target_triple,
+                               const std::string& target_cpu) {
+  auto tm_res = createTargetMachine(target_triple, target_cpu, kPostLinkTier.opt_level,
+                                    /*use_emulated_tls=*/true);
+  if (!tm_res.ok()) return tm_res.error();
+  llvm::TargetMachine& tm = *tm_res.value();
+  setModuleTarget(M, tm);
+
+  // The manifest may have picked this module's copy of an inline function for the whole
+  // program, so GlobalDCE must not drop it just because this module no longer needs it.
+  for (llvm::GlobalValue& gv : M.global_values()) {
+    if (gv.hasLinkOnceLinkage()) {
+      gv.setLinkage(llvm::GlobalValue::getWeakLinkage(gv.hasLinkOnceODRLinkage()));
+    }
+  }
+
+  llvm::LoopAnalysisManager lam;
+  llvm::FunctionAnalysisManager fam;
+  llvm::CGSCCAnalysisManager cgam;
+  llvm::ModuleAnalysisManager mam;
+  llvm::PipelineTuningOptions pto;
+  pto.SLPVectorization = true;  // Clang's default at O2, but not PassBuilder's.
+  llvm::PassBuilder pb(&tm, pto);
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cgam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  pb.buildModuleOptimizationPipeline(llvm::OptimizationLevel::O2,
+                                     llvm::ThinOrFullLTOPhase::ThinLTOPostLink)
+      .run(M, mam);
+  return Error::success();
+}
+
+Result<std::unique_ptr<llvm::MemoryBuffer>> emitObjectFromModule(
+    llvm::Module& M,
+    const std::string& target_triple,
+    const std::string& target_cpu,
+    uint8_t codegen_opt_level,
+    bool use_emulated_tls) {
+  auto tm_res =
+      createTargetMachine(target_triple, target_cpu, codegen_opt_level, use_emulated_tls);
+  if (!tm_res.ok()) return tm_res.error();
+  llvm::TargetMachine* tm = tm_res.value().get();
+  setModuleTarget(M, *tm);
 
   llvm::SmallVector<char, 0> obj_bytes;
   llvm::raw_svector_ostream os(obj_bytes);
@@ -2123,6 +2204,7 @@ struct JITEngine::Impl {
       std::vector<ModuleId> mods_to_materialize;
       std::unordered_set<ModuleId> queued_mods;
       std::vector<std::string> custom_secs_needed;
+      std::vector<llvm::orc::SymbolStringPtr> demand_resolved_syms;
 
       for (const auto& [sym_name_ptr, lookup_flags] : LookupSet) {
         std::string_view name(*sym_name_ptr);
@@ -2260,6 +2342,22 @@ struct JITEngine::Impl {
         if (lookup_flags == llvm::orc::SymbolLookupFlags::WeaklyReferencedSymbol) {
           continue;
         }
+
+        // 7. The symbol may be new in an object file that is out of date and not recompiled yet.
+        if (owner_->demand_compiler_ && owner_->demand_compiler_->hasDirtyObjects()) {
+          auto defining_mods = owner_->demand_compiler_->tryResolveUnresolved(name);
+          if (!defining_mods.ok()) {
+            return llvm::make_error<llvm::StringError>(
+                "ManifestDefGenerator: " + defining_mods.error().message,
+                llvm::inconvertibleErrorCode());
+          }
+          if (!defining_mods.value().empty()) demand_resolved_syms.push_back(sym_name_ptr);
+          for (ModuleId mid : defining_mods.value()) {
+            if (!owner_->isModuleAlreadyLoaded(mid) && queued_mods.insert(mid).second) {
+              mods_to_materialize.push_back(mid);
+            }
+          }
+        }
       }
 
       // Materialize all discovered guest modules in parallel across the compile thread pool!
@@ -2270,6 +2368,11 @@ struct JITEngine::Impl {
                   err.message,
               llvm::inconvertibleErrorCode());
         }
+      }
+      // Loaded modules don't export canonical function stubs themselves (see 3b).
+      for (const auto& sym : demand_resolved_syms) {
+        ModuleId mid = kInvalidModuleId;
+        if (owner_->findDeferredCanonStub(*sym, &mid)) pending_lazy.push_back({sym, mid});
       }
 
       // Synthesize contiguous __start_<sec> / __stop_<sec> bounds if requested.
@@ -2580,6 +2683,9 @@ struct JITEngine::Impl {
 
   Result<std::unique_ptr<llvm::MemoryBuffer>> readModuleRawBytes(
       const index::ModuleDescriptor& desc) const {
+    if (demand_compiler_) {
+      if (auto fresh = demand_compiler_->ensureFresh(desc); !fresh.ok()) return fresh.error();
+    }
     // Check isolated object overlay first (applies to both direct .o and thin-archive .o).
     if (!abs_overlay_dir_.empty()) {
       std::string ov_path = overlayPathForModule(desc);
@@ -2608,6 +2714,12 @@ struct JITEngine::Impl {
     return std::move(*buf_or_ec);
   }
 
+  static std::string formatTierCounts(const AtomicTierCounts& counts) {
+    const CodegenTierCounts c = counts.load();
+    return "postlink:" + std::to_string(c.post_link) + ",O1:" + std::to_string(c.o1) +
+           ",O0:" + std::to_string(c.o0) + ",other:" + std::to_string(c.other);
+  }
+
   void dumpProfile(const char* tag) const {
     if (!profile_enabled_) return;
     auto ms = [](const std::atomic<uint64_t>& v) {
@@ -2618,7 +2730,8 @@ struct JITEngine::Impl {
         "[llvmvm:prof pid=%d %s] bc=%llu nat=%llu hit=%llu miss=%llu stale=%llu "
         "def_mod=%zu hyd=%llu | stat=%.1fms lookup=%.1fms cold=%.1fms norm=%.1fms "
         "lg=%.1fms mreg=%.1fms cwait=%.1fms cwork=%.1fms add=%.1fms lazy=%.1fms "
-        "orc=%.1fms trygen=%.1fms emit=%.1fms mbind=%.1fms hyd=%.1fms swap=%.1fms\n",
+        "orc=%.1fms trygen=%.1fms emit=%.1fms mbind=%.1fms hyd=%.1fms swap=%.1fms | "
+        "hits=%s compiled=%s stub_copies=%u\n",
         static_cast<int>(::getpid()), tag,
         static_cast<unsigned long long>(bitcode_modules_loaded_.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(native_elf_modules_loaded_.load(std::memory_order_relaxed)),
@@ -2632,7 +2745,9 @@ struct JITEngine::Impl {
         ms(prof_.claim_wait_ns), ms(prof_.claim_work_ns), ms(prof_.obj_add_ns),
         ms(prof_.resolve_lazy_ns), ms(prof_.lookup_orc_ns), ms(prof_.trygen_ns),
         ms(prof_.notify_emitted_ns),
-        ms(prof_.meta_bind_ns), ms(prof_.hydrate_ns), ms(prof_.swap_total_ns));
+        ms(prof_.meta_bind_ns), ms(prof_.hydrate_ns), ms(prof_.swap_total_ns),
+        formatTierCounts(tier_hits_).c_str(), formatTierCounts(tier_compiles_).c_str(),
+        trampolines_ ? trampolines_->forkCopyCount() : 0);
     if (std::strcmp(tag, "exit") == 0) {
       struct mallinfo2 mi = ::mallinfo2();
       size_t arena_used = arena_ ? arena_->jitBytesUsed() : 0;
@@ -2915,6 +3030,7 @@ struct JITEngine::Impl {
   // to the base object rather than the overlay.
   bool isManifestShaFresh(const index::ModuleDescriptor& desc) const {
     if (hasOverlayFile(desc)) return false;
+    if (demand_compiler_ && demand_compiler_->isDirty(desc)) return false;
     if (manifest_mtime_ns_ <= 0) return true;
     ScopedProfileNs prof_stat(profile_enabled_, prof_.cache_stat_ns);
     const int64_t file_mtime_ns = getFileMtimeNs(baseModuleSourceFile(desc));
@@ -2957,48 +3073,37 @@ struct JITEngine::Impl {
     return std::nullopt;
   }
 
-  // Checks primary `cfg_.codegen_opt_level` cache entry first (so existing warm entries
-  // hit in a single lookup with zero extra syscalls), then falls back to `cold_opt_level_`
-  // when configured differently (e.g. FastISel O0 for newly rebuilt dirty objects).
-  std::optional<CompiledBitcodeObject> tryLookupCacheForSha(
-      const std::string& bc_sha,
-      uint32_t sub_module_index,
-      std::string* store_key_out = nullptr,
-      uint8_t* compile_opt_out = nullptr) {
-    if (!cache_ || !cache_->isEnabled()) {
-      if (compile_opt_out) *compile_opt_out = cold_opt_level_;
-      return std::nullopt;
-    }
-    std::string primary_key = ObjectCache::computeKey(
-        bc_sha, sub_module_index, target_cpu_, cfg_.codegen_opt_level);
-    if (auto hit = tryLookupCache(primary_key)) {
-      return hit;
-    }
-    if (cold_opt_level_ != cfg_.codegen_opt_level) {
-      std::string cold_key = ObjectCache::computeKey(
-          bc_sha, sub_module_index, target_cpu_, cold_opt_level_);
-      if (auto hit = tryLookupCache(cold_key)) {
+  std::string cacheKey(const std::string& bc_sha,
+                       uint32_t sub_module_index,
+                       CodegenTier tier) const {
+    return ObjectCache::computeKeyForTag(bc_sha, sub_module_index, target_cpu_, tier.cacheTag());
+  }
+
+  // Returns the best code the cache has for this bitcode (see `lookup_tiers_`).
+  std::optional<CompiledBitcodeObject> tryLookupCacheForSha(const std::string& bc_sha,
+                                                            uint32_t sub_module_index) {
+    if (!cache_ || !cache_->isEnabled()) return std::nullopt;
+    for (CodegenTier tier : lookup_tiers_) {
+      if (auto hit = tryLookupCache(cacheKey(bc_sha, sub_module_index, tier))) {
+        tier_hits_.add(tier);
         return hit;
       }
-      if (store_key_out) *store_key_out = std::move(cold_key);
-      if (compile_opt_out) *compile_opt_out = cold_opt_level_;
-      return std::nullopt;
     }
-    if (store_key_out) *store_key_out = std::move(primary_key);
-    if (compile_opt_out) *compile_opt_out = cfg_.codegen_opt_level;
     return std::nullopt;
+  }
+
+  // True if the manifest recorded the hash of the bytes that loading `desc` would read.
+  bool hasUsableManifestSha(const index::ModuleDescriptor& desc) const {
+    return desc.content_sha256_hex.find_first_not_of('0') != std::string::npos &&
+           isManifestShaFresh(desc);
   }
 
   // Fast synchronous warm-cache check using manifest content_sha256_hex (zero thread churn!).
   std::optional<CompiledBitcodeObject> tryLoadCachedBitcodeFast(
       const index::ModuleDescriptor& desc) {
     if (!cache_ || !cache_->isEnabled()) return std::nullopt;
-    const std::string& bc_sha = desc.content_sha256_hex;
-    if (bc_sha.empty() || bc_sha.find_first_not_of('0') == std::string::npos) {
-      return std::nullopt;
-    }
-    if (!isManifestShaFresh(desc)) return std::nullopt;
-    return tryLookupCacheForSha(bc_sha, desc.sub_module_index);
+    if (!hasUsableManifestSha(desc)) return std::nullopt;
+    return tryLookupCacheForSha(desc.content_sha256_hex, desc.sub_module_index);
   }
 
   // Thread-safe compilation of a single bitcode ModuleDescriptor (checks ObjectCache first,
@@ -3006,14 +3111,10 @@ struct JITEngine::Impl {
   Result<CompiledBitcodeObject> compileOrLoadCachedBitcode(
       const index::ModuleDescriptor& desc) {
     // 1. Fast warm-cache path if manifest recorded a fresh content_sha256_hex.
-    std::string bc_sha = desc.content_sha256_hex;
-    std::string cache_key;
-    uint8_t compile_opt = cold_opt_level_;
-    if (cache_ && cache_->isEnabled() && !bc_sha.empty() &&
-        bc_sha.find_first_not_of('0') != std::string::npos &&
-        isManifestShaFresh(desc)) {
-      if (auto hit = tryLookupCacheForSha(bc_sha, desc.sub_module_index,
-                                          &cache_key, &compile_opt)) {
+    std::string bc_sha;
+    if (cache_ && cache_->isEnabled() && hasUsableManifestSha(desc)) {
+      bc_sha = desc.content_sha256_hex;
+      if (auto hit = tryLookupCacheForSha(bc_sha, desc.sub_module_index)) {
         return std::move(*hit);
       }
     }
@@ -3024,35 +3125,51 @@ struct JITEngine::Impl {
     auto raw_buf = std::move(raw_res.value());
 
     // Compute real SHA256 if manifest didn't have one, had placeholder zeros, or was stale.
-    if (cache_key.empty()) {
-      auto digest = llvm::SHA256::hash(llvm::ArrayRef<uint8_t>(
-          reinterpret_cast<const uint8_t*>(raw_buf->getBufferStart()),
-          raw_buf->getBufferSize()));
-      bc_sha = llvm::toHex(digest, /*LowerCase=*/true);
-      if (cache_ && cache_->isEnabled()) {
-        if (auto hit = tryLookupCacheForSha(bc_sha, desc.sub_module_index,
-                                            &cache_key, &compile_opt)) {
-          return std::move(*hit);
-        }
+    if (bc_sha.empty()) {
+      bc_sha = hashBuffer(*raw_buf);
+      if (auto hit = tryLookupCacheForSha(bc_sha, desc.sub_module_index)) {
+        return std::move(*hit);
       }
     }
 
     cache_misses_.fetch_add(1, std::memory_order_relaxed);
+    return compileBitcode(desc, *raw_buf, bc_sha, CodegenTier{cold_opt_level_});
+  }
+
+  static std::string hashBuffer(const llvm::MemoryBuffer& buf) {
+    return llvm::toHex(
+        llvm::SHA256::hash(llvm::ArrayRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(buf.getBufferStart()), buf.getBufferSize())),
+        /*LowerCase=*/true);
+  }
+
+  // Compiles one module at `tier` and stores the result in the ObjectCache. Thread-safe.
+  Result<CompiledBitcodeObject> compileBitcode(const index::ModuleDescriptor& desc,
+                                               const llvm::MemoryBuffer& raw_buf,
+                                               const std::string& bc_sha,
+                                               CodegenTier tier) {
     ScopedProfileNs prof_cold(profile_enabled_, prof_.compile_cold_ns);
 
     // 3. Parse bitcode into a private LLVMContext.
     llvm::LLVMContext ctx;
     auto loaded_res = ir::BitcodeLoader::loadSubModuleFromMemory(
-        raw_buf->getMemBufferRef(), desc.sub_module_index, ctx, desc.canonical_id);
+        raw_buf.getMemBufferRef(), desc.sub_module_index, ctx, desc.canonical_id);
     if (!loaded_res.ok()) return loaded_res.error();
     llvm::Module& M = *loaded_res.value().module;
 
-    // 4. Extract rich ModuleMetadataExtract BEFORE passes mutate IR.
+    // 4. Optimize first, so the metadata describes the code that is emitted. The passes in
+    //    step 5 rename symbols, so extract the metadata before those.
+    if (tier.post_link) {
+      if (auto err = ir::runLowerLTOIntrinsicsPass(M); err) return err;
+      if (auto err = runPostLinkOptimizations(M, target_triple_, target_cpu_); err) return err;
+    }
     hotswap::ModuleMetadataExtract meta =
         ir::extractModuleMetadata(M, desc.canonical_id, bc_sha);
 
     // 5. Run preparation passes: LowerLTOIntrinsics -> TLSModel -> HotswapRewrite.
-    if (auto err = ir::runLowerLTOIntrinsicsPass(M); err) return err;
+    if (!tier.post_link) {
+      if (auto err = ir::runLowerLTOIntrinsicsPass(M); err) return err;
+    }
     if (auto err = ir::runTLSModelPass(M, native_elf_tls_symbols_); err) return err;
 
     ir::HotswapPassOptions hopts;
@@ -3068,28 +3185,23 @@ struct JITEngine::Impl {
     // 6. Emit address-independent PIC ELF .o using private TargetMachine, then normalize
     //    before caching so subsequent warm loads are already normalized.
     //    LLVM's x86 FastISel (CodeGenOptLevel::None) can miscompile invoke/landingpad
-    //    unwinding across lazy stubs; promote exception-using modules to at least O1
-    //    and update the cache key so the cached entry matches its actual opt level.
-    uint8_t actual_opt = compile_opt;
-    if (actual_opt == 0 && moduleUsesExceptions(M)) {
-      actual_opt = 1;
-      if (cache_ && cache_->isEnabled() && !bc_sha.empty()) {
-        cache_key = ObjectCache::computeKey(
-            bc_sha, desc.sub_module_index, target_cpu_, actual_opt);
-      }
-    }
+    //    unwinding across lazy stubs; promote exception-using modules to at least O1.
+    if (tier.opt_level == 0 && moduleUsesExceptions(M)) tier.opt_level = 1;
     auto obj_res = emitObjectFromModule(M, target_triple_, target_cpu_,
-                                        actual_opt,
+                                        tier.opt_level,
                                         /*use_emulated_tls=*/true);
     if (!obj_res.ok()) return obj_res.error();
 
     auto norm_res = ir::BitcodeLoader::normalizeElfBuffer(std::move(obj_res.value()));
     if (!norm_res.ok()) return norm_res.error();
     auto norm_buf = std::move(norm_res.value());
+    tier_compiles_.add(tier);
 
     // 7. Store into persistent lock-free ObjectCache (.meta + .o).
+    std::string cache_key;
     bool stored_in_cache = false;
-    if (cache_ && cache_->isEnabled() && !cache_key.empty()) {
+    if (cache_ && cache_->isEnabled()) {
+      cache_key = cacheKey(bc_sha, desc.sub_module_index, tier);
       auto serr = cache_->store(cache_key, norm_buf->getBufferStart(),
                                 norm_buf->getBufferSize(), meta);
       stored_in_cache = !serr;
@@ -3839,6 +3951,7 @@ struct JITEngine::Impl {
           } else {
             st.state = ModLoadState::Loaded;
             st.bitcode_ctors = std::move(ctors);
+            if (descendant_tracker_) descendant_tracker_->markLoaded(mid);
           }
         }
       }
@@ -3885,6 +3998,7 @@ struct JITEngine::Impl {
       } else {
         st.state = ModLoadState::Loaded;
         st.bitcode_ctors = std::move(ctors);
+        if (descendant_tracker_) descendant_tracker_->markLoaded(module_id);
       }
       mod_cv_.notify_all();
       return err;
@@ -4551,8 +4665,9 @@ struct JITEngine::Impl {
   }
 
   // Points every lazy-stubbed slot of a loaded module at its linked body, exactly as
-  // resolveLazySlot() would on first call.
-  size_t upgradeLinkedLazySlots(size_t* errors) {
+  // resolveLazySlot() would on first call. Slots below `implied_end` are marked as needing no
+  // warmset entry: linking the same modules creates and upgrades them again.
+  size_t upgradeLinkedLazySlots(SlotId implied_end, size_t* errors) {
     if (cfg_.tier_policy != TierPolicy::Tier1Only ||
         !cfg_.interpret_filter_regex.empty()) {
       return 0;  // Tier 0 closures are chosen per slot on first call.
@@ -4596,6 +4711,7 @@ struct JITEngine::Impl {
         /*batch_size=*/4096, &ready);
 
     size_t upgraded = 0;
+    std::lock_guard<std::mutex> lazy_lock(lazy_mu_);
     for (const auto& [slot, sym] : pending) {
       auto it = ready.find(sym);
       if (it == ready.end()) continue;
@@ -4604,6 +4720,7 @@ struct JITEngine::Impl {
           trampolines_->casTarget(slot, stub,
                                   it->second.getAddress().toPtr<void*>())) {
         ++upgraded;
+        if (slot < implied_end) lazy_slots_[slot].implied_by_module = true;
       }
     }
     return upgraded;
@@ -4629,18 +4746,91 @@ struct JITEngine::Impl {
   // True if `desc` needs no codegen: a native object, or bitcode already in the ObjectCache.
   bool isCompiled(const index::ModuleDescriptor& desc) const {
     if (desc.kind == index::ManifestModuleKind::NativeElf) return true;
-    const std::string& sha = desc.content_sha256_hex;
-    if (!cache_ || sha.find_first_not_of('0') == std::string::npos ||
-        !isManifestShaFresh(desc)) {
-      return false;
-    }
-    for (uint8_t opt : {cfg_.codegen_opt_level, cold_opt_level_}) {
-      if (cache_->contains(ObjectCache::computeKey(sha, desc.sub_module_index,
-                                                   target_cpu_, opt))) {
+    if (!cache_ || !hasUsableManifestSha(desc)) return false;
+    for (CodegenTier tier : lookup_tiers_) {
+      if (cache_->contains(cacheKey(desc.content_sha256_hex, desc.sub_module_index, tier))) {
         return true;
       }
     }
     return false;
+  }
+
+  // Adds `desc` to the ObjectCache at `tier`. Returns false if it was there already.
+  Result<bool> prewarmModule(const index::ModuleDescriptor& desc, CodegenTier tier) {
+    if (isPrewarmed(desc, tier)) return false;
+    auto raw_res = readModuleRawBytes(desc);
+    if (!raw_res.ok()) return raw_res.error();
+    // Hash what was actually read, in case the file is being rebuilt.
+    const std::string sha = hashBuffer(*raw_res.value());
+    const std::string key = cacheKey(sha, desc.sub_module_index, tier);
+    if (cache_->contains(key)) return false;
+    auto obj = compileBitcode(desc, *raw_res.value(), sha, tier);
+    if (!obj.ok()) return obj.error();
+    if (!cache_->contains(key)) {
+      return Error::make(ErrorCode::IOError, "cannot write to the object cache");
+    }
+    return true;
+  }
+
+  bool isPrewarmed(const index::ModuleDescriptor& desc, CodegenTier tier) const {
+    return hasUsableManifestSha(desc) &&
+           cache_->contains(cacheKey(desc.content_sha256_hex, desc.sub_module_index, tier));
+  }
+
+  PrewarmCacheStats prewarmCache(const WarmsetData* ws, const PrewarmCacheOptions& opts) {
+    const auto t0 = SteadyClock::now();
+    const CodegenTier tier = opts.opt_level == 2 ? kPostLinkTier : CodegenTier{opts.opt_level};
+    PrewarmCacheStats st;
+    std::unordered_set<std::string_view> wanted;
+    if (ws) wanted.insert(ws->module_canonical_ids.begin(), ws->module_canonical_ids.end());
+
+    std::vector<index::ModuleDescriptor> mods;
+    for (ModuleId mid = 0; mid < manifest_->moduleCount(); ++mid) {
+      auto desc = manifest_->getModule(mid);
+      if (!desc || (ws && !wanted.erase(desc->canonical_id))) continue;
+      if (desc->kind != index::ManifestModuleKind::NativeElf) mods.push_back(std::move(*desc));
+    }
+    st.unknown = wanted.size();
+    st.selected = mods.size();
+
+    const size_t threads = std::min<size_t>(
+        mods.size(), opts.threads ? opts.threads : std::thread::hardware_concurrency());
+    std::vector<uint8_t> is_cached(mods.size());
+    parallelFor(mods.size(), threads, [&](size_t i) { is_cached[i] = isPrewarmed(mods[i], tier); });
+    std::vector<const index::ModuleDescriptor*> todo;
+    for (size_t i = 0; i < mods.size(); ++i) {
+      if (is_cached[i]) {
+        ++st.cached;
+      } else {
+        todo.push_back(&mods[i]);
+      }
+    }
+    if (opts.limit && todo.size() > opts.limit) {
+      st.remaining = todo.size() - opts.limit;
+      todo.resize(opts.limit);
+    }
+
+    std::atomic<size_t> done{0}, compiled{0}, cached{0}, failed{0};
+    parallelFor(todo.size(), threads, [&](size_t i) {
+      auto res = prewarmModule(*todo[i], tier);
+      if (!res.ok()) {
+        failed.fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr, "[llvmvm:prewarm] %s: %s\n", todo[i]->canonical_id.c_str(),
+                     res.error().message.c_str());
+      } else {
+        (res.value() ? compiled : cached).fetch_add(1, std::memory_order_relaxed);
+      }
+      const size_t n = done.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n % 500 == 0) {
+        std::fprintf(stderr, "[llvmvm:prewarm] %zu/%zu modules, %.1fs\n", n, todo.size(),
+                     elapsedMs(t0) / 1000);
+      }
+    });
+    st.compiled = compiled.load();
+    st.cached += cached.load();
+    st.failed = failed.load();
+    st.elapsed_ms = elapsedMs(t0);
+    return st;
   }
 
   WarmsetPreloadStats preloadWarmset(const WarmsetData& ws) {
@@ -4752,6 +4942,7 @@ struct JITEngine::Impl {
     }
 
     // 5. Create canonical stubs for recorded functions, then bypass all linked lazy stubs.
+    const SlotId implied_end = trampolines_->slotCount();
     if (!ws.resolved_symbols.empty()) {
       std::vector<llvm::orc::SymbolStringPtr> canon;
       llvm::DenseSet<llvm::orc::SymbolStringPtr> seen;
@@ -4766,7 +4957,7 @@ struct JITEngine::Impl {
           /*batch_size=*/4096);
       drainPendingCustomSectionTriggers();
     }
-    st.upgraded_slots = upgradeLinkedLazySlots(&st.skipped_errors);
+    st.upgraded_slots = upgradeLinkedLazySlots(implied_end, &st.skipped_errors);
 
     // 6. Linking may have pulled in newly loaded modules outside the warmset. Their files
     //    were stamped only now, so treat any modified since we started as already stale.
@@ -4806,6 +4997,9 @@ struct JITEngine::Impl {
       }
     }
 
+    spare_stubs_enabled_ = true;
+    trampolines_->reserveSpareStubs(kSpareStubs);
+
     // pthread_join() returns slightly before the kernel drops the thread from
     // /proc/self/task, which callers check before fork().
     for (int i = 0; i < 1000 && countProcessThreads() > threads_before; ++i) {
@@ -4816,10 +5010,13 @@ struct JITEngine::Impl {
     if (profile_enabled_ || cfg_.verbose) {
       std::fprintf(stderr,
                    "[llvmvm:warmset pid=%d] requested=%zu matched=%zu materialized=%zu "
-                   "linked=%zu slots=%zu skipped=%zu total=%.1fms (compile=%.1f link=%.1f)\n",
+                   "linked=%zu slots=%zu skipped=%zu total=%.1fms (compile=%.1f link=%.1f) "
+                   "hits=%s compiled=%s\n",
                    static_cast<int>(::getpid()), st.requested_modules,
                    st.matched_modules, st.materialized_modules, st.linked_modules,
-                   st.upgraded_slots, st.skipped_errors, st.elapsed_ms, compile_ms, link_ms);
+                   st.upgraded_slots, st.skipped_errors, st.elapsed_ms, compile_ms, link_ms,
+                   formatTierCounts(tier_hits_).c_str(),
+                   formatTierCounts(tier_compiles_).c_str());
     }
     return st;
   }
@@ -4977,7 +5174,10 @@ struct JITEngine::Impl {
       std::lock_guard<std::mutex> lock(lazy_mu_);
       for (size_t i = 0; i < lazy_slots_.size(); ++i) {
         const auto& info = lazy_slots_[i];
-        if (info.canonical_name.empty() || !exported.count(info.module_id)) continue;
+        if (info.canonical_name.empty() || info.implied_by_module ||
+            !exported.count(info.module_id)) {
+          continue;
+        }
         void* target = trampolines_->getTarget(static_cast<SlotId>(i));
         if (target && !trampolines_->isLazyStub(target)) {
           ws.resolved_symbols.push_back(info.canonical_name.str());
@@ -5013,7 +5213,10 @@ struct JITEngine::Impl {
       std::lock_guard<std::mutex> lock(lazy_mu_);
       for (size_t i = 0; i < lazy_slots_.size(); ++i) {
         const auto& info = lazy_slots_[i];
-        if (info.canonical_name.empty() || !exported.count(info.module_id)) continue;
+        if (info.canonical_name.empty() || info.implied_by_module ||
+            !exported.count(info.module_id)) {
+          continue;
+        }
         void* target = trampolines_->getTarget(static_cast<SlotId>(i));
         if (target && !trampolines_->isLazyStub(target)) {
           ws.resolved_symbols.push_back(info.canonical_name.str());
@@ -5114,6 +5317,7 @@ struct JITEngine::Impl {
   struct LazySlotInfo {
     llvm::StringRef canonical_name;  // Points into sym_table_ (stable forever).
     ModuleId module_id = kInvalidModuleId;
+    bool implied_by_module = false;  // See upgradeLinkedLazySlots().
   };
 
   mutable std::mutex lazy_mu_;
@@ -5146,6 +5350,8 @@ struct JITEngine::Impl {
   std::atomic<uint64_t> native_elf_modules_loaded_{0};
   std::atomic<uint64_t> cache_hits_{0};
   std::atomic<uint64_t> cache_misses_{0};
+  AtomicTierCounts tier_hits_;
+  AtomicTierCounts tier_compiles_;
   std::atomic<uint64_t> symbols_resolved_{0};
 
   // Lazy `.meta` hydration state
@@ -5165,8 +5371,66 @@ struct JITEngine::Impl {
   std::string abs_base_dir_;
   std::string abs_overlay_dir_;
 
-  // Manifest freshness, cold-miss opt level & profiling
+  // Sets up everything needed to find, read and compile modules.
+  void initCodegen() {
+    // Use FastISel (O0) on cold cache misses when using default `--opt=1` so newly rebuilt
+    // objects compile ~3.5x faster while still hitting all existing warm O1 cache entries.
+    // Explicit `--opt=2`/`--opt=3` or `LLVMVM_COLD_OPT=0..3` overrides this.
+    cold_opt_level_ = (cfg_.codegen_opt_level == 1) ? 0 : cfg_.codegen_opt_level;
+    if (const char* cenv = std::getenv("LLVMVM_COLD_OPT")) {
+      if (cenv[0] >= '0' && cenv[0] <= '3' && cenv[1] == '\0') {
+        cold_opt_level_ = static_cast<uint8_t>(cenv[0] - '0');
+      }
+    }
+    // Prewarmed code beats what `--opt=1` and `--opt=2` ask for, but `--opt=0` is for
+    // debugging and `--opt=3` asks for more.
+    lookup_tiers_.clear();
+    const char* no_post_link = std::getenv("LLVMVM_NO_POSTLINK_CACHE");
+    if ((cfg_.codegen_opt_level == 1 || cfg_.codegen_opt_level == 2) &&
+        !(no_post_link && std::string_view(no_post_link) == "1")) {
+      lookup_tiers_.push_back(kPostLinkTier);
+    }
+    lookup_tiers_.push_back(CodegenTier{cfg_.codegen_opt_level});
+    if (cold_opt_level_ != cfg_.codegen_opt_level) {
+      lookup_tiers_.push_back(CodegenTier{cold_opt_level_});
+    }
+
+    initLlvmX86TargetOnce();
+    target_triple_ = llvm::sys::getProcessTriple();
+    target_cpu_ = llvm::sys::getHostCPUName().str();
+    if (target_cpu_.empty() || target_cpu_ == "generic") {
+      target_cpu_ = "x86-64";
+    }
+
+    if (!cfg_.manifest_path.empty()) {
+      int64_t mt = getFileMtimeNs(cfg_.manifest_path);
+      if (mt > 0) manifest_mtime_ns_ = mt;
+    }
+    if (!cfg_.obj_overlay_dir.empty()) {
+      std::error_code ec;
+      auto ov = std::filesystem::absolute(cfg_.obj_overlay_dir, ec);
+      abs_overlay_dir_ = ec ? cfg_.obj_overlay_dir : ov.lexically_normal().string();
+    }
+    if (manifest_ && manifest_->isOpen()) {
+      std::string_view base = manifest_->baseDir();
+      if (!base.empty()) {
+        std::error_code ec;
+        auto bp = std::filesystem::absolute(std::filesystem::path(base), ec);
+        abs_base_dir_ = ec ? std::string(base) : bp.lexically_normal().string();
+      }
+      native_elf_tls_symbols_ = manifest_->getNativeTlsSymbols();
+    }
+  }
+
+  // Spare trampoline stubs kept ready for forked children once a warmset was preloaded.
+  static constexpr uint32_t kSpareStubs = 64 * 1024;
+  bool spare_stubs_enabled_ = false;
+  DescendantModuleTracker* descendant_tracker_ = nullptr;
+  DemandCompiler* demand_compiler_ = nullptr;
+
+  // Manifest freshness, code generation tiers & profiling
   uint8_t cold_opt_level_ = 0;
+  llvm::SmallVector<CodegenTier, 3> lookup_tiers_;  // Cache entries to try, best code first.
   int64_t manifest_mtime_ns_ = 0;
   bool profile_enabled_ = false;
   mutable ProfileCounters prof_;
@@ -5258,28 +5522,7 @@ Error JITEngine::initialize() {
       impl_->lazy_meta_enabled_ = false;
     }
   }
-  // Use FastISel (O0) on cold cache misses when using default `--opt=1` so newly rebuilt
-  // objects compile ~3.5x faster while still hitting all existing warm O1 cache entries.
-  // Explicit `--opt=2`/`--opt=3` or `LLVMVM_COLD_OPT=0..3` overrides this.
-  impl_->cold_opt_level_ =
-      (impl_->cfg_.codegen_opt_level == 1) ? 0 : impl_->cfg_.codegen_opt_level;
-  if (const char* cenv = std::getenv("LLVMVM_COLD_OPT")) {
-    if (cenv[0] >= '0' && cenv[0] <= '3' && cenv[1] == '\0') {
-      impl_->cold_opt_level_ = static_cast<uint8_t>(cenv[0] - '0');
-    }
-  }
-  if (!impl_->cfg_.manifest_path.empty()) {
-    int64_t mt = getFileMtimeNs(impl_->cfg_.manifest_path);
-    if (mt > 0) impl_->manifest_mtime_ns_ = mt;
-  }
-
-  initLlvmX86TargetOnce();
-
-  impl_->target_triple_ = llvm::sys::getProcessTriple();
-  impl_->target_cpu_ = llvm::sys::getHostCPUName().str();
-  if (impl_->target_cpu_.empty() || impl_->target_cpu_ == "generic") {
-    impl_->target_cpu_ = "x86-64";
-  }
+  impl_->initCodegen();
 
   auto ssp = std::make_shared<llvm::orc::SymbolStringPool>();
   auto mem_mgr = std::make_unique<VMArenaJITLinkMemoryManager>(
@@ -5358,19 +5601,8 @@ Error JITEngine::initialize() {
 
   impl_->guest_jd_ = &impl_->es_->createBareJITDylib("llvmvm.guest");
 
-  // Populate external libraries & native ELF TLS symbol set from open manifest.
-  if (!impl_->cfg_.obj_overlay_dir.empty()) {
-    std::error_code oec;
-    auto ov = std::filesystem::absolute(impl_->cfg_.obj_overlay_dir, oec);
-    impl_->abs_overlay_dir_ = oec ? impl_->cfg_.obj_overlay_dir : ov.lexically_normal().string();
-  }
+  // Populate external libraries from open manifest.
   if (impl_->manifest_ && impl_->manifest_->isOpen()) {
-    std::string_view base = impl_->manifest_->baseDir();
-    if (!base.empty()) {
-      std::error_code bec;
-      auto bp = std::filesystem::absolute(std::filesystem::path(base), bec);
-      impl_->abs_base_dir_ = bec ? std::string(base) : bp.lexically_normal().string();
-    }
     const size_t mc = impl_->manifest_->moduleCount();
     if (mc > 0) {
       impl_->mod_kind_cache_ = std::make_unique<std::atomic<uint8_t>[]>(mc);
@@ -5379,7 +5611,6 @@ Error JITEngine::initialize() {
         impl_->mod_kind_cache_[i].store(0, std::memory_order_relaxed);
       }
     }
-    impl_->native_elf_tls_symbols_ = impl_->manifest_->getNativeTlsSymbols();
     if (impl_->shims_) {
       std::string_view base = impl_->manifest_->baseDir();
       if (!base.empty()) {
@@ -5797,6 +6028,10 @@ void* JITEngine::resolveLazySlot(SlotId slot_id) {
 
 void JITEngine::lockForFork() {
   pthread_rwlock_wrlock(&impl_->fork_mu_);
+  if (impl_->spare_stubs_enabled_ &&
+      impl_->trampolines_->spareStubCount() < Impl::kSpareStubs / 2) {
+    impl_->trampolines_->reserveSpareStubs(Impl::kSpareStubs);
+  }
   impl_->symbols_->lockForFork();
 }
 void JITEngine::unlockAfterForkParent() {
@@ -5813,6 +6048,43 @@ void JITEngine::unlockAfterForkChild() {
   }
 }
 
+void JITEngine::dumpProfile(const char* tag) const { impl_->dumpProfile(tag); }
+
+void JITEngine::setDemandCompiler(DemandCompiler* compiler) {
+  impl_->demand_compiler_ = compiler;
+}
+
+void JITEngine::setDescendantTracker(DescendantModuleTracker* tracker) {
+  std::lock_guard<std::mutex> lock(impl_->mod_mu_);
+  impl_->descendant_tracker_ = tracker;
+}
+
+std::vector<std::string> JITEngine::preloadedFilePaths() const {
+  std::lock_guard<std::mutex> lock(impl_->preload_mu_);
+  std::vector<std::string> paths;
+  paths.reserve(impl_->preloaded_files_.size() * 2);
+  for (const auto& entry : impl_->preloaded_files_) {
+    paths.push_back(entry.base_path);
+    if (!entry.overlay_path.empty()) paths.push_back(entry.overlay_path);
+  }
+  return paths;
+}
+
+Result<PrewarmCacheStats> JITEngine::prewarmObjectCache(const VMConfig& cfg,
+                                                        const WarmsetData* ws,
+                                                        const PrewarmCacheOptions& opts) {
+  if (opts.opt_level != 1 && opts.opt_level != 2) {
+    return Error::make(ErrorCode::InvalidArgument, "prewarm supports opt levels 1 and 2");
+  }
+  index::ManifestReader manifest;
+  if (auto err = manifest.open(cfg.manifest_path); err) return err;
+  ObjectCache cache(
+      cfg.object_cache_dir.empty() ? defaultObjectCacheDir() : cfg.object_cache_dir);
+  JITEngine engine(cfg, nullptr, &manifest, nullptr, nullptr, &cache, nullptr);
+  engine.impl_->initCodegen();
+  return engine.impl_->prewarmCache(ws, opts);
+}
+
 SymbolRegistry& JITEngine::symbols() const { return *impl_->symbols_; }
 
 JITStats JITEngine::stats() const {
@@ -5823,6 +6095,8 @@ JITStats JITEngine::stats() const {
       impl_->native_elf_modules_loaded_.load(std::memory_order_relaxed);
   st.cache_hits = impl_->cache_hits_.load(std::memory_order_relaxed);
   st.cache_misses = impl_->cache_misses_.load(std::memory_order_relaxed);
+  st.cache_hits_by_tier = impl_->tier_hits_.load();
+  st.compiled_by_tier = impl_->tier_compiles_.load();
   st.symbols_resolved =
       impl_->symbols_resolved_.load(std::memory_order_relaxed);
   st.deferred_meta_modules =

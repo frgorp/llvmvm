@@ -1,8 +1,12 @@
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "llvmvm/core/arena.h"
@@ -160,6 +164,76 @@ static ModuleMetadataExtract makeSampleExtract() {
 
   ex.trampoline_bindings.push_back({"_Z7computei", "_Z7computei$llvmvm_v1"});
   return ex;
+}
+
+extern "C" int spare_target_a() { return 11; }
+extern "C" int spare_target_b() { return 22; }
+
+// Creates `count` slots that call `target`. Returns 0 if their stubs work.
+int useNewSlots(TrampolineTable& table, const std::string& prefix, int count, int (*target)()) {
+  for (int i = 0; i < count; ++i) {
+    auto slot = table.getOrCreateSlot(prefix + std::to_string(i), nullptr);
+    if (!slot.ok()) return 1;
+    void* lazy = table.getOrCreateLazyStub(slot.value());
+    if (!lazy || table.getTarget(slot.value()) != lazy) return 2;
+    const auto* bytes = static_cast<const uint8_t*>(lazy);
+    uint32_t pushed_slot = 0;
+    std::memcpy(&pushed_slot, bytes + 5, sizeof(pushed_slot));
+    if (bytes[0] != 0xF3 || bytes[4] != 0x68 || pushed_slot != slot.value()) return 3;
+    table.setTarget(slot.value(), reinterpret_cast<void*>(target));
+    if (reinterpret_cast<int (*)()>(table.getStubAddr(slot.value()))() != target()) return 4;
+  }
+  return 0;
+}
+
+int waitForExitCode(pid_t pid) {
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+LLVMVM_TEST(TrampolineTable, ForkedChildrenUseSpareStubsWithoutCopying) {
+  VMArena arena;
+  ASSERT_OK(arena.initialize(128ULL * 1024 * 1024, 16ULL * 1024 * 1024,
+                             8ULL * 1024 * 1024));
+  TrampolineTable table;
+  ASSERT_OK(table.initialize(&arena));
+  EXPECT_EQ(useNewSlots(table, "parent", 100, spare_target_a), 0);
+  EXPECT_EQ(table.spareStubCount(), 0u);
+  table.reserveSpareStubs(1000);
+  EXPECT_EQ(table.spareStubCount(), 1000u);
+  EXPECT_EQ(table.slotCount(), 100u);
+
+  // The children and the parent hand out the same slot numbers for different functions.
+  std::vector<pid_t> children;
+  for (int c = 0; c < 2; ++c) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+      auto* target = c ? spare_target_a : spare_target_b;
+      int rc = useNewSlots(table, "child", 1000, target);
+      if (rc == 0 && table.forkCopyCount() != 0) rc = 10;
+      // Must not write to the shared pages.
+      table.reserveSpareStubs(1000);
+      if (rc == 0 && table.spareStubCount() != 0) rc = 11;
+      // Running out of spare stubs falls back to private copies.
+      if (rc == 0 && useNewSlots(table, "more", 10, target) != 0) rc = 12;
+      if (rc == 0 && table.forkCopyCount() != 2) rc = 13;
+      auto old_slot = table.lookupSlot("parent0");
+      if (rc == 0 && (!old_slot || reinterpret_cast<int (*)()>(
+                                       table.getStubAddr(*old_slot))() != 11)) {
+        rc = 14;
+      }
+      _exit(rc);
+    }
+    children.push_back(pid);
+  }
+  EXPECT_EQ(useNewSlots(table, "late", 2000, spare_target_a), 0);
+  for (pid_t pid : children) EXPECT_EQ(waitForExitCode(pid), 0);
+  EXPECT_EQ(table.forkCopyCount(), 0u);
+
+  // Never reserves more than the table can hold.
+  table.reserveSpareStubs(UINT32_MAX);
+  EXPECT_EQ(table.spareStubCount(), table.capacity() - table.slotCount());
 }
 
 LLVMVM_TEST(MetadataStore, SidecarRoundtripAndValidationDiffs) {

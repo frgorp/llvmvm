@@ -101,8 +101,16 @@ std::string ObjectCache::computeKey(std::string_view bitcode_sha256,
                                     uint32_t sub_module_index,
                                     std::string_view target_cpu,
                                     uint8_t codegen_opt_level) {
+  return computeKeyForTag(bitcode_sha256, sub_module_index, target_cpu,
+                          std::to_string(codegen_opt_level));
+}
+
+std::string ObjectCache::computeKeyForTag(std::string_view bitcode_sha256,
+                                          uint32_t sub_module_index,
+                                          std::string_view target_cpu,
+                                          std::string_view opt_tag) {
   std::string payload;
-  payload.reserve(bitcode_sha256.size() + target_cpu.size() +
+  payload.reserve(bitcode_sha256.size() + target_cpu.size() + opt_tag.size() +
                   ir::kObjectCacheAbiSalt.size() + 32);
   payload.append(bitcode_sha256);
   payload.push_back('|');
@@ -110,7 +118,7 @@ std::string ObjectCache::computeKey(std::string_view bitcode_sha256,
   payload.push_back('|');
   payload.append(target_cpu);
   payload.push_back('|');
-  payload.append(std::to_string(codegen_opt_level));
+  payload.append(opt_tag);
   payload.push_back('|');
   payload.append(ir::kObjectCacheAbiSalt);
   return sha256HexLocal(payload);
