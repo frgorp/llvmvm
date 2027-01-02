@@ -500,6 +500,24 @@ Two bottlenecks surfaced when enabling FR-017 (`--lazy-dirty`) + FR-021 (`--excl
 - When a `*_unittest.o` appears before `prod.o` in link order and both define the same `weak_odr`/`linkonce_odr` symbol, `llvmvm-index` assigns canonical ownership to `prod.o` (while strong definitions still honor strict link order, and test-only weak symbols stay in `*_unittest.o`).
 - Incremental `llvmvm-index` after touching a single object in a multi-object manifest updates cleanly with production-preferred weak ownership preserved and measurable reindex speedup.
 
+---
+
+## FR-026: Distributed-Build Lazy Split Threshold (`--lazy-threshold`)
+
+- **Status:** In Progress
+- **Priority:** High
+
+### Problem
+Under `--lazy-dirty` paired with a high-concurrency distributed build runner, compiling `300–700` dirty objects in parallel remotely takes only `~8–12s`, whereas deferring `240–410` of them into `D_lazy` causes `DemandCompiler` to compile missed test/helper objects **serially on the local host** (`5–39s` per file, totaling `178–250s`). Deferring objects to `D_lazy` only pays off when the dirty object count is large enough to exceed the distributed runner's fast-fanout regime (e.g. `> 1,500` dirty objects), while keeping Phase 1 `restat` and FR-021 `--exclude-dirty` overlapped preload active regardless of count.
+
+### Proposed Design
+Add `--lazy-threshold <N>` (and `LLVMVM_LAZY_THRESHOLD` env var, default `0` = always split) to `llvmvm-ctl build-objs --lazy-dirty`. When `dirty_objs.size() <= N`, promote all dirty objects into `D_hot` so the build runner compiles them eagerly in parallel (clearing `.llvmvm_dirty_objs.tsv` and reporting `lazy_threshold_promoted: true` in `--json`), while still preserving fixed-point Phase 1 `restat`, `--phase1-only --write-dirty-list` / `--input-dirty-list`, and FR-021 `--exclude-dirty` overlapped warmset preloading.
+
+### Acceptance Criteria
+- With `--lazy-threshold 100` and `10` dirty objects, all `10` are promoted to `D_hot` (`lazy_objs == 0`, `lazy_threshold_promoted == true`, `.llvmvm_dirty_objs.tsv` cleared).
+- With `--lazy-threshold 2` and `10` dirty objects, normal hot/lazy split applies (`lazy_objs > 0`, `lazy_threshold_promoted == false`).
+
+
 
 
 
