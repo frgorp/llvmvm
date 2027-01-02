@@ -81,11 +81,28 @@ def main() -> int:
         _, _, env = tc.make_session_env(tmp)
         env.update(LLVMVM_PROFILE="1", LLVMVM_CACHE_DIR=str(tmp / "cache"))
         sock = tmp / "learn.sock"
-        server = subprocess.Popen(
-            [launcher, "zygote", "--manifest", manifest, "--socket", sock, "--overlay-dir", overlay,
-             "--learn-descendants", "--hotswap-on-stale", "--verbose"],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
+        saved = tmp / "learned.warmset"
+        command = [launcher, "zygote", "--manifest", manifest, "--socket", sock,
+                   "--overlay-dir", overlay, "--hotswap-on-stale", "--verbose"]
+
+        def start(*extra: str | Path) -> subprocess.Popen:
+            return subprocess.Popen([*command, *extra], env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def stop(process: subprocess.Popen) -> bytes:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                _, log = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            assert process.returncode == 0, log
+            return log
+
+        tc.write_text(saved, "LLVMWS01\n")
+        server = start("--learn-descendants", "--warmset", saved, "--save-warmset", saved)
         client = dict(env, LLVMVM_TEST_ZYGOTE_SOCK=str(sock))
 
         def run(*args: str, record: bool = False) -> subprocess.CompletedProcess:
@@ -113,6 +130,11 @@ def main() -> int:
             wait_for_socket(sock, server)
             run("--fork", "--single-process-tests")
             check_value(41, reused=False, record=True)
+            resident = saved.read_text().splitlines()
+            assert resident[0] == "LLVMWS01", resident
+            for name in ("main.o", "value.o"):
+                assert any(s.startswith("M ") and name in s for s in resident), resident
+            assert not list(tmp.glob("learned.warmset.tmp.*"))
             snapshots = list((tmp / "recorded").glob("*.warmset"))
             assert len(snapshots) == 1, snapshots
             lines = snapshots[0].read_text().splitlines()
@@ -151,16 +173,16 @@ def main() -> int:
                     hold.wait(timeout=5)
             check_value(123, reused=False)
         finally:
-            if server.poll() is None:
-                server.terminate()
-            try:
-                _, log = server.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.communicate()
-                raise
-        assert server.returncode == 0, log
+            log = stop(server)
         assert b"auto-grew warmset" in log and b"auto-hotswapped" in log, log
+
+        # The saved union alone must cover the first request in a new server.
+        server = start("--warmset", saved)
+        try:
+            wait_for_socket(sock, server)
+            check_value(123, reused=False)
+        finally:
+            stop(server)
     print("PASS: descendant materializations survive _exit; active and idle edits detected")
     return 0
 

@@ -764,7 +764,14 @@ int runTestZygoteServer(const TestZygoteServerOptions& opts) {
       unlink(p.c_str());
     }
     if (grow_res.ok()) {
+      const size_t previous_count = baseline_loaded_mods.size();
       baseline_loaded_mods = vm.jit().snapshotLoadedModuleIds();
+      // Snapshot the resident union, not just this batch. Only the server writes it.
+      if (!opts.save_warmset_path.empty() && baseline_loaded_mods.size() > previous_count) {
+        if (auto err = vm.saveWarmsetFile(opts.save_warmset_path, /*min_bitcode_modules=*/1); err) {
+          std::cerr << "[llvmvm:zygote] warning: failed to persist warmset: " << err.message << "\n";
+        }
+      }
       if (auto* ctrl = vm.controlServer()) {
         ctrl->updateProcessDescriptor();
       }

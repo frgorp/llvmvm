@@ -44,8 +44,9 @@ void printUsage(const char* prog) {
       << "             [--idle-timeout <sec>] [--exit-on-stale] [--hotswap-on-stale]\n"
       << "             [--checkpoint-after-ctors] [--auto-grow-warmset]\n"
       << "             [--auto-grow-min-modules=<N>] [--control] [--share-subproc-zygote]\n"
-      << "             [--learn-descendants]\n"
+      << "             [--learn-descendants] [--save-warmset <ws>]\n"
       << "             [--session <id>] [--control-dir <dir>] [vm_options...]\n"
+      << "             --save-warmset persists the full warmset whenever learning adds modules.\n"
       << "  " << prog << " prewarm-cache [--opt=<1|2>] <manifest> [--warmset <ws> ...]\n"
       << "             [--warmset-dir <dir> ...] [--overlay-dir <dir>] [--cache-dir <dir>]\n"
       << "             [-j <N>] [--limit <N>]\n"
@@ -285,6 +286,18 @@ int runZygoteSubcommand(int argc, char** argv, llvmvm::VMConfig base_cfg) {
       opts.warmset_path = std::string(v);
     } else if (arg.starts_with("--warmset=")) {
       opts.warmset_path = std::string(arg.substr(10));
+    } else if (arg == "--save-warmset" || arg.starts_with("--save-warmset=")) {
+      std::string_view path;
+      if (arg == "--save-warmset") {
+        if (!requireVal(arg, path)) return 2;
+      } else {
+        path = arg.substr(15);
+      }
+      if (path.empty()) {
+        std::cerr << "[llvmvm:zygote] error: --save-warmset requires a path\n";
+        return 2;
+      }
+      opts.save_warmset_path = path;
     } else if (arg == "--extra-warmset") {
       std::string_view v;
       if (!requireVal(arg, v)) return 2;
@@ -401,6 +414,12 @@ int runZygoteSubcommand(int argc, char** argv, llvmvm::VMConfig base_cfg) {
 
   if (opts.vm_cfg.manifest_path.empty() || opts.socket_path.empty()) {
     std::cerr << "[llvmvm:zygote] error: --manifest and --socket are required\n";
+    return 2;
+  }
+
+  if (!opts.save_warmset_path.empty() && !opts.learn_descendants && !opts.auto_grow_warmset) {
+    std::cerr << "[llvmvm:zygote] error: --save-warmset requires --learn-descendants "
+                 "or --auto-grow-warmset\n";
     return 2;
   }
 
