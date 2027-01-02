@@ -3201,6 +3201,16 @@ std::unordered_map<std::string, std::vector<std::string>> queryNinjaExplicitInpu
   return result;
 }
 
+std::string escapeNinjaPath(std::string_view p) {
+  std::string out;
+  out.reserve(p.size());
+  for (char c : p) {
+    if (c == '$' || c == ' ' || c == ':') out.push_back('$');
+    out.push_back(c);
+  }
+  return out;
+}
+
 bool writeChunkedPhonyWrapper(const fs::path& dst,
                               const std::string& subninja_rel,
                               const std::string& phony_name,
@@ -3208,7 +3218,9 @@ bool writeChunkedPhonyWrapper(const fs::path& dst,
   constexpr size_t kChunk = 256;
   std::string src;
   src.reserve(256 + targets.size() * 64);
-  src.append("ninja_required_version = 1.7.2\nsubninja ").append(subninja_rel).push_back('\n');
+  src.append("ninja_required_version = 1.7.2\nsubninja ")
+      .append(escapeNinjaPath(subninja_rel))
+      .push_back('\n');
   std::vector<std::string> chunks;
   for (size_t i = 0; i < targets.size(); i += kChunk) {
     std::string cn = phony_name + "_c" + std::to_string(i / kChunk);
@@ -3217,7 +3229,7 @@ bool writeChunkedPhonyWrapper(const fs::path& dst,
     size_t end = std::min(targets.size(), i + kChunk);
     for (size_t k = i; k < end; ++k) {
       src.push_back(' ');
-      src.append(targets[k]);
+      src.append(escapeNinjaPath(targets[k]));
     }
     src.push_back('\n');
   }
@@ -3879,7 +3891,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
         explain_wrapper_name = "llvmvm_exp_" + safe_name + "_" + pid_str + ".ninja";
         fs::path exp_path = abs_out / explain_wrapper_name;
         std::string exp_src = "ninja_required_version = 1.7.2\nbuilddir = " + deps_dir_name +
-                              "\nsubninja " + wrapper_name + "\n";
+                              "\nsubninja " + escapeNinjaPath(wrapper_name) + "\n";
         if (!writeStringToFile(exp_path, exp_src)) {
           return emitError("failed to write explain wrapper '" + exp_path.string() + "'");
         }
@@ -3899,12 +3911,34 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       return runShellCommandInDir("", ecmd, out_buf);
     };
 
+    auto checkMissingLogEntries = [](std::string_view out, std::string& err_out) -> bool {
+      constexpr std::string_view kNeedle = "ninja explain: command line not found in log for ";
+      constexpr size_t kMaxMissingLog = 100;
+      size_t count = 0;
+      size_t pos = 0;
+      while ((pos = out.find(kNeedle, pos)) != std::string_view::npos) {
+        ++count;
+        pos += kNeedle.size();
+      }
+      if (count > kMaxMissingLog) {
+        err_out = "lazy-dirty aborted: " + std::to_string(count) +
+                  " existing output(s) are missing from '.ninja_log' "
+                  "(truncated or incomplete log). Restore/regenerate a complete "
+                  "'.ninja_log' with a full build, or run build-objs without --lazy-dirty.";
+        return false;
+      }
+      return true;
+    };
+
     const auto t_p1 = std::chrono::steady_clock::now();
     std::string exp1;
     int erc1 = runExplain(exp1);
     if (erc1 != 0) {
       return emitError("lazy-dirty Phase 1 explain failed (exit " + std::to_string(erc1) +
                        "):\n" + exp1);
+    }
+    if (std::string log_err; !checkMissingLogEntries(exp1, log_err)) {
+      return emitError(log_err);
     }
     std::vector<std::string> p1_dirty = parseNinjaExplainDirtyOutputs(exp1);
     if (p1_dirty.empty() && !explainIndicatesClean(exp1)) {
@@ -3962,6 +3996,9 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       if (erc2 != 0) {
         return emitError("lazy-dirty Phase 2 explain failed (exit " + std::to_string(erc2) +
                          "):\n" + exp2);
+      }
+      if (std::string log_err; !checkMissingLogEntries(exp2, log_err)) {
+        return emitError(log_err);
       }
     }
     std::vector<std::string> p2_dirty = parseNinjaExplainDirtyOutputs(exp2);

@@ -1445,6 +1445,10 @@ def test_lazy_dirty_build_objs(
             src / "arch_mem.cc",
             '#include "shared.h"\nextern "C" int arch_fn() { return kH + 50; }\n',
         )
+        tc.write_text(
+            src / "space obj.cc",
+            '#include "shared.h"\nextern "C" int space_fn() { return kH + 77; }\n',
+        )
         gen_py = tmp / "gen_hdr.py"
         tc.write_text(
             gen_py,
@@ -1455,6 +1459,15 @@ pathlib.Path(out_h).write_text(f"#pragma once\\ninline constexpr int kGen = {v};
 pathlib.Path(out_cc).write_text(f'extern "C" int gen_fn() {{ return {v}; }}\\n')
 """,
         )
+        gen_space_py = tmp / "gen_space.py"
+        tc.write_text(
+            gen_space_py,
+            """import pathlib, sys
+inp, out_p = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+out_p.parent.mkdir(parents=True, exist_ok=True)
+out_p.write_text(inp.read_text())
+""",
+        )
         tc.write_text(
             out / "build.ninja",
             f"rule cxx\n"
@@ -1463,18 +1476,22 @@ pathlib.Path(out_cc).write_text(f'extern "C" int gen_fn() {{ return {v}; }}\\n')
             f"  deps = gcc\n"
             f"rule gen_pair\n"
             f"  command = {shlex.quote(py)} {shlex.quote(str(gen_py))} $in gen/g.h gen/g.cc\n"
+            f"rule copy_data\n"
+            f"  command = {shlex.quote(py)} {shlex.quote(str(gen_space_py))} $in $out\n"
             f"rule ar_static\n"
             f"  command = ar rcs $out $in\n"
             f"rule link\n"
             f"  command = touch LINK_WAS_RUN && exit 99\n"
             f"build gen/g.h gen/g.cc: gen_pair ../src/schema.txt\n"
-            f"build obj/hot.o: cxx ../src/hot.cc | gen/g.h\n"
+            f"build gen/valid/History$ With$ Space: copy_data ../src/schema.txt\n"
+            f"build obj/hot.o: cxx ../src/hot.cc | gen/g.h gen/valid/History$ With$ Space\n"
             f"build obj/cold.o: cxx ../src/cold.cc\n"
             f"build obj/direct.o: cxx ../src/direct.cc\n"
             f"build obj/arch_mem.o: cxx ../src/arch_mem.cc\n"
+            f"build obj/space$ obj.o: cxx ../src/space$ obj.cc\n"
             f"build obj/libnonthin.a: ar_static obj/arch_mem.o\n"
             f"build obj/gen.o: cxx gen/g.cc\n"
-            f"build ./my_app: link obj/hot.o obj/cold.o obj/direct.o obj/libnonthin.a obj/gen.o\n",
+            f"build ./my_app: link obj/hot.o obj/cold.o obj/direct.o obj/space$ obj.o obj/libnonthin.a obj/gen.o\n",
         )
 
         # Initial full build-objs creates all objects and generated files.
@@ -1488,20 +1505,23 @@ pathlib.Path(out_cc).write_text(f'extern "C" int gen_fn() {{ return {v}; }}\\n')
         assert j0["ok"] is True, j0
 
         ws = tmp / "app.warmset"
-        ws.write_text("LLVMWS01\nM obj/hot.o#0\n")
+        ws.write_text("LLVMWS01\nM obj/hot.o#0\nM obj/space obj.o#0\n")
 
         mt_hot = (out / "obj/hot.o").stat().st_mtime_ns
         mt_cold = (out / "obj/cold.o").stat().st_mtime_ns
         mt_direct = (out / "obj/direct.o").stat().st_mtime_ns
         mt_arch = (out / "obj/libnonthin.a").stat().st_mtime_ns
         mt_gen = (out / "obj/gen.o").stat().st_mtime_ns
+        mt_space_obj = (out / "obj/space obj.o").stat().st_mtime_ns
+        mt_hist = (out / "gen/valid/History With Space").stat().st_mtime_ns
 
-        # Edit shared.h (dirties hot.o + cold.o + arch_mem.o/libnonthin.a), schema.txt (dirties gen/g.h, gen/g.cc -> gen.o + hot.o),
+        # Edit shared.h (dirties hot.o + cold.o + space obj.o + arch_mem.o/libnonthin.a),
+        # schema.txt (dirties gen/g.h, gen/g.cc, gen/valid/History With Space -> gen.o + hot.o),
         # and direct.cc (directly edited -> must promote to D_hot!).
         tc.write_text(hdr, "#pragma once\ninline constexpr int kH = 2;\n")
         tc.write_text(schema, "20\n")
         tc.write_text(src / "direct.cc", 'extern "C" int direct_fn() { return 2; }\n')
-        ref = max(mt_hot, mt_cold, mt_direct, mt_arch, mt_gen)
+        ref = max(mt_hot, mt_cold, mt_direct, mt_arch, mt_gen, mt_space_obj, mt_hist)
         ensure_newer_present(hdr, ref)
         ensure_newer_present(schema, ref)
         ensure_newer_present(src / "direct.cc", ref)
@@ -1524,10 +1544,12 @@ pathlib.Path(out_cc).write_text(f'extern "C" int gen_fn() {{ return {v}; }}\\n')
             ).stdout
         )
         assert j1["ok"] is True and j1["lazy_dirty"] is True, j1
-        assert j1["phase1_codegen_targets"] >= 1, j1
-        assert j1["hot_objs"] == 4 and j1["lazy_objs"] == 1, j1
+        assert j1["phase1_codegen_targets"] >= 2, j1
+        assert j1["hot_objs"] == 5 and j1["lazy_objs"] == 1, j1
         assert (out / "obj/hot.o").stat().st_mtime_ns > mt_hot
         assert (out / "obj/direct.o").stat().st_mtime_ns > mt_direct
+        assert (out / "obj/space obj.o").stat().st_mtime_ns > mt_space_obj, "space-in-path hot obj must rebuild"
+        assert (out / "gen/valid/History With Space").stat().st_mtime_ns > mt_hist, "space-in-path codegen output must rebuild"
         assert (out / "obj/libnonthin.a").stat().st_mtime_ns > mt_arch, "non-thin archive must rebuild in D_hot"
         assert (out / "obj/gen.o").stat().st_mtime_ns > mt_gen
         assert (out / "obj/cold.o").stat().st_mtime_ns == mt_cold, "cold.o should have been deferred!"
@@ -1590,7 +1612,7 @@ pathlib.Path(out_cc).write_text(f'extern "C" int gen_fn() {{ return {v}; }}\\n')
                     env=env_dl,
                 ).stdout
             )
-            assert j3["ok"] is True and j3["hot_objs"] == 2 and j3["lazy_objs"] == 1, j3
+            assert j3["ok"] is True and j3["hot_objs"] == 3 and j3["lazy_objs"] == 1, j3
             assert not ninja_deps.exists(), "must not create permanent .ninja_deps in out_dir"
             assert not list(out.glob(".llvmvm_deps_*")), "stray .llvmvm_deps_* dir left behind"
             assert not list(out.glob("llvmvm_exp_*.ninja")), "stray explain wrapper left behind"
