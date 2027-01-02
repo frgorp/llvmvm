@@ -229,7 +229,7 @@ Direct launcher invocations (such as `chrome-vm --enable-features=VerticalTabs`)
 
 ## FR-013: Fast Interactive `-O0` Compile-and-Swap & `prewarm-pch` Presets
 
-- **Status:** Open
+- **Status:** Done
 - **Priority:** Medium
 
 ### Problem
@@ -242,3 +242,24 @@ Interactive UI/Views C++ files (e.g., `browser_view_tabbed_layout_impl.cc`) take
 ### Acceptance Criteria
 - `prewarm-pch --for-swap` produces a 100% cache hit for subsequent `compile-and-swap` runs, and `--opt=0` cuts interactive UI TU compile latency cleanly without breaking hotswap ABI checks.
 - `merge-warmsets` deduplicates modules/symbols deterministically with unit/integration coverage.
+
+---
+
+## FR-014: 2 MiB Hugepage JIT Slabs & Contiguous Metadata/String Bump Arenas
+
+- **Status:** Open
+- **Priority:** High
+
+### Problem
+Gen-1 JIT code and data already use 2 MiB per-protection `memfd` bump slabs, cutting VMAs by ~80×, but:
+1. Those 2 MiB RX code slabs are still mapped on regular 4 KiB pages (~400–600 MiB of JITted Chromium code = ~100k–150k 4 KiB iTLB/page-table entries, increasing iTLB misses during execution and page-table copy cost on `fork()`).
+2. Loading 16k+ modules during `preloadWarmset()` still performs tens of thousands of tiny heap allocations (`std::string`, symbol entries, transient ELF/cache buffers) fragmented across glibc's heap instead of packed COW-friendly bump arenas.
+
+### Proposed Design
+1. **2 MiB Hugepage backing for JIT slabs:** Ensure 2 MiB alignment on `VMArena` gen-1 slabs and apply `madvise(..., MADV_HUGEPAGE)` (and optional `--hugepages` / `LLVMVM_HUGEPAGES=0` toggle, gracefully falling back if kernel THP is unavailable) on RX/RO/RW slabs (or `memfd` shmem hugepages / anonymous dual-mapped hugepages where supported).
+2. **Contiguous string & metadata bump arenas:** Back `SymbolRegistry` symbol strings and read-mostly per-module JIT metadata with monotonic page-aligned bump arenas (`BumpArena`) so 16k-module warmset metadata packs densely onto shared COW pages with zero per-string `malloc` overhead.
+3. **Reusable thread-local scratch buffers:** Reuse per-worker scratch buffers during parallel `preloadWarmset()` / `ObjectCache` reads and ELF normalization to cut transient allocator churn.
+
+### Acceptance Criteria
+- Measurable reduction in `preloadWarmset()` latency, `browser_tests` per-test runtime / iTLB misses, or RSS under 16-way parallel execution with zero functional regressions.
+- Unit/integration test covering `BumpArena` alignment/growth and hugepage slab allocation/fallback + fork COW safety.

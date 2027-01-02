@@ -584,7 +584,8 @@ exec "{Path(ninja_dir) / 'ninja'}" -C "$out" "$@"
         assert proc.returncode == 0, f"Process exited rc={proc.returncode}\nstderr={err}"
         test_standalone_compile(bins, ninja_dir)
         test_overlay_and_shared_pch(bins, ninja_dir)
-        print("PASS: m2_compile_and_swap (parallel 3-file, PCH cold/warm/header-invalidation, --opt=0 --no-pch, --build-cmd, --ninja, standalone compile, overlay-dir, shared PCH + prewarm-pch OK)")
+        test_merge_warmsets(bins)
+        print("PASS: m2_compile_and_swap (parallel 3-file, PCH cold/warm/header-invalidation, --opt=0 --no-pch, --build-cmd, --ninja, standalone compile, overlay-dir, shared PCH + prewarm-pch --for-swap --opt=0, merge-warmsets OK)")
         return 0
     finally:
         if proc is not None and proc.poll() is None:
@@ -790,7 +791,102 @@ def test_overlay_and_shared_pch(bins: tc.BuildBins, ninja_dir: str | None) -> No
             )
             assert r_bad.returncode != 0, f"expected mutual exclusion failure for {bad_flags}"
 
-        print("Overlay (--overlay-dir / env) + shared canonical PCH + prewarm-pch OK")
+        # 6. FR-013: `prewarm-pch --for-swap --opt=0` produces exact same PCH key as `compile-and-swap --opt=0`.
+        # Reset hdr mtime from step 4's future timestamp so PCH freshness checks run normally.
+        os.utime(hdr, None)
+        pch_swap_dir = tmp / "pch_for_swap"
+        j_pws = json.loads(
+            tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "prewarm-pch",
+                    "--out-dir", str(out), "--pch-dir", str(pch_swap_dir),
+                    "--for-swap", "--opt=0", "--json",
+                    str(sib_b),
+                ],
+                env=env,
+            ).stdout
+        )
+        assert j_pws["ok"] is True and j_pws["warmed"] == 1, j_pws
+        # Compile via `compile --no-split-lto --opt=0` (same options as `compile-and-swap --opt=0`)
+        # and verify direct PCH hit on the prewarmed key!
+        j_sw_hit = json.loads(
+            tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "compile",
+                    "--out-dir", str(out), "--out-obj-dir", str(tmp / "sw_stage"),
+                    "--pch-dir", str(pch_swap_dir), "--no-split-lto", "--opt=0", "--json",
+                    str(sib_b),
+                ],
+                env=env,
+            ).stdout
+        )
+        assert j_sw_hit["ok"] is True and j_sw_hit["files"][0]["pch"] == "hit", j_sw_hit
+
+        # Also test live `compile-and-swap --opt=0` hits the exact `--for-swap --opt=0` PCH.
+        j_pws2 = json.loads(
+            tc.run_cmd(
+                [
+                    str(bins.llvmvm_ctl), "prewarm-pch",
+                    "--out-dir", str(out), "--pch-dir", str(pch_swap_dir),
+                    "--for-swap", "--opt=0", "--json",
+                    str(sib_a),
+                ],
+                env=env,
+            ).stdout
+        )
+        assert j_pws2["ok"] is True and j_pws2["hits"] == 1 and j_pws2["warmed"] == 0, j_pws2
+
+        print("Overlay (--overlay-dir / env) + shared canonical PCH + prewarm-pch (--for-swap --opt=0) OK")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_merge_warmsets(bins: tc.BuildBins) -> None:
+    """Tests FR-013 `llvmvm-ctl merge-warmsets` dedup, directory expansion, and error handling."""
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m2_merge_ws_"))
+    try:
+        ws_dir = tmp / "ws"
+        ws_dir.mkdir()
+        (ws_dir / "browser_1.warmset").write_text(
+            "LLVMWS01\n# comment\nM obj/base.o#0\nM obj/net.o#0\nS main\nS foo\n"
+        )
+        (ws_dir / "renderer_2.warmset").write_text(
+            "LLVMWS01\r\nM obj/net.o#0\r\nM obj/blink.o#0\r\nS foo\r\nS bar\r\n"
+        )
+        (ws_dir / ".hidden.warmset").write_text("INVALID\n")
+        extra = tmp / "extra.warmset"
+        extra.write_text("LLVMWS01\nM obj/blink.o#0\nM obj/gpu.o#0\nS baz\n")
+        merged = tmp / "out" / "merged.warmset"
+
+        jm = json.loads(
+            tc.run_cmd(
+                [str(bins.llvmvm_ctl), "merge-warmsets", str(merged), str(ws_dir), str(extra), "--json"]
+            ).stdout
+        )
+        assert jm["ok"] is True and jm["input_files"] == 3, jm
+        assert jm["modules"] == 4 and jm["duplicate_modules"] == 2, jm
+        assert jm["symbols"] == 4 and jm["duplicate_symbols"] == 1, jm
+        assert merged.read_text() == (
+            "LLVMWS01\n"
+            "M obj/base.o#0\n"
+            "M obj/net.o#0\n"
+            "M obj/blink.o#0\n"
+            "M obj/gpu.o#0\n"
+            "S main\n"
+            "S foo\n"
+            "S bar\n"
+            "S baz\n"
+        )
+
+        # Invalid header fails cleanly.
+        bad = tmp / "bad.warmset"
+        bad.write_text("NOT_A_WARMSET\n")
+        r_bad = tc.run_cmd(
+            [str(bins.llvmvm_ctl), "merge-warmsets", str(tmp / "x.warmset"), str(bad)],
+            check=False,
+        )
+        assert r_bad.returncode != 0
+        print("merge-warmsets dedup + dir expansion + error handling OK")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

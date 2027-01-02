@@ -65,6 +65,9 @@ void printUsage() {
       << "      Symbolize one or more JIT slab addresses against a live process's address table.\n\n"
       << "  warmset-preload <pid> <warmset_file...> [--timeout <ms>] [--json]\n"
       << "      Incrementally preload one or more warmset files into a live process/zygote.\n\n"
+      << "  merge-warmsets <out.warmset> <in1.warmset | dir> [...] [--json]\n"
+      << "      Deterministically merge and deduplicate LLVMWS01 warmset files (or directories\n"
+      << "      containing *.warmset files) into a single canonical warmset file.\n\n"
       << "  swap [--pid <pid> | --role <browser|renderer|gpu|utility|zygote|standalone|all>]\n"
       << "       [--session <id>] [--module <id> ...] [--sub-module <N>] [--tier <0|1>]\n"
       << "       [--codegen-opt=<0|1|2>] [--no-parallel] [--timeout <ms>]\n"
@@ -109,11 +112,12 @@ void printUsage() {
       << "      --no-split-lto to strip it, or --out-obj-dir <dir> to emit objects under a separate\n"
       << "      directory (preserving relative object paths).\n\n"
       << "  prewarm-pch [--out-dir <out/LlvmVm>] [--pch-dir <dir>] [--jobs <N> | -j <N>]\n"
-      << "       [--opt=<0|1|2|3>] [--no-debug | --keep-debug] [--keep-plugins]\n"
+      << "       [--for-swap] [--opt=<0|1|2|3>] [--no-debug | --keep-debug] [--keep-plugins]\n"
       << "       [--keep-split-lto | --no-split-lto] [--keep-sanitizers] [--keep-warnings]\n"
       << "       [--extra-flag <flag>] [--json] <file.cc> [...]\n"
       << "      Pre-build canonicalized shared auto-preamble PCHs in parallel ahead of edits.\n"
-      << "      Deduplicates identical preambles across files before compiling.\n\n"
+      << "      Deduplicates identical preambles across files before compiling. Pass --for-swap\n"
+      << "      to match `compile-and-swap` defaults (--no-split-lto).\n\n"
       << "  compile-and-swap [--pid <pid> | --role <role|all>] [--session <id>]\n"
       << "       [--out-dir <out/LlvmVm>] [--module <id> ...] [--sub-module <N>] [--tier <0|1>]\n"
       << "       [--local | --ninja | --build-cmd <cmd>] [--jobs <N> | -j <N>]\n"
@@ -4294,6 +4298,152 @@ int cmdWarmsetPreload(const std::vector<std::string>& args) {
   return ok ? 0 : 1;
 }
 
+int cmdMergeWarmsets(const std::vector<std::string>& args) {
+  bool json_output = false;
+  std::vector<std::string> positional;
+
+  for (const auto& a : args) {
+    if (a == "--json") {
+      json_output = true;
+    } else if (a == "-h" || a == "--help") {
+      printUsage();
+      return 0;
+    } else if (a.starts_with("-")) {
+      std::cerr << "Error: unknown option '" << a << "' for merge-warmsets.\n";
+      return 1;
+    } else {
+      positional.push_back(a);
+    }
+  }
+
+  auto emitError = [&](const std::string& msg) -> int {
+    if (json_output) {
+      json::Value o = json::Value::object();
+      o["ok"] = false;
+      o["error"] = msg;
+      std::cout << json::dump(o, 2) << "\n";
+    } else {
+      std::cerr << "Error: " << msg << "\n";
+    }
+    return 1;
+  };
+
+  if (positional.size() < 2) {
+    return emitError("merge-warmsets requires <out.warmset> <in1.warmset | dir> [...].");
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const fs::path out_path(positional[0]);
+  std::vector<std::string> input_files;
+  std::error_code ec;
+
+  for (size_t i = 1; i < positional.size(); ++i) {
+    fs::path p(positional[i]);
+    if (fs::is_directory(p, ec)) {
+      std::vector<std::string> dir_files;
+      for (const auto& entry : fs::directory_iterator(p, ec)) {
+        if (ec) break;
+        std::error_code fec;
+        if (!entry.is_regular_file(fec)) continue;
+        std::string fname = entry.path().filename().string();
+        if (fname.empty() || fname[0] == '.' || !fname.ends_with(".warmset")) continue;
+        dir_files.push_back(entry.path().string());
+      }
+      std::sort(dir_files.begin(), dir_files.end());
+      input_files.insert(input_files.end(), dir_files.begin(), dir_files.end());
+    } else if (fs::is_regular_file(p, ec)) {
+      input_files.push_back(p.string());
+    } else {
+      return emitError("warmset input not found: '" + positional[i] + "'");
+    }
+  }
+
+  if (input_files.empty()) {
+    return emitError("no *.warmset input files found.");
+  }
+
+  std::vector<std::string> merged_modules;
+  std::vector<std::string> merged_symbols;
+  std::unordered_set<std::string> seen_modules;
+  std::unordered_set<std::string> seen_symbols;
+  uint64_t dup_modules = 0;
+  uint64_t dup_symbols = 0;
+
+  for (const auto& path : input_files) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return emitError("failed to open warmset file '" + path + "'");
+    bool saw_header = false;
+    std::string line;
+    while (std::getline(in, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.empty() || line[0] == '#') continue;
+      if (!saw_header) {
+        if (line != "LLVMWS01") {
+          return emitError("invalid warmset header in '" + path + "' (expected LLVMWS01)");
+        }
+        saw_header = true;
+      } else if (line.size() > 2 && line.starts_with("M ")) {
+        std::string id = line.substr(2);
+        if (seen_modules.insert(id).second) merged_modules.push_back(std::move(id));
+        else ++dup_modules;
+      } else if (line.size() > 2 && line.starts_with("S ")) {
+        std::string sym = line.substr(2);
+        if (seen_symbols.insert(sym).second) merged_symbols.push_back(std::move(sym));
+        else ++dup_symbols;
+      }
+    }
+    if (in.bad()) return emitError("failed reading warmset file '" + path + "'");
+    if (!saw_header) return emitError("empty warmset file '" + path + "'");
+  }
+
+  if (out_path.has_parent_path()) {
+    fs::create_directories(out_path.parent_path(), ec);
+    if (ec) {
+      return emitError("failed to create output directory '" + out_path.parent_path().string() +
+                       "': " + ec.message());
+    }
+  }
+
+  const std::string tmp_path = out_path.string() + ".tmp." + std::to_string(getpid());
+  std::string payload;
+  payload.reserve(16 + (merged_modules.size() + merged_symbols.size()) * 48);
+  payload.append("LLVMWS01\n");
+  for (const auto& id : merged_modules) payload.append("M ").append(id).push_back('\n');
+  for (const auto& sym : merged_symbols) payload.append("S ").append(sym).push_back('\n');
+
+  if (!writeStringToFile(tmp_path, payload)) {
+    fs::remove(tmp_path, ec);
+    return emitError("failed to write temporary warmset file '" + tmp_path + "'");
+  }
+  fs::rename(tmp_path, out_path, ec);
+  if (ec) {
+    fs::remove(tmp_path, ec);
+    return emitError("failed to publish warmset file '" + out_path.string() +
+                     "': " + ec.message());
+  }
+
+  const double elapsed_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  if (json_output) {
+    json::Value o = json::Value::object();
+    o["ok"] = true;
+    o["output"] = out_path.string();
+    o["input_files"] = static_cast<uint64_t>(input_files.size());
+    o["modules"] = static_cast<uint64_t>(merged_modules.size());
+    o["symbols"] = static_cast<uint64_t>(merged_symbols.size());
+    o["duplicate_modules"] = dup_modules;
+    o["duplicate_symbols"] = dup_symbols;
+    o["elapsed_ms"] = std::round(elapsed_ms * 100.0) / 100.0;
+    std::cout << json::dump(o, 2) << "\n";
+  } else {
+    std::cout << "Merged " << input_files.size() << " warmset file(s) -> " << out_path.string()
+              << " (" << merged_modules.size() << " modules, " << merged_symbols.size()
+              << " symbols; deduped " << dup_modules << " modules, " << dup_symbols
+              << " symbols in " << std::fixed << std::setprecision(1) << elapsed_ms << " ms).\n";
+  }
+  return 0;
+}
+
 bool dispatchSwapAgainstTargets(const std::vector<ProcessDescriptor>& targets,
                                 const std::vector<SwapModuleInput>& inputs,
                                 const SwapRpcOptions& opts,
@@ -5088,6 +5238,7 @@ int cmdPrewarmPch(const std::vector<std::string>& args) {
   FastCompileOptions comp_opts;
   comp_opts.use_pch = true;
   std::string out_dir_opt;
+  bool for_swap = false;
   bool user_set_split_lto = false;
   bool json_output = false;
   std::vector<std::string> source_files;
@@ -5096,6 +5247,7 @@ int cmdPrewarmPch(const std::vector<std::string>& args) {
     const std::string& a = args[i];
     if (a == "--out-dir" && i + 1 < args.size()) out_dir_opt = args[++i];
     else if (a.starts_with("--out-dir=")) out_dir_opt = a.substr(10);
+    else if (a == "--for-swap") for_swap = true;
     else if (a == "--json") json_output = true;
     else if (a == "-h" || a == "--help") {
       printUsage();
@@ -5123,8 +5275,8 @@ int cmdPrewarmPch(const std::vector<std::string>& args) {
   if (source_files.empty()) {
     return emitError("prewarm-pch requires at least one source file path.");
   }
-  // Match `compile` default (preserve -fsplit-lto-unit unless --no-split-lto is passed).
-  if (!user_set_split_lto) comp_opts.strip_split_lto = false;
+  // Match `compile-and-swap` (--no-split-lto) when --for-swap is given; otherwise match `compile`.
+  if (!user_set_split_lto) comp_opts.strip_split_lto = for_swap;
   comp_opts.use_pch = true;
 
   const fs::path out_dir = out_dir_opt.empty() ? fs::path("out/LlvmVm") : fs::path(out_dir_opt);
@@ -5793,6 +5945,7 @@ int main(int argc, char** argv) {
   if (cmd == "inspect") return cmdInspect(args);
   if (cmd == "symbolize") return cmdSymbolize(args);
   if (cmd == "warmset-preload") return cmdWarmsetPreload(args);
+  if (cmd == "merge-warmsets") return cmdMergeWarmsets(args);
   if (cmd == "swap") return cmdSwap(args);
   if (cmd == "build-objs") return cmdBuildObjs(args);
   if (cmd == "compile") return cmdCompile(args);
