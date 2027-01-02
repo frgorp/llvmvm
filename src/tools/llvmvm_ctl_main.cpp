@@ -3342,6 +3342,172 @@ std::string escapeNinjaPath(std::string_view p) {
   return out;
 }
 
+size_t findUnescapedColon(std::string_view line) {
+  for (size_t i = 0; i < line.size(); ++i) {
+    if (line[i] == '$' && i + 1 < line.size()) {
+      ++i;
+      continue;
+    }
+    if (line[i] == ':') return i;
+  }
+  return std::string_view::npos;
+}
+
+void scanNinjaFileForExplicitInputs(
+    const fs::path& ninja_path,
+    const std::unordered_set<std::string>& wanted,
+    std::unordered_map<std::string, std::vector<std::string>>& result,
+    std::mutex* mu = nullptr) {
+  std::vector<std::string> lines;
+  if (!readNinjaLogicalLines(ninja_path, lines)) return;
+  for (const auto& line : lines) {
+    if (!line.starts_with("build ")) continue;
+    size_t colon = findUnescapedColon(line);
+    if (colon == std::string_view::npos || colon <= 6) continue;
+    std::string_view lhs(line.data() + 6, colon - 6);
+    auto lhs_toks = splitNinjaRawTokens(lhs);
+    std::vector<std::string> matched_outs;
+    for (const auto& rt : lhs_toks) {
+      if (rt == "||" || rt == "|@") break;
+      if (rt == "|") continue;
+      if (ninjaTokenHasVarRef(rt)) continue;
+      std::string u = normalizeNinjaRelPath(unescapeNinjaToken(rt));
+      if (!u.empty() && wanted.contains(u)) matched_outs.push_back(std::move(u));
+    }
+    if (matched_outs.empty()) continue;
+
+    std::string_view rhs(line.data() + colon + 1, line.size() - colon - 1);
+    auto rhs_toks = splitNinjaRawTokens(rhs);
+    if (rhs_toks.empty()) continue;
+    std::vector<std::string> inps;
+    bool has_var = false;
+    for (size_t k = 1; k < rhs_toks.size(); ++k) {
+      const auto& rt = rhs_toks[k];
+      if (rt == "|" || rt == "||" || rt == "|@") break;
+      if (ninjaTokenHasVarRef(rt)) {
+        has_var = true;
+        break;
+      }
+      std::string u = normalizeNinjaRelPath(unescapeNinjaToken(rt));
+      if (!u.empty()) inps.push_back(std::move(u));
+    }
+    if (has_var || inps.empty()) continue;
+    if (mu) {
+      std::lock_guard<std::mutex> lk(*mu);
+      for (const auto& o : matched_outs) result.try_emplace(o, inps);
+    } else {
+      for (const auto& o : matched_outs) result.try_emplace(o, inps);
+    }
+  }
+}
+
+// Fast direct subninja resolver for explicit build inputs (avoids loading the full Ninja graph
+// via `ninja -t query`, falling back to `queryNinjaExplicitInputs` only for unresolved targets).
+std::unordered_map<std::string, std::vector<std::string>> queryExplicitInputsFast(
+    const fs::path& abs_out,
+    const std::string& wrapper_name,
+    const std::string& ninja_tool,
+    const std::vector<std::string>& query_targets) {
+  std::unordered_map<std::string, std::vector<std::string>> result;
+  if (query_targets.empty()) return result;
+  std::unordered_set<std::string> wanted(query_targets.begin(), query_targets.end());
+  std::unordered_set<std::string> scanned_files;
+  std::error_code ec;
+
+  // Tier 1: Direct GN-layout `<dir>.ninja` walk-up + root `build.ninja`.
+  std::vector<fs::path> tier1_files;
+  auto addTier1 = [&](const fs::path& p) {
+    std::string key = p.lexically_normal().string();
+    if (scanned_files.insert(key).second && fs::is_regular_file(p, ec)) {
+      tier1_files.push_back(p);
+    }
+  };
+  addTier1(abs_out / "build.ninja");
+  for (const auto& t : wanted) {
+    fs::path dir = fs::path(t).parent_path();
+    while (!dir.empty()) {
+      std::string dstr = dir.generic_string();
+      if (dstr.empty() || dstr == ".") break;
+      addTier1(abs_out / (dstr + ".ninja"));
+      fs::path parent = dir.parent_path();
+      if (parent == dir) break;
+      dir = std::move(parent);
+    }
+  }
+  for (const auto& f : tier1_files) {
+    scanNinjaFileForExplicitInputs(f, wanted, result);
+  }
+
+  std::unordered_set<std::string> remaining;
+  for (const auto& t : wanted) {
+    if (!result.contains(t)) remaining.insert(t);
+  }
+
+  // Tier 2: Parallel scan over remaining subninjas referenced from `build.ninja`.
+  if (!remaining.empty()) {
+    std::vector<fs::path> queue;
+    std::unordered_set<std::string> visited_sub;
+    auto enqueueSub = [&](const fs::path& p) {
+      std::string key = p.lexically_normal().string();
+      if (visited_sub.insert(key).second && fs::is_regular_file(p, ec)) {
+        queue.push_back(p);
+      }
+    };
+    enqueueSub(abs_out / "build.ninja");
+    std::vector<fs::path> to_scan;
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+      fs::path cur = queue[qi];
+      if (!scanned_files.contains(cur.lexically_normal().string())) {
+        to_scan.push_back(cur);
+      }
+      std::ifstream in(cur);
+      std::string line;
+      while (std::getline(in, line)) {
+        if (!line.starts_with("subninja ")) continue;
+        std::string_view rest = trim(std::string_view(line).substr(9));
+        if (rest.empty()) continue;
+        std::string rel = normalizeNinjaRelPath(unescapeNinjaToken(rest));
+        if (rel.empty() || rel.starts_with(".llvmvm_nolink_cache/")) continue;
+        enqueueSub(abs_out / rel);
+      }
+    }
+
+    if (!to_scan.empty()) {
+      const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+      const size_t nthreads = std::min<size_t>({to_scan.size(), hw, size_t{16}});
+      std::atomic<size_t> next_i{0};
+      std::mutex mu;
+      auto worker = [&]() {
+        while (true) {
+          size_t idx = next_i.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= to_scan.size()) break;
+          scanNinjaFileForExplicitInputs(to_scan[idx], remaining, result, &mu);
+        }
+      };
+      if (nthreads > 1) {
+        std::vector<std::thread> threads;
+        threads.reserve(nthreads);
+        for (size_t t = 0; t < nthreads; ++t) threads.emplace_back(worker);
+        for (auto& th : threads) th.join();
+      } else {
+        worker();
+      }
+    }
+  }
+
+  // Tier 3: Fall back to `ninja -t query` only for targets still unresolved.
+  std::vector<std::string> still_missing;
+  for (const auto& t : remaining) {
+    if (!result.contains(t)) still_missing.push_back(t);
+  }
+  if (!still_missing.empty() && !ninja_tool.empty()) {
+    std::sort(still_missing.begin(), still_missing.end());
+    auto fb = queryNinjaExplicitInputs(abs_out, wrapper_name, ninja_tool, still_missing);
+    for (auto& [k, v] : fb) result.try_emplace(k, std::move(v));
+  }
+  return result;
+}
+
 bool writeChunkedPhonyWrapper(const fs::path& dst,
                               const std::string& subninja_rel,
                               const std::string& phony_name,
@@ -3420,6 +3586,63 @@ bool writeDirtyObjsTsvAtomic(const fs::path& dst, std::string_view content) {
     return false;
   }
   return true;
+}
+
+bool loadNonThinArchivesCache(
+    const fs::path& cache_file,
+    std::unordered_map<std::string, std::vector<std::string>>& out_map) {
+  std::ifstream in(cache_file, std::ios::binary);
+  if (!in) return false;
+  std::string line;
+  if (!std::getline(in, line)) return false;
+  if (!line.empty() && line.back() == '\r') line.pop_back();
+  if (line != "# llvmvm-nta-v1") return false;
+  out_map.clear();
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    size_t pos = 0;
+    size_t tab = line.find('\t');
+    std::string ar = (tab == std::string::npos) ? line : line.substr(0, tab);
+    if (ar.empty()) continue;
+    std::vector<std::string> members;
+    if (tab != std::string::npos) {
+      pos = tab + 1;
+      while (pos <= line.size()) {
+        size_t next = line.find('\t', pos);
+        std::string_view part = (next == std::string::npos)
+                                    ? std::string_view(line).substr(pos)
+                                    : std::string_view(line).substr(pos, next - pos);
+        if (!part.empty()) members.emplace_back(part);
+        if (next == std::string::npos) break;
+        pos = next + 1;
+      }
+    }
+    out_map[std::move(ar)] = std::move(members);
+  }
+  return true;
+}
+
+bool saveNonThinArchivesCache(
+    const fs::path& cache_file,
+    const std::unordered_map<std::string, std::vector<std::string>>& ar_map) {
+  std::vector<std::string> keys;
+  keys.reserve(ar_map.size());
+  for (const auto& [k, _] : ar_map) keys.push_back(k);
+  std::sort(keys.begin(), keys.end());
+  std::string content = "# llvmvm-nta-v1\n";
+  for (const auto& k : keys) {
+    content.append(k);
+    auto it = ar_map.find(k);
+    if (it != ar_map.end()) {
+      for (const auto& m : it->second) {
+        content.push_back('\t');
+        content.append(m);
+      }
+    }
+    content.push_back('\n');
+  }
+  return writeDirtyObjsTsvAtomic(cache_file, content);
 }
 
 bool isSafeRelativeSubpath(const fs::path& p) {
@@ -3780,6 +4003,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
   const bool persistent_cache = use_shadow_cache && !keep_ninja_file;
   std::string wrapper_name;
   fs::path wrapper_path;
+  fs::path cache_entry_dir;
   NoLinkCacheMeta meta;
   bool shadow_cache_hit = false;
   double shadow_ms = 0.0;
@@ -3901,7 +4125,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     const std::string entry_name = safe_name + "_" + sha256Hex(key_seed).substr(0, 16);
     const std::string cache_rel_dir = ".llvmvm_nolink_cache/" + entry_name;
     const fs::path cache_root = abs_out / ".llvmvm_nolink_cache";
-    const fs::path cache_entry_dir = cache_root / entry_name;
+    cache_entry_dir = cache_root / entry_name;
     wrapper_name = cache_rel_dir + "/wrapper.ninja";
     wrapper_path = cache_entry_dir / "wrapper.ninja";
 
@@ -3935,6 +4159,7 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       std::vector<std::string> exec_basenames;
       std::vector<std::string> touched_files;
       fs::remove(cache_entry_dir / "meta.json", ec);
+      fs::remove(cache_entry_dir / "non_thin_archives.tsv", ec);
       fs::remove_all(cache_entry_dir / "shadow", ec);
 
       if (skip_host_generators) {
@@ -4060,7 +4285,12 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
 
   double build_ms = 0.0;
   double lazy_phase1_ms = 0.0;
+  double p1_explain_ms = 0.0;
+  double p1_build_ms = 0.0;
   double lazy_split_ms = 0.0;
+  double split_archive_ms = 0.0;
+  double split_source_ms = 0.0;
+  double split_warmset_ms = 0.0;
   uint64_t phase1_codegen_count = 0;
   uint64_t phase1_iters = 0;
   uint64_t restat_unchanged_count = 0;
@@ -4236,6 +4466,8 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
 
     const auto t_p1 = std::chrono::steady_clock::now();
     int erc1 = runExplain(exp1, exp1_used_file, exp1_file_exists, exp1_stdout);
+    const double exp1_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p1).count();
     if (erc1 != 0) {
       return emitError("build-objs explain failed (exit " + std::to_string(erc1) + "):\n" +
                        (exp1_stdout.empty() ? exp1 : exp1_stdout));
@@ -4260,9 +4492,8 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       if (!writeDirtyListFile(list_objs)) return 1;
     }
     if (lazy_dirty) {
-      lazy_phase1_ms =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p1)
-              .count();
+      lazy_phase1_ms = exp1_ms;
+      p1_explain_ms = exp1_ms;
     }
   }
 
@@ -4363,7 +4594,11 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       for (size_t iter = 0; iter < max_p1_iters; ++iter) {
         built_last_iter = false;
         if (iter > 0) {
+          const auto t_ex = std::chrono::steady_clock::now();
           int erc = runExplain(exp_cur, exp_cur_used_file, exp_cur_file_exists, exp_cur_stdout);
+          p1_explain_ms +=
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ex)
+                  .count();
           if (erc != 0) {
             return emitError("lazy-dirty Phase 1 explain failed (iter " +
                              std::to_string(iter + 1) + ", exit " + std::to_string(erc) + "):\n" +
@@ -4417,8 +4652,12 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
                     << p1_targets.size() << " codegen/data output(s)...\n";
         }
         std::string p1_out;
+        const auto t_pb = std::chrono::steady_clock::now();
         int p1_rc = json_output ? runShellCommandInDir(run_cwd, p1_cmd, p1_out)
                                 : runShellCommandStreaming(run_cwd, p1_cmd);
+        p1_build_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pb)
+                .count();
         if (!mergeNinjaLogAfterBuild(ninja_log_snap)) {
           return emitError("failed to merge '.ninja_log' after lazy-dirty Phase 1");
         }
@@ -4463,7 +4702,11 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
               .count();
 
       if (!dry_run && built_last_iter) {
+        const auto t_ex2 = std::chrono::steady_clock::now();
         int erc2 = runExplain(exp_cur, exp_cur_used_file, exp_cur_file_exists, exp_cur_stdout);
+        p1_explain_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ex2)
+                .count();
         if (erc2 != 0) {
           return emitError("lazy-dirty Phase 2 explain failed (exit " + std::to_string(erc2) +
                            "):\n" + (exp_cur_stdout.empty() ? exp_cur : exp_cur_stdout));
@@ -4513,6 +4756,8 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
         o["restat_unchanged_targets"] = restat_unchanged_count;
         o["dirty_objs_total"] = dirty_objs_total;
         o["lazy_phase1_ms"] = std::round(lazy_phase1_ms * 100.0) / 100.0;
+        o["p1_explain_ms"] = std::round(p1_explain_ms * 100.0) / 100.0;
+        o["p1_build_ms"] = std::round(p1_build_ms * 100.0) / 100.0;
         if (!dirty_list_path.empty()) {
           o["dirty_list_path"] = dirty_list_path;
           o["dirty_list_count"] = dirty_list_count;
@@ -4528,21 +4773,24 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
     }
 
     const auto t_split = std::chrono::steady_clock::now();
+    const auto t_ar = std::chrono::steady_clock::now();
 
     // Any dirty non-thin archive promotes both its member objects and the archive itself to D_hot.
     std::unordered_set<std::string> non_thin_members;
     std::vector<std::string> non_thin_archives;
     std::unordered_set<std::string> seen_nt_ar;
+    std::vector<std::string> direct_nt_ar;
     for (const auto& ar : dirty_archives) {
       fs::path ar_path = abs_out / ar;
       if (fs::exists(ar_path, ec) && !isThinArchiveFile(ar_path) &&
           seen_nt_ar.insert(ar).second) {
         non_thin_archives.push_back(ar);
+        direct_nt_ar.push_back(ar);
       }
     }
-    if (!non_thin_archives.empty()) {
-      auto ar_inputs = queryNinjaExplicitInputs(abs_out, wrapper_name, introspect_ninja,
-                                                non_thin_archives);
+    if (!direct_nt_ar.empty()) {
+      auto ar_inputs = queryExplicitInputsFast(abs_out, wrapper_name, introspect_ninja,
+                                               direct_nt_ar);
       for (const auto& [ar, inps] : ar_inputs) {
         for (const auto& inp : inps) {
           if (isObjectPath(inp)) non_thin_members.insert(inp);
@@ -4550,44 +4798,67 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       }
     }
     // Under 1-hop explain runners or --input-dirty-list, archives with dirty member objects may
-    // not be listed directly; scan wrapper archives for non-thin archives containing dirty objs.
+    // not be listed directly; reuse cached non-thin archive map under `.llvmvm_nolink_cache/`.
     if ((!explain_cmd.empty() || !input_dirty_list_opt.empty()) && !dirty_objs.empty()) {
       std::unordered_set<std::string> dirty_obj_set(dirty_objs.begin(), dirty_objs.end());
-      std::vector<std::string> candidate_nt_ar;
-      for (const auto& ar : collectArchivePathsFromWrapper(wrapper_path)) {
-        if (seen_nt_ar.contains(ar)) continue;
-        fs::path ar_path = abs_out / ar;
-        if (fs::exists(ar_path, ec) && !isThinArchiveFile(ar_path)) {
-          candidate_nt_ar.push_back(ar);
+      std::unordered_map<std::string, std::vector<std::string>> cached_nt_ar;
+      const fs::path nta_cache_path =
+          cache_entry_dir.empty() ? fs::path{} : (cache_entry_dir / "non_thin_archives.tsv");
+      bool nta_hit = !nta_cache_path.empty() && shadow_cache_hit &&
+                     loadNonThinArchivesCache(nta_cache_path, cached_nt_ar);
+      if (!nta_hit) {
+        std::vector<std::string> candidate_nt_ar;
+        for (const auto& ar : collectArchivePathsFromWrapper(wrapper_path)) {
+          fs::path ar_path = abs_out / ar;
+          if (fs::exists(ar_path, ec) && !isThinArchiveFile(ar_path)) {
+            candidate_nt_ar.push_back(ar);
+          }
         }
+        if (!candidate_nt_ar.empty()) {
+          auto ar_inputs = queryExplicitInputsFast(abs_out, wrapper_name, introspect_ninja,
+                                                   candidate_nt_ar);
+          for (const auto& ar : candidate_nt_ar) {
+            std::vector<std::string> members;
+            if (auto it = ar_inputs.find(ar); it != ar_inputs.end()) {
+              for (const auto& inp : it->second) {
+                if (isObjectPath(inp)) members.push_back(inp);
+              }
+            }
+            cached_nt_ar[ar] = std::move(members);
+          }
+        }
+        if (!nta_cache_path.empty()) (void)saveNonThinArchivesCache(nta_cache_path, cached_nt_ar);
       }
-      if (!candidate_nt_ar.empty()) {
-        auto ar_inputs = queryNinjaExplicitInputs(abs_out, wrapper_name, introspect_ninja,
-                                                  candidate_nt_ar);
-        for (const auto& [ar, inps] : ar_inputs) {
-          bool has_dirty = false;
-          for (const auto& inp : inps) {
-            if (dirty_obj_set.contains(inp)) {
-              has_dirty = true;
-              break;
-            }
+      for (const auto& [ar, members] : cached_nt_ar) {
+        bool has_dirty = false;
+        for (const auto& m : members) {
+          if (dirty_obj_set.contains(m)) {
+            has_dirty = true;
+            break;
           }
-          if (has_dirty) {
-            if (seen_nt_ar.insert(ar).second) non_thin_archives.push_back(ar);
-            for (const auto& inp : inps) {
-              if (isObjectPath(inp)) non_thin_members.insert(inp);
-            }
-          }
+        }
+        if (has_dirty) {
+          if (seen_nt_ar.insert(ar).second) non_thin_archives.push_back(ar);
+          for (const auto& m : members) non_thin_members.insert(m);
         }
       }
     }
+    split_archive_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ar).count();
 
+    const auto t_src = std::chrono::steady_clock::now();
     auto obj_inputs = dirty_objs.empty()
                           ? std::unordered_map<std::string, std::vector<std::string>>{}
-                          : queryNinjaExplicitInputs(abs_out, wrapper_name, introspect_ninja,
-                                                     dirty_objs);
+                          : queryExplicitInputsFast(abs_out, wrapper_name, introspect_ninja,
+                                                    dirty_objs);
+    split_source_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_src).count();
+
+    const auto t_ws = std::chrono::steady_clock::now();
     const std::unordered_set<std::string> warmset_objs =
         loadWarmsetObjPaths(warmset_files, warmset_dirs);
+    split_warmset_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ws).count();
 
     std::vector<std::string> hot_objs;
     struct LazyEntry {
@@ -4846,7 +5117,12 @@ int cmdBuildObjs(const std::vector<std::string>& args) {
       o["lazy_objs"] = lazy_objs_count;
       o["dirty_objs_tsv"] = dirty_tsv_path;
       o["lazy_phase1_ms"] = std::round(lazy_phase1_ms * 100.0) / 100.0;
+      o["p1_explain_ms"] = std::round(p1_explain_ms * 100.0) / 100.0;
+      o["p1_build_ms"] = std::round(p1_build_ms * 100.0) / 100.0;
       o["lazy_split_ms"] = std::round(lazy_split_ms * 100.0) / 100.0;
+      o["split_archive_ms"] = std::round(split_archive_ms * 100.0) / 100.0;
+      o["split_source_ms"] = std::round(split_source_ms * 100.0) / 100.0;
+      o["split_warmset_ms"] = std::round(split_warmset_ms * 100.0) / 100.0;
     }
     if (!dirty_list_path.empty()) {
       o["dirty_list_path"] = dirty_list_path;

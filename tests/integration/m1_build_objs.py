@@ -1952,6 +1952,9 @@ explain_file.write_text("\\n".join(lines) + ("\\n" if lines else ""))
             ).stdout
         )
         assert j2["ok"] is True and j2["hot_objs"] == 2 and j2["lazy_objs"] == 1, j2
+        for k in ("p1_explain_ms", "p1_build_ms", "split_archive_ms", "split_source_ms", "split_warmset_ms"):
+            assert k in j2 and j2[k] >= 0.0, (k, j2)
+        assert list((out / ".llvmvm_nolink_cache").rglob("non_thin_archives.tsv")), "expected cached non_thin_archives.tsv"
         assert (out / "obj/hot.o").stat().st_mtime_ns > mt_hot
         assert (out / "obj/libnonthin.a").stat().st_mtime_ns > mt_arch, "non-thin .a must rebuild via wrapper scan"
         assert (out / "obj/libextra.rlib").stat().st_mtime_ns > mt_rlib, "# extra-hot .rlib must rebuild in Phase 2"
