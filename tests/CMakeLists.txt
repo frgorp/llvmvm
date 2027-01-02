@@ -16,6 +16,11 @@ llvmvm_add_unit_test(test_core_arena
   llvmvm_core
 )
 
+llvmvm_add_unit_test(test_bump_arena
+  unit/test_bump_arena.cpp
+  llvmvm_core
+)
+
 llvmvm_add_unit_test(test_trampoline_metadata
   unit/test_trampoline_metadata.cpp
   llvmvm_hotswap
@@ -101,6 +106,7 @@ llvmvm_add_py_test(m3_zygote_hotswap             integration/m3_zygote_hotswap.p
 llvmvm_add_py_test(m3_overlay_and_warmset        integration/m3_overlay_and_warmset.py        "integration;m3" 120)
 llvmvm_add_py_test(m3_checkpoint_and_launcher    integration/m3_checkpoint_and_launcher.py    "integration;m3" 120)
 llvmvm_add_py_test(m3_jit_symbols                integration/m3_jit_symbols.py                "integration;m3" 120)
+llvmvm_add_py_test(m3_hugepages                  integration/m3_hugepages.py                  "integration;m3" 120)
 
 # M4 Chromium End-to-End Gates
 llvmvm_add_py_test(m4_base_unittests            chrome/m4_base_unittests.py            "chrome;m4" 360)

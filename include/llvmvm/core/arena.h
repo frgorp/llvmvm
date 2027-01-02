@@ -14,6 +14,10 @@ namespace llvmvm {
 // dispatch slots, JIT code, and ROData remain strictly within +-2 GiB.
 class VMArena {
  public:
+  // x86_64 transparent huge page size. The reservation is aligned to it, so allocations with this
+  // alignment can be backed by huge pages.
+  static constexpr size_t kHugePageSize = 2 * 1024 * 1024;
+
   VMArena() = default;
   ~VMArena();
 

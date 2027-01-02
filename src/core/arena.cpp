@@ -66,19 +66,20 @@ Error VMArena::initialize(size_t total_bytes,
         "VMArena sizes invalid: total_bytes must exceed trampoline_bytes + dispatch_bytes");
   }
 
-  // Reserve contiguous PROT_NONE VA space with zero upfront physical page allocation.
-  void* mem = ::mmap(nullptr,
-                     aligned_total,
-                     PROT_NONE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-                     -1,
-                     0);
+  // Reserve contiguous PROT_NONE VA space with zero upfront physical page allocation, then trim it
+  // to a huge page boundary.
+  auto* mem = static_cast<uint8_t*>(::mmap(nullptr, aligned_total + kHugePageSize, PROT_NONE,
+                                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
   if (mem == MAP_FAILED) {
     return Error::make(ErrorCode::IOError,
                        std::string("VMArena mmap reservation failed: ") + std::strerror(errno));
   }
+  const size_t lead = alignUp(reinterpret_cast<uintptr_t>(mem), kHugePageSize) -
+                      reinterpret_cast<uintptr_t>(mem);
+  if (lead > 0) ::munmap(mem, lead);
+  ::munmap(mem + lead + aligned_total, kHugePageSize - lead);
 
-  base_ = static_cast<uint8_t*>(mem);
+  base_ = mem + lead;
   total_bytes_ = aligned_total;
 
   trampoline_base_ = base_;

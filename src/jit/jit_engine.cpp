@@ -357,7 +357,7 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
   static constexpr size_t kProtectedMemorySlabSize = 2 * 1024 * 1024;
   // Sub-page bump slab parameters for gen-1 `MemLifetime::Standard` segments.
   // Eliminates 4 KiB rounding waste & tens of thousands of kernel VMAs / mprotects.
-  static constexpr size_t kGen1SlabSize = 2 * 1024 * 1024;
+  static constexpr size_t kGen1SlabSize = VMArena::kHugePageSize;
   static constexpr size_t kGen1SlabMaxSeg = 512 * 1024;
 
   struct Gen1Slab {
@@ -379,10 +379,12 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
     int guest_prot = PROT_READ;
     bool use_memfd = false;
     std::vector<Gen1Slab> slabs;  // Active slab is slabs.back() when offset < size.
+    bool filled_one = false;      // Since this process started or was forked.
   };
 
-  explicit VMArenaJITLinkMemoryManager(VMArena* arena)
+  VMArenaJITLinkMemoryManager(VMArena* arena, bool hugepages)
       : arena_(arena),
+        hugepages_(hugepages),
         page_size_(static_cast<size_t>(::sysconf(_SC_PAGESIZE))) {
     slab_pools_[0].guest_prot = PROT_READ | PROT_EXEC;
     slab_pools_[0].use_memfd = true;
@@ -965,6 +967,7 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
   // so parent & child safely share already-linked RX/R pages without ever racing writes.
   void detachSharedSlabWritersLocked() {
     for (auto& pool : slab_pools_) {
+      pool.filled_one = false;
       if (!pool.use_memfd) continue;
       for (auto& s : pool.slabs) {
         if (s.is_shared_memfd && s.rw_alias && s.rw_alias != MAP_FAILED) {
@@ -982,6 +985,22 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
       ::munmap(s.rw_alias, s.size);
       s.rw_alias = nullptr;
     }
+  }
+
+  // Maps a slab's writable alias at a huge page boundary: the first write through it decides which
+  // page size backs the slab. Returns MAP_FAILED on error.
+  static void* mapSlabWriter(int fd) {
+    auto* mem = static_cast<char*>(::mmap(nullptr, 2 * kGen1SlabSize, PROT_NONE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+    if (mem == MAP_FAILED) return MAP_FAILED;
+    const auto addr = reinterpret_cast<uintptr_t>(mem);
+    const size_t lead = llvm::alignTo(addr, kGen1SlabSize) - addr;
+    if (lead > 0) ::munmap(mem, lead);
+    ::munmap(mem + lead + kGen1SlabSize, kGen1SlabSize - lead);
+    void* rw = ::mmap(mem + lead, kGen1SlabSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                      fd, 0);
+    if (rw == MAP_FAILED) ::munmap(mem + lead, kGen1SlabSize);
+    return rw;
   }
 
   bool allocFromGen1Slab(llvm::orc::MemProt mp,
@@ -1027,13 +1046,14 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
         // Mark previous slab full; defer unmapping its RW alias/fd until all
         // in-flight LinkGraphs referencing it reach finalize() or abandon().
         cur.full = true;
+        pool.filled_one = true;
         if (cur.active_writers == 0) {
           sealSlabWriter(cur);
         }
       }
     }
 
-    auto res = arena_->allocateJitPages(kGen1SlabSize, page_size_);
+    auto res = arena_->allocateJitPages(kGen1SlabSize, kGen1SlabSize);
     if (!res.ok()) return false;
     char* guest_base = static_cast<char*>(res.value());
 
@@ -1047,14 +1067,19 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
           ::syscall(SYS_memfd_create, "llvmvm_jit_slab", MFD_CLOEXEC));
       if (fd >= 0) {
         if (::ftruncate(fd, static_cast<off_t>(kGen1SlabSize)) == 0) {
-          void* rw = ::mmap(nullptr, kGen1SlabSize, PROT_READ | PROT_WRITE,
-                            MAP_SHARED, fd, 0);
+          void* rw = mapSlabWriter(fd);
           if (rw != MAP_FAILED) {
             void* guest = ::mmap(guest_base, kGen1SlabSize, pool.guest_prot,
                                  MAP_SHARED | MAP_FIXED, fd, 0);
             if (guest == guest_base) {
               ns.rw_alias = static_cast<char*>(rw);
               ns.is_shared_memfd = true;
+              // A huge page is allocated whole, so only use them once this process has shown that
+              // it links enough code to fill slabs. Most forked children don't.
+              if (hugepages_ && pool.filled_one) {
+                (void)::madvise(rw, kGen1SlabSize, MADV_HUGEPAGE);
+                (void)::madvise(guest_base, kGen1SlabSize, MADV_HUGEPAGE);
+              }
             } else {
               ::munmap(rw, kGen1SlabSize);
             }
@@ -1091,6 +1116,7 @@ class VMArenaJITLinkMemoryManager final : public llvm::jitlink::JITLinkMemoryMan
   }
 
   VMArena* arena_ = nullptr;
+  const bool hugepages_;
   size_t page_size_ = 4096;
 
   mutable std::mutex slab_mu_;
@@ -5256,7 +5282,8 @@ Error JITEngine::initialize() {
   }
 
   auto ssp = std::make_shared<llvm::orc::SymbolStringPool>();
-  auto mem_mgr = std::make_unique<VMArenaJITLinkMemoryManager>(impl_->arena_);
+  auto mem_mgr = std::make_unique<VMArenaJITLinkMemoryManager>(
+      impl_->arena_, impl_->cfg_.enable_hugepages);
   if (auto err = mem_mgr->initProtectedMemorySlab(); err) {
     return err;
   }

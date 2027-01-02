@@ -14,6 +14,7 @@
 
 #include <llvm/ExecutionEngine/Orc/SymbolStringPool.h>
 
+#include "llvmvm/core/bump_arena.h"
 #include "llvmvm/core/types.h"
 #include "llvmvm/hotswap/trampoline_table.h"
 
@@ -25,8 +26,12 @@ namespace llvmvm::jit {
 // Each linked module contributes one immutable, address-sorted symbol table. Tables are indexed by
 // 64 KiB buckets of the JIT slab: adding one is O(1) (a flat sorted array would have to be copied
 // for each of the 15k+ modules in a large program), and a lookup walks the few tables sharing a
-// bucket, then binary searches. Lookups take no locks and never allocate. Unlinked tables are freed
-// only once no lookup is running.
+// bucket, then binary searches. Lookups take no locks and never allocate.
+//
+// Each table is a single allocation. Tables of the initial program live in a BumpArena, densely
+// packed and never modified, so forked children share them. Hotswapped generations can be dropped
+// again and use the heap; they are freed only once no lookup is running. Symbol names are not
+// copied: they stay in the SymbolStringPool, which needs them anyway.
 class SymbolRegistry {
  public:
   struct Symbol {
@@ -87,7 +92,7 @@ class SymbolRegistry {
   static void setActive(SymbolRegistry* r) { active_.store(r, std::memory_order_release); }
 
   // Registers the code range [start, end) before it can execute. `resource` groups the tables of
-  // one hotswap generation so they can be dropped together (0 = lives as long as the VM).
+  // one hotswap generation so they can be dropped together (0 = part of the initial program).
   TableId add(std::string_view module_id, GenerationId generation, uint64_t start, uint64_t end,
               std::vector<Symbol> symbols, uint64_t resource);
   void remove(TableId id);
@@ -128,7 +133,9 @@ class SymbolRegistry {
   static constexpr unsigned kBucketShift = 16;
 
   const Table* findTable(uintptr_t pc) const;
-  void unlinkLocked(std::unique_ptr<Table> table);
+  const char* internLocked(std::string_view s);
+  static void destroy(Table* table);
+  void unlinkLocked(Table* table);
   void freeRetiredLocked();
   void writePerfMapLocked(const Table& t);
   std::optional<SymbolInfo> find(uintptr_t pc);  // Without `demangled`
@@ -140,20 +147,20 @@ class SymbolRegistry {
   const size_t slab_size_;
   const hotswap::TrampolineTable* const trampolines_;
   const StubTargetFn stub_target_;
-  std::unique_ptr<std::atomic<Node*>[]> buckets_;
-  size_t bucket_count_ = 0;
+  BumpArena arena_;  // Guarded by mu_, like everything below except where noted.
+  std::atomic<Node*>* buckets_ = nullptr;  // Written under mu_, read without.
   std::atomic<uint32_t> readers_{0};
 
   mutable std::mutex mu_;
-  std::vector<std::unique_ptr<Table>> tables_;  // Indexed by TableId - 1; null once removed.
-  std::vector<std::unique_ptr<Table>> retired_tables_;
-  std::vector<Node*> retired_nodes_;
+  std::vector<Table*> tables_;  // Indexed by TableId - 1; null once removed.
+  std::vector<Table*> retired_tables_;
   size_t live_tables_ = 0;
   size_t live_symbols_ = 0;
   bool perf_map_ = false;
 
   mutable std::mutex intern_mu_;
-  std::unordered_set<std::string> interned_;
+  BumpArena interned_text_;
+  std::unordered_set<std::string_view> interned_;  // Views into interned_text_
 };
 
 // Demangles `name` into `out` (always NUL-terminated) without allocating. Covers nested names,

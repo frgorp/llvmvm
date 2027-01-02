@@ -32,6 +32,7 @@ struct VMConfig {
   size_t trampoline_arena_bytes = 64ULL * 1024 * 1024;   // 64 MiB RX stubs
   size_t dispatch_table_bytes = 32ULL * 1024 * 1024;     // 32 MiB RW atomic slots
   uint32_t compile_threads = 0;                          // 0 = auto (min(16, hw_concurrency))
+  bool enable_hugepages = true;                          // Back large JIT code slabs with 2 MiB pages
   uint8_t codegen_opt_level = 1;                         // 0=None, 1=Less(Fast), 2=Default, 3=Aggressive
 
   // Persistent object cache, isolated object overlay, & direct warmset preloading

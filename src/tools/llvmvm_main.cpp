@@ -84,6 +84,7 @@ void printUsage(const char* prog) {
       << "  --perf-map                  Write /tmp/perf-<pid>.map for perf (also LLVMVM_PERF_MAP=1)\n"
       << "  --gdb-jit                   Expose JIT code to gdb/lldb; slow and memory-hungry for large\n"
       << "                              programs (also LLVMVM_GDB_JIT=1)\n"
+      << "  --no-hugepages              Don't back JIT code with 2 MiB pages (also LLVMVM_HUGEPAGES=0)\n"
       << "  -v / --verbose              Enable verbose diagnostic output\n";
 }
 
@@ -160,6 +161,9 @@ void applyEnvOverrides(llvmvm::VMConfig& cfg) {
   if (envFlag("LLVMVM_NO_CRASH_SYMBOLIZER")) cfg.enable_crash_symbolizer = false;
   if (envFlag("LLVMVM_PERF_MAP")) cfg.enable_perf_map = true;
   if (envFlag("LLVMVM_GDB_JIT")) cfg.enable_gdb_jit = true;
+  if (const char* hp = std::getenv("LLVMVM_HUGEPAGES"); hp && std::string_view(hp) == "0") {
+    cfg.enable_hugepages = false;
+  }
   if (const char* rec = std::getenv("LLVMVM_RECLAIM"); rec && *rec) {
     if (std::string_view(rec) == "stack-scan") {
       cfg.reclaim_mode = llvmvm::ReclaimMode::StackScan;
@@ -349,6 +353,9 @@ int runZygoteSubcommand(int argc, char** argv, llvmvm::VMConfig base_cfg) {
       opts.vm_cfg.enable_perf_map = true;
     } else if (arg == "--gdb-jit") {
       opts.vm_cfg.enable_gdb_jit = true;
+    } else if (arg == "--no-hugepages") {
+      opts.vm_cfg.enable_hugepages = false;
+      setenv("LLVMVM_HUGEPAGES", "0", 1);  // For re-executed child processes
     } else if (arg == "--cache-dir") {
       std::string_view v;
       if (!requireVal(arg, v)) return 2;
@@ -796,6 +803,9 @@ int main(int argc, char** argv) {
       cfg.enable_perf_map = true;
     } else if (arg == "--gdb-jit") {
       cfg.enable_gdb_jit = true;
+    } else if (arg == "--no-hugepages") {
+      cfg.enable_hugepages = false;
+      setenv("LLVMVM_HUGEPAGES", "0", 1);  // For re-executed child processes
     } else if (arg == "--no-control") {
       cfg.enable_control_server = false;
     } else if (arg.starts_with("--reclaim=")) {

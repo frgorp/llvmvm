@@ -7,25 +7,39 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
+#include <span>
+#include <type_traits>
 #include <utility>
 
 namespace llvmvm::jit {
 
 std::atomic<SymbolRegistry*> SymbolRegistry::active_{nullptr};
 
+struct SymbolRegistry::Node {
+  const Table* table = nullptr;
+  std::atomic<Node*> next{nullptr};
+};
+
+// Header of one allocation that also holds, in order: one Node per bucket the code range touches,
+// the symbols sorted by offset, and the module ID.
 struct SymbolRegistry::Table {
-  TableId id = 0;
   uint64_t start = 0;
   uint64_t end = 0;
   uint64_t resource = 0;
+  Node* nodes = nullptr;
+  Symbol* symbol_data = nullptr;
+  const char* module_data = nullptr;
+  uint32_t symbol_count = 0;
+  uint32_t module_size = 0;
+  size_t first_bucket = 0;
+  size_t bucket_count = 0;
   GenerationId generation = 1;
-  std::string module;
-  std::vector<Symbol> symbols;  // Sorted by offset.
-};
+  bool on_heap = false;
 
-struct SymbolRegistry::Node {
-  const Table* table;
-  std::atomic<Node*> next;
+  std::span<const Symbol> symbols() const { return {symbol_data, symbol_count}; }
+  std::string_view module() const { return {module_data, module_size}; }
 };
 
 namespace {
@@ -50,18 +64,24 @@ SymbolRegistry::SymbolRegistry(uint64_t slab_base, size_t slab_size,
     : slab_base_(slab_base),
       slab_size_(slab_size),
       trampolines_(trampolines),
-      stub_target_(std::move(stub_target)),
-      bucket_count_((slab_size >> kBucketShift) + 1) {
-  buckets_ = std::make_unique<std::atomic<Node*>[]>(bucket_count_);
+      stub_target_(std::move(stub_target)) {
+  // Fresh arena memory is zeroed, i.e. all null, without touching the pages.
+  static_assert(std::is_trivially_destructible_v<std::atomic<Node*>>);
+  buckets_ = arena_.allocateArray<std::atomic<Node*>>((slab_size >> kBucketShift) + 1);
 }
 
 SymbolRegistry::~SymbolRegistry() {
   SymbolRegistry* self = this;
   active_.compare_exchange_strong(self, nullptr);
-  for (size_t b = 0; b < bucket_count_; ++b) {
-    for (Node* n = buckets_[b].load(); n;) delete std::exchange(n, n->next.load());
-  }
-  for (Node* n : retired_nodes_) delete n;
+  for (Table* t : tables_) destroy(t);
+  for (Table* t : retired_tables_) destroy(t);
+}
+
+// Drops the table's references into the SymbolStringPool. Arena memory itself isn't reclaimed.
+void SymbolRegistry::destroy(Table* table) {
+  if (!table) return;
+  std::destroy_n(table->symbol_data, table->symbol_count);
+  if (table->on_heap) ::operator delete(table);
 }
 
 SymbolRegistry::TableId SymbolRegistry::add(std::string_view module_id, GenerationId generation,
@@ -70,14 +90,7 @@ SymbolRegistry::TableId SymbolRegistry::add(std::string_view module_id, Generati
   if (symbols.empty() || start < slab_base_ || end > slab_base_ + slab_size_ || start >= end) {
     return 0;
   }
-  auto table = std::make_unique<Table>();
-  table->start = start;
-  table->end = end;
-  table->resource = resource;
-  table->generation = generation;
-  table->module = module_id;
-  table->symbols = std::move(symbols);
-  auto& syms = table->symbols;
+  auto& syms = symbols;
   std::sort(syms.begin(), syms.end(), [](const Symbol& a, const Symbol& b) {
     return a.offset != b.offset ? a.offset < b.offset : (*a.name).compare(*b.name) < 0;
   });
@@ -93,62 +106,87 @@ SymbolRegistry::TableId SymbolRegistry::add(std::string_view module_id, Generati
       syms[i].size = limit - syms[i].offset;
     }
   }
-  syms.shrink_to_fit();
+
+  const size_t first_bucket = (start - slab_base_) >> kBucketShift;
+  const size_t bucket_count = ((end - 1 - slab_base_) >> kBucketShift) - first_bucket + 1;
+  static_assert(sizeof(Table) % alignof(Node) == 0 && sizeof(Node) % alignof(Symbol) == 0);
+  const size_t nodes_at = sizeof(Table);
+  const size_t symbols_at = nodes_at + bucket_count * sizeof(Node);
+  const size_t module_at = symbols_at + syms.size() * sizeof(Symbol);
+  const size_t bytes = module_at + module_id.size() + 1;
 
   std::lock_guard<std::mutex> lock(mu_);
   freeRetiredLocked();
-  table->id = tables_.size() + 1;
-  for (size_t b = (start - slab_base_) >> kBucketShift;
-       b <= (end - 1 - slab_base_) >> kBucketShift; ++b) {
-    auto* node = new Node{table.get(), buckets_[b].load()};
-    buckets_[b].store(node);
+  const bool on_heap = resource != 0;
+  auto* mem = static_cast<char*>(on_heap ? ::operator new(bytes)
+                                         : arena_.allocate(bytes, alignof(Table)));
+  auto* table = new (mem) Table;
+  table->start = start;
+  table->end = end;
+  table->resource = resource;
+  table->generation = generation;
+  table->on_heap = on_heap;
+  table->first_bucket = first_bucket;
+  table->bucket_count = bucket_count;
+  table->nodes = reinterpret_cast<Node*>(mem + nodes_at);
+  std::uninitialized_default_construct_n(table->nodes, bucket_count);
+  table->symbol_data = reinterpret_cast<Symbol*>(mem + symbols_at);
+  table->symbol_count = static_cast<uint32_t>(syms.size());
+  std::uninitialized_move_n(syms.begin(), syms.size(), table->symbol_data);
+  std::memcpy(mem + module_at, module_id.data(), module_id.size());
+  mem[module_at + module_id.size()] = '\0';
+  table->module_data = mem + module_at;
+  table->module_size = static_cast<uint32_t>(module_id.size());
+
+  for (size_t i = 0; i < bucket_count; ++i) {
+    Node& node = table->nodes[i];
+    node.table = table;
+    node.next.store(buckets_[first_bucket + i].load());
+    buckets_[first_bucket + i].store(&node);
   }
   ++live_tables_;
-  live_symbols_ += syms.size();
+  live_symbols_ += table->symbol_count;
   if (perf_map_) writePerfMapLocked(*table);
-  tables_.push_back(std::move(table));
+  tables_.push_back(table);
   return tables_.size();
 }
 
-void SymbolRegistry::unlinkLocked(std::unique_ptr<Table> table) {
-  for (size_t b = (table->start - slab_base_) >> kBucketShift;
-       b <= (table->end - 1 - slab_base_) >> kBucketShift; ++b) {
-    std::atomic<Node*>* link = &buckets_[b];
+void SymbolRegistry::unlinkLocked(Table* table) {
+  for (size_t i = 0; i < table->bucket_count; ++i) {
+    std::atomic<Node*>* link = &buckets_[table->first_bucket + i];
     while (Node* n = link->load()) {
-      if (n->table == table.get()) {
+      if (n == &table->nodes[i]) {
         link->store(n->next.load());  // `n->next` stays intact for concurrent lookups.
-        retired_nodes_.push_back(n);
         break;
       }
       link = &n->next;
     }
   }
   --live_tables_;
-  live_symbols_ -= table->symbols.size();
-  retired_tables_.push_back(std::move(table));
+  live_symbols_ -= table->symbol_count;
+  retired_tables_.push_back(table);
 }
 
 // A lookup that starts after the unlink can't reach retired tables, so once `readers_` has been
 // seen at zero nothing references them. (All the atomics involved are seq_cst.)
 void SymbolRegistry::freeRetiredLocked() {
   if (retired_tables_.empty() || readers_.load() != 0) return;
-  for (Node* n : retired_nodes_) delete n;
-  retired_nodes_.clear();
+  for (Table* t : retired_tables_) destroy(t);
   retired_tables_.clear();
 }
 
 void SymbolRegistry::remove(TableId id) {
   std::lock_guard<std::mutex> lock(mu_);
   if (id == 0 || id > tables_.size() || !tables_[id - 1]) return;
-  unlinkLocked(std::move(tables_[id - 1]));
+  unlinkLocked(std::exchange(tables_[id - 1], nullptr));
   freeRetiredLocked();
 }
 
 void SymbolRegistry::removeResource(uint64_t resource) {
   if (resource == 0) return;
   std::lock_guard<std::mutex> lock(mu_);
-  for (auto& t : tables_) {
-    if (t && t->resource == resource) unlinkLocked(std::move(t));
+  for (Table*& t : tables_) {
+    if (t && t->resource == resource) unlinkLocked(std::exchange(t, nullptr));
   }
   freeRetiredLocked();
 }
@@ -166,21 +204,22 @@ bool SymbolRegistry::lookupAsyncSignalSafe(uintptr_t pc, const ReadGuard&, Match
   const Table* t = findTable(pc);
   if (!t) return false;
   const uint32_t off = static_cast<uint32_t>(pc - t->start);
-  size_t lo = 0, hi = t->symbols.size();
+  const std::span<const Symbol> symbols = t->symbols();
+  size_t lo = 0, hi = symbols.size();
   while (lo < hi) {
     const size_t mid = (lo + hi) / 2;
-    if (t->symbols[mid].offset <= off) {
+    if (symbols[mid].offset <= off) {
       lo = mid + 1;
     } else {
       hi = mid;
     }
   }
   if (lo == 0) return false;
-  const Symbol& s = t->symbols[lo - 1];
+  const Symbol& s = symbols[lo - 1];
   if (off - s.offset >= s.size) return false;
   const llvm::StringRef name = *s.name;
-  out->module = t->module;
-  out->symbol = linkerName(std::string_view(name.data(), name.size()), t->module);
+  out->module = t->module();
+  out->symbol = linkerName(std::string_view(name.data(), name.size()), t->module());
   out->start = t->start + s.offset;
   out->size = s.size;
   out->table_start = t->start;
@@ -230,13 +269,19 @@ std::optional<SymbolRegistry::SymbolInfo> SymbolRegistry::lookup(uintptr_t pc) {
   return info;
 }
 
+const char* SymbolRegistry::internLocked(std::string_view s) {
+  auto it = interned_.find(s);
+  if (it == interned_.end()) it = interned_.insert(interned_text_.copyString(s)).first;
+  return it->data();
+}
+
 std::optional<SymbolRegistry::StableSymbol> SymbolRegistry::lookupStable(uintptr_t pc) {
   auto info = find(pc);
   if (!info) return std::nullopt;
   std::lock_guard<std::mutex> lock(intern_mu_);
   StableSymbol s;
-  s.symbol = interned_.insert(std::move(info->symbol)).first->c_str();
-  s.module = interned_.insert(std::move(info->module)).first->c_str();
+  s.symbol = internLocked(info->symbol);
+  s.module = internLocked(info->module);
   s.start = reinterpret_cast<void*>(info->start);
   s.base = reinterpret_cast<void*>(info->base);
   s.size = info->size;
@@ -246,12 +291,12 @@ std::optional<SymbolRegistry::StableSymbol> SymbolRegistry::lookupStable(uintptr
 void SymbolRegistry::writePerfMapLocked(const Table& t) {
   std::string text;
   char range[48];
-  for (const Symbol& s : t.symbols) {
+  for (const Symbol& s : t.symbols()) {
     const llvm::StringRef name = *s.name;
     std::snprintf(range, sizeof(range), "%llx %x ",
                   static_cast<unsigned long long>(t.start + s.offset), s.size);
     text += range;
-    text += demangleSymbol(linkerName(std::string_view(name.data(), name.size()), t.module));
+    text += demangleSymbol(linkerName(std::string_view(name.data(), name.size()), t.module()));
     text += '\n';
   }
   // Reopened every time: guests such as Chromium's child processes close descriptors they don't
@@ -273,7 +318,7 @@ void SymbolRegistry::enablePerfMap() {
   perf_map_ = true;
   // Drop a stale map left behind by an earlier process with this PID.
   ::unlink(("/tmp/perf-" + std::to_string(::getpid()) + ".map").c_str());
-  for (const auto& t : tables_) {
+  for (const Table* t : tables_) {
     if (t) writePerfMapLocked(*t);
   }
 }
