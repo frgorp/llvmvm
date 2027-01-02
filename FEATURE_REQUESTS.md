@@ -532,3 +532,58 @@ When extracting `--gtest_filter` from guest `argv` in `src/vm/vm.cpp` (and forwa
 
 ### Acceptance Criteria
 - Passing `--gtest_flagfile=/tmp/flags.txt` containing `--gtest_filter=FooTest.*` triggers the same selective test-ctor pruning as passing `--gtest_filter=FooTest.*` directly (verified in `m3_gtest_ctor_prune.py`).
+
+---
+
+## FR-028: Preserve Pointer Identity for Internal & Pointer-Containing Read-Only Globals
+
+- **Status:** Open
+- **Priority:** Medium
+
+### Problem
+Address-keyed read-only descriptors defined with internal linkage (for example, anonymous-namespace property-key structs referenced by a companion `constexpr const Key* kKey = &kKeyValue`, containing a string-literal label pointer and a function-pointer deallocator) receive a fresh address on every live hotswap:
+1. Metadata extraction skips all `hasLocalLinkage() && isConstant()` globals.
+2. The hotswap rewrite pass promotes only local *mutable* globals to module-scoped canonical names, versioning local read-only globals to `__llvmvm_const_v<gen>_...` at generation `>= 2`.
+3. FR-022c's constant-preservation check rejects both `hasLocalLinkage()` and `typeContainsPointer()`.
+
+Unswapped callers or existing heap objects holding a gen-1 descriptor pointer then miss pointer-identity map lookups executed from the swapped module.
+
+### Proposed Design
+1. **Strict eligibility:** Accept only `isConstant() && !isThreadLocal() && hasInitializer() && !hasAtLeastLocalUnnamedAddr() && !hasSection()` globals with `0 < size_bytes <= 4096`, excluding literal pools and bulk tables (`.str*`, `__const.*`, `switch.table.*`, `reltable.*`, `__profc_*`, `__profd_*`, `DW.ref.*`, empty names). Only address-significant named constants qualify (typically 0–5 per TU).
+2. **Gen-1 tracking & promotion:** Register eligible local read-only globals under `makeLocalCanonicalName(module_id, name)` and promote them at gen 1 (gated initially behind `--preserve-ro-identity` / `LLVMVM_PRESERVE_RO_IDENTITY=1` with a dedicated object-cache salt bit so existing caches are not invalidated unexpectedly).
+3. **Transient structural initializer check (zero `.meta` format bump):** Attach transient in-memory `ConstReloc` records (`offset`, `addend`, `kind` in `{Func, Global, CString}`, `target`) cleared after module registration:
+   - Strip zero-offset GEPs/bitcasts; treat null pointers as zero bytes.
+   - `Func`: verify the live `uintptr_t` at `live.canonical_addr + offset` matches the function's stable trampoline/canonical address.
+   - `Global`: resolve intra-module chains via fixed-point iteration in `collectPreservedGlobals()`, verifying `live_ptr == target_addr + addend`.
+   - `CString`: for pointers to local `unnamed_addr` null-terminated byte arrays (`<= 512 B`), verify the live pointer is inside a known JIT-mapped `.rodata` range and `memcmp` matches the expected bytes (tolerating `.str.N` renumbering while rejecting edited text).
+   - Scalar bytes outside reloc slots must match via `memcmp` (with `size_bytes` and `cand.alignment <= live.alignment` checks). Any mismatch versions the global fresh so edited constants take effect immediately.
+
+### Acceptance Criteria
+- An anonymous-namespace descriptor struct `{nullptr, "kKey", false, &Deallocator}` plus companion pointer `kKey` stored in a pointer-keyed map before swap keeps its exact pointer identity after swap, and invoking its deallocator dispatches through the trampoline to gen-2 code.
+- Editing `"kKey"` → `"kKey2"`, editing a scalar field, or editing a normal `static const char*` forces fresh allocation so the new value is visible immediately.
+- `.str.*` literals still version fresh with no metadata bloat.
+
+---
+
+## FR-029: Filter-Aware Lazy Test-Object Promotion (`--hot-gtest-filter` / `--hot-pattern`)
+
+- **Status:** Open
+- **Priority:** High
+
+### Problem
+Under `build-objs --lazy-dirty` with `--lazy-threshold N`, promoting all dirty objects when `dirty_objs.size() <= N` also compiles unrelated dirty test-registration objects (`*_browsertest.o`, `*_unittest.o`, `*_test.o`) that often sit behind heavy `inputdeps` edges and dominate the critical path (`+30s+` in large multi-suite test binaries). Conversely, lowering `--lazy-threshold` below the dirty count defers the *target* test objects too (because warmsets exclude test-registration objects to avoid running unrelated test constructors), triggering slow serial local `DemandCompiler` builds.
+
+### Proposed Design
+Add repeatable `--hot-gtest-filter <filter>` and `--hot-pattern <glob>` flags (plus `LLVMVM_HOT_GTEST_FILTER` and `LLVMVM_HOT_PATTERN` env vars) to `llvmvm-ctl build-objs --lazy-dirty`:
+1. Reuse the shared test-path classifier (`isTestRegistrationPath()`) and gtest filter stem/glob matching helper (`deriveTestFileStem()` / glob matcher) in `src/util/` so filter behavior matches the runtime test-ctor pruner.
+2. During `D_hot` / `D_lazy` partitioning:
+   - Any dirty object matching `--hot-pattern` (matched against relative object path or basename) is promoted to `D_hot`.
+   - Any dirty test-registration object (`isTestRegistrationPath(obj)`) matching `--hot-gtest-filter` (honoring positive `:`-separated patterns and optional `-` exclusions) is promoted to `D_hot`.
+   - When `--hot-gtest-filter` is provided, apply `--lazy-threshold N` to **non-test-registration** dirty objects (`non_test_dirty.size() <= N` promotes all non-test dirty objects — including shared test-harness/support objects — into `D_hot`), while keeping unmatched dirty test-registration objects deferred in `D_lazy` (recorded in `.llvmvm_dirty_objs.tsv` for on-demand compilation if ever referenced).
+   - When `--hot-gtest-filter` is omitted, preserve exact FR-026 semantics (`dirty_objs.size() <= N` promotes all dirty objects).
+3. Emit `hot_filter_promoted` and `deferred_test_objs` counts in `--json` output (and keep `.llvmvm_dirty_objs.tsv` populated whenever `D_lazy` is non-empty).
+
+### Acceptance Criteria
+- With `--lazy-threshold 100 --hot-gtest-filter 'AlphaTest.*'` and dirty objects `{prod.o, harness.o, alpha_unittest.o, beta_browsertest.o, gamma_test.o}`, `prod.o`, `harness.o`, and `alpha_unittest.o` are promoted to `D_hot`, while `beta_browsertest.o` and `gamma_test.o` remain in `D_lazy` and appear in `.llvmvm_dirty_objs.tsv`.
+- With `--hot-gtest-filter` omitted, existing FR-026 threshold behavior is unchanged.
+- Works identically with `--phase1-only` / `--input-dirty-list` round-trips and `--hot-pattern`.
