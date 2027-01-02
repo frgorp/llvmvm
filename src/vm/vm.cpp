@@ -104,6 +104,9 @@ bool isTestRegistrationFile(std::string_view file_path) {
       "_interactive_uitest.o", "_interactive_uitest.bc", "_interactive_uitest.ll",
       "_perf_test.o", "_perf_test.bc", "_perf_test.ll",
       "_pixeltest.o", "_pixeltest.bc", "_pixeltest.ll",
+      "_datatest.o", "_datatest.bc", "_datatest.ll",
+      "_test.o", "_test.bc", "_test.ll",
+      "_tests.o", "_tests.bc", "_tests.ll",
   };
   for (std::string_view suf : kSuffixes) {
     if (lower.ends_with(suf)) return true;

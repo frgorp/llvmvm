@@ -12,8 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import toolchain as tc
 
 
-ALL_CTORS = {"runtime", "helper_suite", "prio200", "foo_ut", "bar_ut", "baz_bt", "renamed_api"}
-BASE_CTORS = {"runtime", "helper_suite", "prio200"}
+ALL_CTORS = {
+    "runtime", "helper_suite", "hyphen_test", "prio200",
+    "foo_ut", "bar_ut", "baz_bt", "renamed_api",
+    "split_param_test", "split_param_inst", "data_test", "abstract_tests",
+}
+BASE_CTORS = {"runtime", "helper_suite", "hyphen_test", "prio200"}
 
 
 def run_case(
@@ -78,6 +82,14 @@ __attribute__((constructor)) static void ctor_helper_suite() { log_ctor("helper_
 """,
         )
 
+        # Hyphenated runtime support file (-test.o, e.g. gtest-death-test.o): MUST NEVER be pruned!
+        tc.write_text(
+            tmp / "death-test.cc",
+            r"""extern "C" void log_ctor(const char* tag);
+__attribute__((constructor)) static void ctor_hyphen_test() { log_ctor("hyphen_test"); }
+""",
+        )
+
         # High-priority (< 65535) ctor inside a *_unittest.o: MUST NEVER be pruned!
         tc.write_text(
             tmp / "prio_unittest.cc",
@@ -129,12 +141,66 @@ extern "C" void SpecialWidgetApiTest_Run() {}
 """,
         )
 
+        # FR-023c: Split TEST_P (*_test.o) + INSTANTIATE_TEST_SUITE_P (*_unittest.o).
+        # If *_test.o were not treated as a test-registration file, its ctor would run
+        # even for unrelated --gtest_filter / --gtest_list_tests runs and leave an
+        # uninstantiated parameterized suite.
+        tc.write_text(
+            tmp / "split_param_test.cc",
+            r"""extern "C" void log_ctor(const char* tag);
+extern "C" bool g_split_param_registered;
+bool g_split_param_registered = false;
+__attribute__((constructor)) static void ctor_split_param_test() {
+  g_split_param_registered = true;
+  log_ctor("split_param_test");
+}
+extern "C" void SplitParamSuite_Case() {}
+""",
+        )
+        tc.write_text(
+            tmp / "split_param_inst_unittest.cc",
+            r"""extern "C" void log_ctor(const char* tag);
+extern "C" bool g_split_param_instantiated;
+bool g_split_param_instantiated = false;
+__attribute__((constructor)) static void ctor_split_param_inst() {
+  g_split_param_instantiated = true;
+  log_ctor("split_param_inst");
+}
+extern "C" void SplitParamSuite_Instantiation() {}
+""",
+        )
+        tc.write_text(
+            tmp / "sample_datatest.cc",
+            r"""extern "C" void log_ctor(const char* tag);
+__attribute__((constructor)) static void ctor_data_test() { log_ctor("data_test"); }
+extern "C" void DataSuite_Test() {}
+""",
+        )
+        tc.write_text(
+            tmp / "abstract_tests.cc",
+            r"""extern "C" void log_ctor(const char* tag);
+__attribute__((constructor)) static void ctor_abstract_tests() { log_ctor("abstract_tests"); }
+extern "C" void AbstractSuite_Test() {}
+""",
+        )
+
         tc.write_text(
             tmp / "main.cc",
             r"""#include <cstdio>
+#include <cstring>
 extern "C" char g_ctor_log[512];
 extern "C" int bar_helper();
-int main() {
+extern "C" bool g_split_param_registered;
+extern "C" bool g_split_param_instantiated;
+int main(int argc, char** argv) {
+  bool listing = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--gtest_list_tests") == 0) listing = true;
+  }
+  if (listing && g_split_param_registered && !g_split_param_instantiated) {
+    std::fprintf(stderr, "UninstantiatedParameterizedTestSuite<SplitParamSuite>\n");
+    return 1;
+  }
   std::printf("ctors=%s;dep=%d\n", g_ctor_log, bar_helper());
   return 0;
 }
@@ -145,11 +211,16 @@ int main() {
             "main",
             "runtime_lib",
             "helper_test_suite",
+            "death-test",
             "prio_unittest",
             "foo_unittest",
             "bar_unittest",
             "baz_browsertest",
             "renamed_apitest",
+            "split_param_test",
+            "split_param_inst_unittest",
+            "sample_datatest",
+            "abstract_tests",
         ]
         objs = [tc.compile_cxx_bitcode(tmp / f"{n}.cc", tmp / f"{n}.o") for n in names]
 
@@ -215,6 +286,21 @@ int main() {
         )
         run_case(bins, manifest, tmp, "ignore-hint", [], [], ALL_CTORS, extra_env=hint)
 
+        # 5b. FR-023c: Split TEST_P (*_test.o) + INSTANTIATE_TEST_SUITE_P (*_unittest.o)
+        #     Both are pruned under unrelated filters (no UninstantiatedParameterizedTestSuite),
+        #     and both are kept when filtering for SplitParamSuite.*!
+        run_case(
+            bins, manifest, tmp, "split-param-kept", [],
+            ["--gtest_filter=SplitParamSuite.*", "--gtest_list_tests"],
+            BASE_CTORS | {"split_param_test", "split_param_inst"},
+        )
+        run_case(
+            bins, manifest, tmp, "split-param-pruned-hint", [],
+            ["--gtest_list_tests"],
+            BASE_CTORS | {"foo_ut"},
+            extra_env={"LLVMVM_GTEST_FILTER_HINT": "FooSuite.*"},
+        )
+
         # 6a. CLI opt-out --no-gtest-ctor-prune -> runs all ctors
         run_case(
             bins, manifest, tmp, "cli-opt-out", ["--no-gtest-ctor-prune"],
@@ -236,7 +322,7 @@ int main() {
         run_case(bins, manifest, tmp, "role-gpu", [], ["--type=gpu-process"], BASE_CTORS)
         run_case(bins, manifest, tmp, "role-utility", [], ["--type=utility"], BASE_CTORS)
 
-        print("PASS: m3_gtest_ctor_prune (all 18 gtest_filter & subprocess-role pruning cases verified)")
+        print("PASS: m3_gtest_ctor_prune (all 20 gtest_filter, split TEST_P & subprocess-role pruning cases verified)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

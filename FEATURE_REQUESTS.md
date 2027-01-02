@@ -440,7 +440,7 @@ Three practical workflow gaps surfaced during iterative multi-process and live-G
 
 ## FR-023: Pluggable `--explain-cmd` Dry-Run, Phase 1 `restat`, Fast Cold-TU Compile, & Pruned Parameterized-Suite Safety
 
-- **Status:** In Progress
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
