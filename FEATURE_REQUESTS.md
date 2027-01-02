@@ -263,3 +263,22 @@ Gen-1 JIT code and data already use 2 MiB per-protection `memfd` bump slabs, cut
 ### Acceptance Criteria
 - Measurable reduction in `preloadWarmset()` latency, `browser_tests` per-test runtime / iTLB misses, or RSS under 16-way parallel execution with zero functional regressions.
 - Unit/integration test covering `BumpArena` alignment/growth and hugepage slab allocation/fallback + fork COW safety.
+
+---
+
+## FR-015: Multi-Target `build-objs` (`--target A --target B`) with Parallel Incremental Reindex
+
+- **Status:** Open
+- **Priority:** High
+
+### Problem
+Workflows spanning multiple test suites (e.g., `components_unittests` + `browser_tests` after a `.mojom` or shared header edit) currently invoke `llvmvm-ctl build-objs` sequentially once per target. That pays full Ninja graph load + dependency scan twice and serializes overlapping shared library/IDL recompilations (`~523s` across two sequential invocations vs. `~290s` in a single combined pass).
+
+### Proposed Design
+- Allow repeating `--target <name>` (e.g., `llvmvm-ctl build-objs --out-dir out/LlvmVm --target components_unittests --target browser_tests --skip-host-generators --reindex`).
+- Deduplicate and merge all target link-input sets into a **single** cached no-link/shadow Ninja wrapper (`__llvmvm_nolink_multi`) while preserving each target's own `--skip-host-generators` exclusion (never skipping any requested target itself).
+- With `--reindex`, run incremental `llvmvm-index` for each requested target concurrently (or sequentially if `-j 1`), reporting per-target and total timings cleanly in `--json`.
+
+### Acceptance Criteria
+- Passing two `--target` flags builds the union of both targets' link inputs in a single Ninja invocation with zero native links of either target, caches cleanly in `.llvmvm_nolink_cache/`, and reindexes both manifests cleanly.
+- Integration test in `m1_build_objs.py` verifying multi-target dedup, shadow caching, `--skip-host-generators`, and multi-manifest `--reindex`.
