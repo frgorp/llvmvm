@@ -33,6 +33,10 @@ std::string_view baseName(std::string_view path);
 bool startsWith(std::string_view s, std::string_view prefix);
 bool endsWith(std::string_view s, std::string_view suffix);
 
+// Returns true for unit/browser/perf/data test-registration object/bitcode paths
+// (excluding `*_fuzztest.*` and hyphenated `*-test.*` runtime helpers).
+bool isTestRegistrationPath(std::string_view path);
+
 Result<std::string> readFileToString(const std::string& path);
 
 }  // namespace llvmvm::util

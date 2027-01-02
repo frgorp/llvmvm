@@ -270,8 +270,219 @@ asm_id:
         assert_no_stray_cache_temps(tmp, "final")
         print(f"10. Unit deletion OK (hits={st_del[0]}, misses=0)")
 
-        print("PASS: m1_index_incremental (all 10 incremental scan-cache scenarios byte-identical)")
+        test_prod_preferred_weak_and_raw_slice_cache(bins)
+
+        print("PASS: m1_index_incremental (all 10 incremental + FR-025a/b scenarios byte-identical)")
         return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def parse_lookup_file(stdout: str, sym: str) -> str:
+    m = re.search(rf"^LOOKUP {re.escape(sym)} -> FOUND .* file=(\S+)", stdout, re.M)
+    assert m, f"symbol {sym!r} not found in inspect output:\n{stdout}"
+    return m.group(1)
+
+
+def test_prod_preferred_weak_and_raw_slice_cache(bins: tc.BuildBins) -> None:
+    """Tests FR-025a production-preferred weak/COMDAT winners & FR-025b raw-slice .scancache."""
+    tmp = Path(tempfile.mkdtemp(prefix="llvmvm_m1_fr025_"))
+    try:
+        # 10 units total so editing 1 unit satisfies `cache_misses * 5 < units.size()` (raw-slice).
+        tc.write_text(
+            tmp / "main.ll",
+            """target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+@common_sym = external global i32
+declare i32 @comdat_weak_fn()
+declare i32 @perftest_weak()
+declare i32 @weak_non_comdat()
+declare i32 @strong_both()
+declare i32 @strong_test_over_weak_prod()
+declare i32 @test_only_comdat()
+declare i32 @hyphen_weak()
+declare i32 @fuzz_weak()
+declare i32 @extra_0()
+declare i32 @extra_1()
+declare i32 @extra_2()
+declare i32 @extra_3()
+declare i32 @ctor_fn()
+define i32 @main() {
+  %a = call i32 @comdat_weak_fn()
+  %ap = call i32 @perftest_weak()
+  %b = call i32 @weak_non_comdat()
+  %c = call i32 @strong_both()
+  %d = call i32 @strong_test_over_weak_prod()
+  %e = call i32 @test_only_comdat()
+  %f = call i32 @hyphen_weak()
+  %g = call i32 @fuzz_weak()
+  %h = load i32, ptr @common_sym
+  %i0 = call i32 @extra_0()
+  %i1 = call i32 @extra_1()
+  %i2 = call i32 @extra_2()
+  %i3 = call i32 @extra_3()
+  %j = call i32 @ctor_fn()
+  %s1 = add i32 %a, %b
+  %s2 = add i32 %s1, %c
+  %s3 = add i32 %s2, %d
+  %s4 = add i32 %s3, %e
+  %s5 = add i32 %s4, %f
+  %s6 = add i32 %s5, %g
+  %s7 = add i32 %s6, %h
+  %s8 = add i32 %s7, %i0
+  %s9 = add i32 %s8, %i1
+  %s10 = add i32 %s9, %i2
+  %s11 = add i32 %s10, %i3
+  %s12 = add i32 %s11, %j
+  %s13 = add i32 %s12, %ap
+  ret i32 %s13
+}
+""",
+        )
+        tc.write_text(
+            tmp / "foo_unittest.ll",
+            """target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+$c_weak = comdat any
+$c_test_only = comdat any
+@common_sym = common global i32 0, align 4
+define linkonce_odr i32 @comdat_weak_fn() comdat($c_weak) { ret i32 1 }
+define weak i32 @weak_non_comdat() { ret i32 2 }
+define i32 @strong_both() { ret i32 3 }
+define i32 @strong_test_over_weak_prod() { ret i32 4 }
+define linkonce_odr i32 @test_only_comdat() comdat($c_test_only) { ret i32 5 }
+""",
+        )
+        tc.write_text(
+            tmp / "bar_perftest.ll",
+            """target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+$c_weak = comdat any
+define linkonce_odr i32 @comdat_weak_fn() comdat($c_weak) { ret i32 11 }
+define weak i32 @perftest_weak() { ret i32 12 }
+""",
+        )
+        tc.write_text(
+            tmp / "helper-test.ll",
+            """target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+define weak i32 @hyphen_weak() { ret i32 20 }
+""",
+        )
+        tc.write_text(
+            tmp / "init_fuzztest.ll",
+            """target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+define weak i32 @fuzz_weak() { ret i32 21 }
+""",
+        )
+        tc.write_text(
+            tmp / "prod.ll",
+            """target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+$c_weak = comdat any
+@common_sym = common global i32 0, align 4
+define linkonce_odr i32 @comdat_weak_fn() comdat($c_weak) { ret i32 100 }
+define weak i32 @weak_non_comdat() { ret i32 101 }
+define weak i32 @perftest_weak() { ret i32 106 }
+define i32 @strong_both() { ret i32 102 }
+define weak i32 @strong_test_over_weak_prod() { ret i32 103 }
+define weak i32 @hyphen_weak() { ret i32 104 }
+define weak i32 @fuzz_weak() { ret i32 105 }
+""",
+        )
+        for idx in range(4):
+            tc.write_text(
+                tmp / f"extra_{idx}.ll",
+                f"""target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+define i32 @extra_{idx}() {{ ret i32 {200 + idx} }}
+""",
+            )
+        tc.write_text(
+            tmp / "ctor_mod.cc",
+            'static volatile int g_c = 0;\n'
+            '__attribute__((constructor(200))) static void init_c() { g_c = 7; }\n'
+            'extern "C" int ctor_fn() { return g_c; }\n',
+        )
+        tc.compile_cxx_bitcode(tmp / "ctor_mod.cc", tmp / "ctor_mod.o")
+
+        # Intentionally place test objects BEFORE prod.ll.
+        inputs = [
+            "main.ll",
+            "foo_unittest.ll",
+            "bar_perftest.ll",
+            "helper-test.ll",
+            "init_fuzztest.ll",
+            "prod.ll",
+            "extra_0.ll",
+            "extra_1.ll",
+            "extra_2.ll",
+            "extra_3.ll",
+            "ctor_mod.o",
+        ]
+        ref_m = tmp / "fr025_ref.llvmvm.manifest"
+        inc_m = tmp / "fr025_inc.llvmvm.manifest"
+        run_index(bins, tmp, ref_m, inputs, ["--no-cache"])
+        out_c = run_index(bins, tmp, inc_m, inputs, ["--incremental"])
+        st_c = parse_cache_stats(out_c)
+        assert st_c is not None and st_c[0] == 0 and st_c[1] == len(inputs), st_c
+        assert_identical_manifest(inc_m, ref_m, "fr025-cold")
+
+        syms = [
+            "comdat_weak_fn",
+            "perftest_weak",
+            "weak_non_comdat",
+            "common_sym",
+            "strong_both",
+            "strong_test_over_weak_prod",
+            "test_only_comdat",
+            "hyphen_weak",
+            "fuzz_weak",
+        ]
+        insp = tc.run_cmd(
+            [str(bins.llvmvm_index), "--inspect", str(inc_m), *[x for s in syms for x in ("--lookup", s)]]
+        ).stdout
+        assert parse_lookup_file(insp, "comdat_weak_fn") == "prod.ll", insp
+        assert parse_lookup_file(insp, "perftest_weak") == "prod.ll", insp
+        assert parse_lookup_file(insp, "weak_non_comdat") == "prod.ll", insp
+        assert parse_lookup_file(insp, "common_sym") == "prod.ll", insp
+        assert parse_lookup_file(insp, "strong_both") == "foo_unittest.ll", insp
+        assert parse_lookup_file(insp, "strong_test_over_weak_prod") == "foo_unittest.ll", insp
+        assert parse_lookup_file(insp, "test_only_comdat") == "foo_unittest.ll", insp
+        assert parse_lookup_file(insp, "hyphen_weak") == "helper-test.ll", insp
+        assert parse_lookup_file(insp, "fuzz_weak") == "init_fuzztest.ll", insp
+        print("11. FR-025a production-preferred weak/COMDAT/common winners OK")
+
+        # Edit 1 of 11 units (raw-slice fast path: 1 * 5 < 11) + update ctor priority 200 -> 150.
+        mt_ctor = (tmp / "ctor_mod.o").stat().st_mtime_ns
+        tc.write_text(
+            tmp / "ctor_mod.cc",
+            'static volatile int g_c = 0;\n'
+            '__attribute__((constructor(150))) static void init_c() { g_c = 9; }\n'
+            'extern "C" int ctor_fn() { return g_c; }\n'
+            'extern "C" int ctor_added() { return 12; }\n',
+        )
+        tc.compile_cxx_bitcode(tmp / "ctor_mod.cc", tmp / "ctor_mod.o")
+        ensure_newer_present(tmp / "ctor_mod.o", mt_ctor)
+        run_index(bins, tmp, ref_m, inputs, ["--no-cache"])
+        out_r1 = run_index(bins, tmp, inc_m, inputs, ["--incremental"])
+        st_r1 = parse_cache_stats(out_r1)
+        assert st_r1 is not None and st_r1[0] == len(inputs) - 1 and st_r1[1] == 1, st_r1
+        assert_identical_manifest(inc_m, ref_m, "fr025-raw-slice-ctor")
+
+        # 3rd run reloads raw-slice .scancache cleanly with 0 misses and byte-identical manifest.
+        out_r2 = run_index(bins, tmp, inc_m, inputs, ["--incremental"])
+        st_r2 = parse_cache_stats(out_r2)
+        assert st_r2 is not None and st_r2[0] == len(inputs) and st_r2[1] == 0, st_r2
+        assert_identical_manifest(inc_m, ref_m, "fr025-raw-slice-warm")
+        insp2 = tc.run_cmd(
+            [str(bins.llvmvm_index), "--inspect", str(inc_m), "--list-ctors", "--lookup", "comdat_weak_fn"]
+        ).stdout
+        assert parse_lookup_file(insp2, "comdat_weak_fn") == "prod.ll", insp2
+        assert "prio=150" in insp2, insp2
+        assert_no_stray_cache_temps(tmp, "fr025")
+        print(f"12. FR-025b raw-slice .scancache + ctor re-serialize OK (hits={st_r1[0]}, misses={st_r1[1]})")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

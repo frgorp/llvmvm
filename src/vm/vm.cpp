@@ -49,15 +49,6 @@ std::string parentDirOf(const std::string& path) {
   return p.empty() ? std::string(".") : p.string();
 }
 
-std::string toLowerAscii(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (unsigned char c : s) {
-    out.push_back(static_cast<char>(std::tolower(c)));
-  }
-  return out;
-}
-
 std::string toLowerStripUnderscores(std::string_view s) {
   std::string out;
   out.reserve(s.size());
@@ -93,25 +84,7 @@ std::string deriveSuiteStem(std::string_view lower_no_underscore) {
 }
 
 bool isTestRegistrationFile(std::string_view file_path) {
-  const std::string lower = toLowerAscii(file_path);
-  static constexpr std::string_view kSuffixes[] = {
-      "_unittest.o", "_unittest.bc", "_unittest.ll",
-      "_unittests.o", "_unittests.bc", "_unittests.ll",
-      "_browsertest.o", "_browsertest.bc", "_browsertest.ll",
-      "_browsertests.o", "_browsertests.bc", "_browsertests.ll",
-      "_apitest.o", "_apitest.bc", "_apitest.ll",
-      "_apitests.o", "_apitests.bc", "_apitests.ll",
-      "_interactive_uitest.o", "_interactive_uitest.bc", "_interactive_uitest.ll",
-      "_perf_test.o", "_perf_test.bc", "_perf_test.ll",
-      "_pixeltest.o", "_pixeltest.bc", "_pixeltest.ll",
-      "_datatest.o", "_datatest.bc", "_datatest.ll",
-      "_test.o", "_test.bc", "_test.ll",
-      "_tests.o", "_tests.bc", "_tests.ll",
-  };
-  for (std::string_view suf : kSuffixes) {
-    if (lower.ends_with(suf)) return true;
-  }
-  return false;
+  return util::isTestRegistrationPath(file_path);
 }
 
 Error writeWarmsetDataAtomic(const std::string& path,

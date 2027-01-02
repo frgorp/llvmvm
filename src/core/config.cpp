@@ -282,6 +282,34 @@ bool endsWith(std::string_view s, std::string_view suffix) {
          s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+bool isTestRegistrationPath(std::string_view path) {
+  std::string lower;
+  lower.reserve(path.size());
+  for (unsigned char c : path) {
+    lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                                           : static_cast<char>(c));
+  }
+  static constexpr std::string_view kSuffixes[] = {
+      "_unittest.o", "_unittest.bc", "_unittest.ll",
+      "_unittests.o", "_unittests.bc", "_unittests.ll",
+      "_browsertest.o", "_browsertest.bc", "_browsertest.ll",
+      "_browsertests.o", "_browsertests.bc", "_browsertests.ll",
+      "_apitest.o", "_apitest.bc", "_apitest.ll",
+      "_apitests.o", "_apitests.bc", "_apitests.ll",
+      "_interactive_uitest.o", "_interactive_uitest.bc", "_interactive_uitest.ll",
+      "_perf_test.o", "_perf_test.bc", "_perf_test.ll",
+      "_perftest.o", "_perftest.bc", "_perftest.ll",
+      "_pixeltest.o", "_pixeltest.bc", "_pixeltest.ll",
+      "_datatest.o", "_datatest.bc", "_datatest.ll",
+      "_test.o", "_test.bc", "_test.ll",
+      "_tests.o", "_tests.bc", "_tests.ll",
+  };
+  for (std::string_view suf : kSuffixes) {
+    if (endsWith(lower, suf)) return true;
+  }
+  return false;
+}
+
 Result<std::string> readFileToString(const std::string& path) {
   std::ifstream ifs(path, std::ios::binary | std::ios::ate);
   if (!ifs) {

@@ -465,7 +465,7 @@ Four concrete gaps blocked full activation of FR-017 (`--lazy-dirty`) and FR-021
 
 ## FR-024: Zero-Poison FR-021 Dirty-Fence Preload & Sub-Second `build-objs` Lazy Split
 
-- **Status:** In Progress
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
@@ -485,7 +485,7 @@ Two bottlenecks surfaced when enabling FR-017 (`--lazy-dirty`) + FR-021 (`--excl
 
 ## FR-025: Deprioritize Test Objects in Weak/COMDAT Indexing & Fast Incremental `llvmvm-index`
 
-- **Status:** In Progress
+- **Status:** Done
 - **Priority:** High
 
 ### Problem
