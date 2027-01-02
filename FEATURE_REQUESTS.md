@@ -461,4 +461,25 @@ Four concrete gaps blocked full activation of FR-017 (`--lazy-dirty`) and FR-021
 - `llvmvm-ctl compile --pch-mode=lazy` compiles a cold TU directly without writing a PCH on touch 1, emits+uses the PCH on touch 2, and immediately hits an existing `prewarm-pch` artifact on touch 1.
 - Integration test verifying filtered `--gtest_list_tests` with a split `TEST_P` / `INSTANTIATE_TEST_SUITE_P` pair does not report a false uninstantiated suite when pruned.
 
+---
+
+## FR-024: Zero-Poison FR-021 Dirty-Fence Preload & Sub-Second `build-objs` Lazy Split
+
+- **Status:** In Progress
+- **Priority:** High
+
+### Problem
+Two bottlenecks surfaced when enabling FR-017 (`--lazy-dirty`) + FR-021 (`--exclude-dirty`) end-to-end on a 100k-module Chromium build (even though actual incremental `build_ms` plunged `122.14s → 16.97s`, `7.2×` faster!):
+1. **ORC symbol poisoning & stderr flood under `--exclude-dirty`:** During fenced warmset preload (`~500–1,100` dirty modules), `~27` non-function data symbols (`kJavaScriptScheme`, `linkonce_odr` template constants/vtables) whose transitive closure reached a dirty module entered `ManifestDefGenerator::tryToGenerate()` and returned an ORC `Error` (`module excluded by dirty fence`). ORC permanently failed/poisoned those symbols inside `llvmvm.guest`, cascading into `74,502` `Failed to materialize symbols` errors (`94–133 MiB` of stderr logs) and timing out `warmset-preload --reload-manifest`.
+2. **Slow `lazy_split_ms` (`48.67s`) and `lazy_phase1_ms` (`32.45s`) in `build-objs`:** Splitting `702` dirty objects into `292` hot + `410` lazy took `48.67s` (nearly `3×` longer than the actual `16.97s` build!), and the 1-iteration Phase 1 dry-run took `32.45s` even with `1` codegen target (`restat_unchanged_targets=1`).
+
+### Proposed Design
+1. **FR-024a — Poison-free dirty-fence preload (`src/jit/jit_engine.cpp`):** Ensure **no** fenced or transitively-fenced module (or any module referencing a non-function symbol owned by a fenced/deferred module) is ever added to ORC's `llvmvm.guest` `JITDylib` or queried via `ManifestDefGenerator` while the dirty fence is active. Compute the complete pre-preload safe set (via exact non-function dep BFS over the manifest / object-cache metadata + `ObjectCache` relocation/import records, or when a symbol hits the fence inside `preloadWarmset`, skip its entire owning module cleanly *before* `define()` without poisoning `JITDylib` symbols and suppress repeated `skipped` stderr floods behind a single summary line). Also fix the leak where `url::kJavaScriptScheme` / `ArrayValidateParamsHolder::kInstance` or a `materialize` batch returned an ORC error for a fenced module instead of deferring cleanly before `JITDylib::define()`.
+2. **FR-024b — Sub-second `lazy_split_ms` & fast `lazy_phase1_ms` (`src/tools/llvmvm_ctl_main.cpp`):** Profile/eliminate the `48.67s` bottleneck in `lazy_split_ms` (e.g. avoid repeatedly scanning/re-parsing `build.ninja` or shelling out `ninja -t query` / `ar` per dirty object, and cache non-thin archive lists in `.llvmvm_nolink_cache/<key>/` alongside `meta.json` so warm split runs in `<500 ms`!). Also inspect `lazy_phase1_ms` (`32.45s` for 1 target) — expose per-substep timings (`explain1_ms`, `p1_build_ms`, `explain2_ms`, `split_archive_ms`, `split_source_ms`) in `--json` and avoid any redundant explain pass when Phase 1 runs 0 steps or all outputs are `restat`-unchanged!
+
+### Acceptance Criteria
+- Booting a zygote with `--exclude-dirty` on a header edit affecting hundreds of modules logs **zero** ORC `Failed to materialize symbols` errors and completes `warmset-preload --reload-manifest` cleanly with all deferred modules loaded once the fence drops.
+- `lazy_split_ms` on 700+ dirty objects drops from `48.67s` to `<1.0s`, with per-substep breakdown reported in `build-objs --json`.
+
+
 
